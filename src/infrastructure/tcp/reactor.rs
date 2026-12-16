@@ -611,6 +611,12 @@ impl TcpReactor {
 
         on_ready();
 
+        #[cfg(not(any(feature = "kcp", feature = "spate")))]
+        let tcp_listener = {
+            let crate::infrastructure::tcp::listener::TransportListener::Tcp(listener) = listener;
+            listener
+        };
+        #[cfg(any(feature = "kcp", feature = "spate"))]
         let tcp_listener = match listener {
             crate::infrastructure::tcp::listener::TransportListener::Tcp(listener) => listener,
             #[cfg(feature = "kcp")]
