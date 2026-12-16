@@ -129,7 +129,7 @@ cargo test --locked --all-features --lib infrastructure::spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。本分支不声明 Spate 的性能优势或与 TCP/KCP 的实测结论；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
+`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/spate_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate，并输出结构化 JSON 与 manifest；Debian 13 的 132 轮对照、失败轮次与适用边界见 [Spate 性能对照](spate-performance.md)。该结果仅适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
 
 回归覆盖：
 
@@ -145,5 +145,5 @@ LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --m
 - 从 TCP 迁移：启用 `spate`，双端加 `.with_spate(SpateConfig::default())`，确保地址允许 UDP 且双端都支持；业务 Handler、帧标记、路由、状态、中间件、广播与排空 API 不变。
 - 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。
 - 需要 TLS/KCP+TLS：继续使用既有 TCP+TLS 或 `kcp-tls`；Spate 无加密/认证，`with_spate` 与 `with_tls` 混用会被拒绝。
-- 适用场景：可信内网、回环、实验/受控 UDP 链路的吞吐或行为验证；不建议作为公网敏感业务传输。Spate 的性能、丢包行为和长期稳定性需在目标环境实测后评估，不应仅凭回环结果推广。
-- 相关文档：TCP/TLS 与通用配置见 [README.md](../README.md) / [README_ZH.md](../README_ZH.md)，KCP 见 [kcp.md](kcp.md)，KCP+TLS 见 [kcp-tls.md](kcp-tls.md)，限时排空见 [graceful-shutdown.md](graceful-shutdown.md)，原会话见 [session-handles.md](session-handles.md)。
+- 适用场景：可信内网、回环、实验/受控 UDP 链路的吞吐或行为验证；不建议作为公网敏感业务传输。Spate 的性能、丢包行为和长期稳定性需在目标环境实测后评估，不应仅凭回环或单一仿真结果推广。
+- 相关文档：TCP/TLS 与通用配置见 [README.md](../README.md) / [README_ZH.md](../README_ZH.md)，KCP 见 [kcp.md](kcp.md)，KCP+TLS 见 [kcp-tls.md](kcp-tls.md)，性能对照见 [spate-performance.md](spate-performance.md)，限时排空见 [graceful-shutdown.md](graceful-shutdown.md)，原会话见 [session-handles.md](session-handles.md)。

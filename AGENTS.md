@@ -293,6 +293,7 @@ docs/
 ├── kcp-v0.6.0-validation.md # kcp-ovo 0.5.2/0.6.0 配对复测
 ├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
 ├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
+├── spate-performance.md # TCP/KCP(fast)/Spate Debian 13 tc netem 弱网对照
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
 ├── graceful-shutdown.md # 限时排空、准入边界、结果与取消契约
 ├── middleware-performance.md # 中间件独立进程性能对照与复测方法
@@ -528,4 +529,4 @@ docs/
   - `poll_read` 的 EOF 与连接终止/错误可能同为 `Ok(0)`；框架非法帧仍显式终止并释放会话。上游 `Stream::poll_flush` 为空操作，必须由适配层补齐；`SessionObserver` 无上游 `wait_closed`，仅近似 wrapper 释放，不能证明 actor 退出或对端 ACK。
 - 指标仅统计服务端框架字节与帧，不含 UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销；发送消息计数在完整写入并刷新后增加；不得把传输 ACK 当作业务交付证明。
 - 回归：`tests/spate_dependency_contract.rs`（`std::alloc::System`、配置校验、`ReliabilityState`、`StreamRecvBuffer`）、`tests/spate_transport.rs`（多路由/AppState/空与近 10 MiB 帧、多客户端、限流与不可达、互斥拒绝、畸形帧恢复、确定性 UDP 丢包/重复/延迟/乱序中继、重连/`ConnectionState`/`Stopped`、并发精确 payload 与指标、IPv6/自定义 marks）、`tests/spate_draining.rs`、`tests/spate_process.rs`、`tests/readme_spate_config.rs`、`src/infrastructure/spate/tests.rs`、`src/application/server/server_shutdown_spate_tests.rs` 及既有 `server_readiness`、`background_broadcast`、`session_handles`、`middleware_transport` 的 Spate 分支。
-- 示例、文档与 CI：新增 `examples/spate_echo.rs`、`docs/spate.md`、双语 README 的 Spate 章节与配对配置回归；CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,server,spate`、`client,server,spate,tls`、`client,server,spate,kcp`；基准入口 `bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 支持 `LYNN_BENCH_TRANSPORT=spate` 并在 JSON meta 记录 `transport: "spate"`。不声明 Spate 性能优势，目标网络实测前不得推广回环结果。
+- 示例、文档与 CI：新增 `examples/spate_echo.rs`、`docs/spate.md`、双语 README 的 Spate 章节与配对配置回归；CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,server,spate`、`client,server,spate,tls`、`client,server,spate,kcp`；基准入口 `bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 支持 `LYNN_BENCH_TRANSPORT=spate` 并在 JSON meta 记录 `transport: "spate"`。Debian 13 `tc netem` 132 轮对照见 `docs/spate-performance.md`，脚本 `benches/spate_compare.py`，原始数据 `docs/benchmark/v2.6.0-arm64-tcp-kcp-spate-study.json`；结果仅适用于所述环境与负载，不声明普遍性能优势，目标网络实测前不得推广回环或单一仿真结果。

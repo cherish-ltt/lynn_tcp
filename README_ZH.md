@@ -499,7 +499,9 @@ cargo run --example spate_echo --features spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-Spate 不声明性能优势或与 TCP/KCP 持平；请在目标网络验证并保留失败轮次。
+独立的 [TCP/KCP fast/Spate tc netem 对照](docs/spate-performance.md) 保留全部 132 轮配对记录、
+不完整客户端窗口与 qdisc 统计；结果仅适用于所述环境与负载，不构成普遍性能优势或与 TCP/KCP 持平。
+请在目标网络验证并保留失败轮次。
 要求 Rust **1.100.1** 以及精确锁定的 Tokio/bytes **1.54.1/1.12.2**（默认 TCP 构建同样适用），
 并锁定 `spate-udp =0.1.0` 与 `kcp-ovo =0.8.0`。
 

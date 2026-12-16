@@ -539,10 +539,13 @@ cargo run --example spate_echo --features spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-Spate does not claim a performance advantage or TCP/KCP parity; validate on the
-target network and retain failed runs. Rust **1.100.1** and exact Tokio/bytes
-pins **1.54.1/1.12.2** are required (also for default TCP builds), with
-`spate-udp =0.1.0` and `kcp-ovo =0.8.0` pinned.
+The [TCP/KCP fast/Spate tc netem comparison](docs/spate-performance.md) records
+all 132 paired runs, including incomplete client windows and qdisc statistics;
+results are specific to that environment and workload and do not establish a
+universal advantage or TCP/KCP parity. Validate on the target network and retain
+failed runs. Rust **1.100.1** and exact Tokio/bytes pins **1.54.1/1.12.2** are
+required (also for default TCP builds), with `spate-udp =0.1.0` and
+`kcp-ovo =0.8.0` pinned.
 
 ### KCP + TLS 1.3 (feature `kcp-tls`)
 
