@@ -611,11 +611,9 @@ impl TcpReactor {
 
         on_ready();
 
-        #[cfg(not(feature = "kcp"))]
-        let crate::infrastructure::tcp::listener::TransportListener::Tcp(tcp_listener) = listener;
-        #[cfg(feature = "kcp")]
         let tcp_listener = match listener {
             crate::infrastructure::tcp::listener::TransportListener::Tcp(listener) => listener,
+            #[cfg(feature = "kcp")]
             crate::infrastructure::tcp::listener::TransportListener::Kcp(listener) => {
                 listener
                     .run(
@@ -626,6 +624,19 @@ impl TcpReactor {
                         stream_acceptor,
                         self.event_manager.tasks.clone(),
                         #[cfg(feature = "kcp-tls")]
+                        *server_max_reactor_taskpool_size,
+                    )
+                    .await;
+                return;
+            },
+            #[cfg(feature = "spate")]
+            crate::infrastructure::tcp::listener::TransportListener::Spate(listener) => {
+                listener
+                    .run(
+                        allow_max_connections.copied(),
+                        connection_limiter.map(|(_, _, limiter)| limiter),
+                        self.event_manager.get_global_queue(),
+                        self.event_manager.tasks.clone(),
                         *server_max_reactor_taskpool_size,
                     )
                     .await;

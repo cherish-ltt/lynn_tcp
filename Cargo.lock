@@ -759,6 +759,7 @@ dependencies = [
  "rustls-pemfile",
  "sea-orm",
  "socket2",
+ "spate-udp",
  "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
@@ -1315,6 +1316,16 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spate-udp"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13ba175480860de34de862f25a56cfd007608ee362da7c13013f3653844e2dda"
+dependencies = [
+ "bytes",
+ "tokio",
 ]
 
 [[package]]

@@ -31,6 +31,8 @@ pub(super) struct ConnectionParams {
     addr: String,
     #[cfg(feature = "kcp")]
     kcp: Option<crate::infrastructure::kcp::KcpConfig>,
+    #[cfg(feature = "spate")]
+    spate: Option<crate::infrastructure::spate::SpateConfig>,
     /// Per-attempt connect (and TLS handshake) timeout in seconds.
     connect_timeout_secs: u64,
     /// Connect attempts per session (initial connect or after a disconnect).
@@ -48,6 +50,18 @@ impl ConnectionParams {
     /// Builds owned connection parameters from the client configuration.
     /// Invalid transport configuration fails before any connect attempt.
     pub(super) fn from_config(config: &LynnClientConfig<'_>) -> Result<Self, LynnError> {
+        #[cfg(feature = "spate")]
+        if let Some(spate) = &config.spate {
+            spate.validate()?;
+            #[cfg(feature = "kcp")]
+            if config.kcp.is_some() {
+                return Err(LynnError::config("Spate cannot be combined with KCP"));
+            }
+            #[cfg(feature = "tls")]
+            if config.get_tls().is_some() {
+                return Err(LynnError::config("Spate cannot be combined with TLS"));
+            }
+        }
         #[cfg(feature = "kcp")]
         if let Some(kcp) = &config.kcp {
             kcp.validate()?;
@@ -61,6 +75,8 @@ impl ConnectionParams {
             addr,
             #[cfg(feature = "kcp")]
             kcp: config.kcp.clone(),
+            #[cfg(feature = "spate")]
+            spate: config.spate.clone(),
             connect_timeout_secs: (*config.get_connect_timeout_secs()).max(1),
             reconnect_max_attempts: (*config.get_reconnect_max_attempts()).max(1),
             reconnect_interval_secs: *config.get_reconnect_interval_secs(),
@@ -93,6 +109,21 @@ impl ConnectionParams {
 /// Performs one connect attempt with the configured transport and handshake.
 async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError> {
     let timeout = Duration::from_secs(params.connect_timeout_secs);
+    #[cfg(feature = "spate")]
+    if let Some(config) = &params.spate {
+        let peer = params
+            .addr
+            .parse()
+            .map_err(|e| LynnError::config(format!("invalid Spate address: {e}")))?;
+        let attempt = async {
+            let stream =
+                crate::infrastructure::spate::stream::SpateStream::connect(peer, config).await?;
+            Ok(LynnStream::Spate(stream))
+        };
+        return time::timeout(timeout, attempt)
+            .await
+            .map_err(|_| LynnError::timeout("Spate connection attempt timed out"))?;
+    }
     #[cfg(feature = "kcp")]
     if let Some(config) = &params.kcp {
         use crate::infrastructure::kcp::{Mode, stream::KcpStream};

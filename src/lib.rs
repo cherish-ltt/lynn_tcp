@@ -286,6 +286,19 @@ pub mod lynn_tls {
     pub use rustls;
 }
 
+/// Optional Spate UDP reliable transport (feature `spate`, disabled by default).
+///
+/// Servers enable Spate through `LynnServerConfigBuilder::with_spate(...)`,
+/// clients through `LynnClientConfigBuilder::with_spate(...)`. Spate is a
+/// plaintext transport and cannot be combined with TLS or KCP.
+#[cfg(all(feature = "spate", any(feature = "client", feature = "server")))]
+pub mod lynn_spate {
+    /// Spate adapter configuration.
+    pub use crate::infrastructure::spate::SpateConfig;
+    /// Re-export of the underlying `spate_udp::EndpointConfig`.
+    pub use spate_udp::EndpointConfig as SpateOptions;
+}
+
 /// The client module, containing the client configuration and client implementation.
 #[cfg(feature = "client")]
 pub mod lynn_client {

@@ -38,6 +38,8 @@ pub(crate) enum LynnStream {
     Kcp(crate::infrastructure::kcp::stream::KcpStream),
     #[cfg(feature = "kcp-tls")]
     KcpTls(Box<tokio_rustls::TlsStream<crate::infrastructure::kcp::stream::KcpStream>>),
+    #[cfg(feature = "spate")]
+    Spate(crate::infrastructure::spate::stream::SpateStream),
     /// TLS 1.3 wrapped stream (requires the `tls` feature). Boxed because
     /// the TLS session state is large compared to a plain socket.
     #[cfg(feature = "tls")]
@@ -58,6 +60,8 @@ impl AsyncRead for LynnStream {
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            #[cfg(feature = "spate")]
+            Self::Spate(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -76,6 +80,8 @@ impl AsyncWrite for LynnStream {
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            #[cfg(feature = "spate")]
+            Self::Spate(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -88,6 +94,8 @@ impl AsyncWrite for LynnStream {
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            #[cfg(feature = "spate")]
+            Self::Spate(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -100,6 +108,8 @@ impl AsyncWrite for LynnStream {
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            #[cfg(feature = "spate")]
+            Self::Spate(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
@@ -121,6 +131,11 @@ pub(crate) fn split_transport(
         LynnStream::Kcp(stream) => observer.with_driver(stream.completion()),
         #[cfg(feature = "kcp-tls")]
         LynnStream::KcpTls(stream) => observer.with_driver(stream.get_ref().0.completion()),
+        _ => observer,
+    };
+    #[cfg(feature = "spate")]
+    let observer = match &stream {
+        LynnStream::Spate(stream) => observer.with_spate_driver(stream.completion()),
         _ => observer,
     };
     let stream = crate::infrastructure::metrics::transport::MeasuredIo::new(stream);

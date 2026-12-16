@@ -55,6 +55,8 @@ pub struct LynnServerConfig<'a> {
     tls: Option<crate::infrastructure::tls::tls_config::TlsServerConfig>,
     #[cfg(feature = "kcp")]
     pub(crate) kcp: Option<crate::infrastructure::kcp::KcpConfig>,
+    #[cfg(feature = "spate")]
+    pub(crate) spate: Option<crate::infrastructure::spate::SpateConfig>,
 }
 
 /// Implementation for LynnServerConfig, providing methods to create and get the configuration.
@@ -89,6 +91,8 @@ impl<'a> LynnServerConfig<'a> {
             tls: None,
             #[cfg(feature = "kcp")]
             kcp: None,
+            #[cfg(feature = "spate")]
+            spate: None,
         }
     }
 
@@ -423,6 +427,13 @@ impl<'a> LynnServerConfigBuilder<'a> {
     #[cfg(feature = "kcp")]
     pub fn with_kcp(mut self, config: crate::infrastructure::kcp::KcpConfig) -> Self {
         self.lynn_config.kcp = Some(config);
+        self
+    }
+
+    /// Selects plaintext Spate UDP instead of TCP. Spate cannot be combined with KCP or TLS.
+    #[cfg(feature = "spate")]
+    pub fn with_spate(mut self, config: crate::infrastructure::spate::SpateConfig) -> Self {
+        self.lynn_config.spate = Some(config);
         self
     }
 

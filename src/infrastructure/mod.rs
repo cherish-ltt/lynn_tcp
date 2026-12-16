@@ -14,3 +14,6 @@ pub(crate) mod validation;
 
 #[cfg(all(feature = "kcp", any(feature = "client", feature = "server")))]
 pub(crate) mod kcp;
+
+#[cfg(all(feature = "spate", any(feature = "client", feature = "server")))]
+pub(crate) mod spate;
