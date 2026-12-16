@@ -530,3 +530,8 @@ docs/
 - 指标仅统计服务端框架字节与帧，不含 UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销；发送消息计数在完整写入并刷新后增加；不得把传输 ACK 当作业务交付证明。
 - 回归：`tests/spate_dependency_contract.rs`（`std::alloc::System`、配置校验、`ReliabilityState`、`StreamRecvBuffer`）、`tests/spate_transport.rs`（多路由/AppState/空与近 10 MiB 帧、多客户端、限流与不可达、互斥拒绝、畸形帧恢复、确定性 UDP 丢包/重复/延迟/乱序中继、重连/`ConnectionState`/`Stopped`、并发精确 payload 与指标、IPv6/自定义 marks）、`tests/spate_draining.rs`、`tests/spate_process.rs`、`tests/readme_spate_config.rs`、`src/infrastructure/spate/tests.rs`、`src/application/server/server_shutdown_spate_tests.rs` 及既有 `server_readiness`、`background_broadcast`、`session_handles`、`middleware_transport` 的 Spate 分支。
 - 示例、文档与 CI：新增 `examples/spate_echo.rs`、`docs/spate.md`、双语 README 的 Spate 章节与配对配置回归；CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,server,spate`、`client,server,spate,tls`、`client,server,spate,kcp`；基准入口 `bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 支持 `LYNN_BENCH_TRANSPORT=spate` 并在 JSON meta 记录 `transport: "spate"`。Debian 13 `tc netem` 132 轮对照见 `docs/spate-performance.md`，脚本 `benches/spate_compare.py`，原始数据 `docs/benchmark/v2.6.0-arm64-tcp-kcp-spate-study.json`；结果仅适用于所述环境与负载，不声明普遍性能优势，目标网络实测前不得推广回环或单一仿真结果。
+
+### 10.31 v2.7.0 发布记录
+
+- 可选 `spate` 传输（`spate-udp =0.1.0`）以及 Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2` 工具链/依赖升级归入 v2.7.0；版本更新同步 `Cargo.toml`、`Cargo.lock`、双语 README、当前配置示例、`METRICS.md`、`docs/kcp.md`、`docs/spate.md`、中文更新日志 `docs/update_logs/v2.7.0.md` 及英文版本历史 `docs/version.md`。
+- 发布前 `tc netem` 三方对照样本保留采样时的 `v2.6.0-arm64-tcp-kcp-spate-study.json` 原名、集成提交哈希 `963f20c` 与全部失败/不完整轮次，不得将版本更新描述为重新测量；GitHub Release 和 crates.io 发布必须分别核实。

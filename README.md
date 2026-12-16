@@ -26,49 +26,23 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-### v2.6.0 - Lifecycle, Session Handles and KCP+TLS
+### v2.7.0 - Optional Spate UDP Transport
 
-- [Issue #104](https://github.com/cherish-ltt/lynn_tcp/issues/104) adds `startup_handle()`
-  to await server initialization and obtain the actual bound address when binding port `0`.
-  Readiness describes initialization, not ongoing health or a completed client handshake.
-- [Issue #93](https://github.com/cherish-ltt/lynn_tcp/issues/93) adds
-  `subscribe_connection_state()` with `Connected`, `Reconnecting`, `Stopped` and connection
-  generations. Watch retains the latest snapshot; channel closure ends that subscription,
-  and reconnecting does not restore business authentication or subscriptions.
-- [Issues #102](https://github.com/cherish-ltt/lynn_tcp/issues/102) and
-  [#103](https://github.com/cherish-ltt/lynn_tcp/issues/103) add `SessionHandle` for background
-  pushes to the original connection and `SessionObserver` for final local close. Handles
-  cannot follow address reuse or keep the server alive. Queue acceptance is not delivery.
-- [Issue #92](https://github.com/cherish-ltt/lynn_tcp/issues/92) adds
-  `start_with_shutdown(signal, grace)`: stop admission, finish accepted work and responses,
-  then close transports within one grace budget. Results distinguish `Drained`, `Incomplete`
-  and `TimedOut`; timeout initiates cooperative cancellation and does not undo side effects.
-- [Issue #94](https://github.com/cherish-ltt/lynn_tcp/issues/94) adds opt-in `kcp-tls`.
-  Configure KCP and TLS on both peers for TLS 1.3 certificate/name verification and optional
-  mTLS. Secure mode rejects skipped verification, disables resumption and 0-RTT, and waits
-  for encrypted server confirmation before reporting `Connected`. Outer KCP controls remain
-  unauthenticated; no plaintext fallback or DoS protection is provided.
+- Adds opt-in Spate reliable UDP transport (`feature = "spate"`, disabled by default, pinning `spate-udp =0.1.0`) alongside TCP and KCP. Configure both endpoints with `with_spate(SpateConfig::default())`; combining `with_spate` with `with_kcp` or `with_tls` is rejected explicitly at runtime (`LynnError::Config`), with no automatic fallback.
+- Adapter layer enforces bidirectional `\0lynn-spate/1` HELLO handshake, single stream (`stream_id = 1`), real `Connection::flush()` ACK waits in `poll_flush`/`poll_shutdown` with `flush_timeout` (default `30s`), `log_migrations = false`, bounded handshake concurrency, and shared Lynn framing, middleware, broadcast, `SessionHandle`, `start_with_shutdown`, reconnect state, and server metrics.
+- **MSRV & dependency upgrade**: upgrades Rust toolchain from `1.99.1` to **`1.100.1`** and pins `tokio = "=1.54.1"` and `bytes = "=1.12.2"` (required by `spate-udp 0.1.0`).
+- **Native boundaries**: Spate is plaintext/unauthenticated (trusted networks only), lacks in-order receive flow control (`mpsc::unbounded_channel`), has unvalidated peer migration vs initial `SocketAddr` keys, non-disableable DPLPMTUD (`1337 -> 4096 -> 8960`), and approximate `SessionObserver` teardown. See [Spate configuration and native limitations](docs/spate.md) and [v2.7.0 changelog](docs/update_logs/v2.7.0.md).
+- Pre-release verification in OrbStack Debian 13 passed **358 all-feature tests**, **232 default-feature tests**, strict `clippy`/`rustdoc`, and all tested isolated feature combinations (CI matrix covers 21 combinations including 6 Spate combinations). Pre-release 132-round `tc netem` TCP/KCP/Spate comparison results (sampled on pre-release commit `963f20c`, retaining 15 incomplete `receive_timeout` runs) are archived in [v2.6.0-arm64-tcp-kcp-spate-study.json](docs/benchmark/v2.6.0-arm64-tcp-kcp-spate-study.json) and analyzed in [docs/spate-performance.md](docs/spate-performance.md); results apply only to that environment and workload.
 
-See the [v2.6.0 changelog](docs/update_logs/v2.6.0.md),
-[session guide](docs/session-handles.md), [shutdown guide](docs/graceful-shutdown.md)
-and [KCP+TLS configuration and migration](docs/kcp-tls.md).
+Previous release notes: [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
 
-The final feature integration passed **316 all-feature tests** and **232 default-feature tests**; production line coverage was **94.0280% (5,369/5,710)**.
-All **15 isolated feature combinations** passed compilation and tests; CI now additionally covers the six Spate feature combinations.
-The [performance comparison](docs/kcp-tls-performance.md) retains all failed and successful runs,
-including the complete 18-cell rerun with **1,622,486 requests and matching responses**.
-Archives retain their **v2.5.0 development-snapshot** names and hashes; the version update
-does not imply a performance rerun or a public-network guarantee.
-
-This branch pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.8.0** and optional spate-udp **0.1.0**.
+This release pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.8.0** and optional spate-udp **0.1.0**.
 TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)). Existing
 handlers and valid frame formats remain supported. Direct users of older upstream KCP
 configuration types must upgrade that dependency or use `lynn_kcp::KcpOptions`; see
 [KCP migration and scenarios](docs/kcp.md). Upgrades from before v2.4.0 still require removing
 duplicate built-in [metrics updates](METRICS.md), and earlier users must apply the
 [v2.3.0 return-type changes](docs/update_logs/v2.3.0.md).
-
-Signature: GPT-6-Astra-Ultra
 
 ---
 
@@ -156,7 +130,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.6.0"
+lynn_tcp = "=2.7.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -165,7 +139,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.6.0", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.7.0", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -174,7 +148,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.6.0", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.7.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -598,7 +572,7 @@ TLS is **disabled by default**. Enable the `tls` feature and attach certificates
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.6.0", features = ["tls"] }
+lynn_tcp = { version = "=2.7.0", features = ["tls"] }
 ```
 
 ```rust

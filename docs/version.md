@@ -1,5 +1,30 @@
 # Version Note
 
+### v2.7.0
+
+#### v2.7.0
+
+Release notes dated 2026-12-16. This version adds opt-in Spate reliable UDP transport (`feature = "spate"`, pinning `spate-udp =0.1.0`) and upgrades the minimum toolchain and locked core runtime crates to Rust **1.100.1**, `tokio =1.54.1`, and `bytes =1.12.2`. See the [full changelog](update_logs/v2.7.0.md), [Spate guide](spate.md), and [3-way weak-network comparison](spate-performance.md).
+
+1.feat — opt-in Spate UDP transport (`spate`)
+
+- Add `spate = ["dep:spate-udp"]` (disabled by default) pinning `spate-udp =0.1.0`, re-exporting `SpateConfig` and `SpateOptions` under `lynn_tcp::lynn_spate`, and adding `.with_spate(SpateConfig)` builders on `LynnServerConfigBuilder` and `LynnClientConfigBuilder`.
+- Enforce runtime mutual exclusion (no `compile_error!`, keeping `--all-features` compilable): combining `with_spate` with `with_kcp` or `with_tls` fails explicitly with `LynnError::Config` at `TransportListener::bind` and `ConnectionParams::from_config`.
+- Implement adapter-level safeguards in `src/infrastructure/spate/{mod,config,stream,listener}.rs`: bidirectional `\0lynn-spate/1` HELLO echo, single-stream constraint (`stream_id = 1`, `max_concurrent_streams == 1`), real `poll_flush`/`poll_shutdown` wrapping `Connection::flush()` with `flush_timeout` (default `30s`, `TimedOut` on expiry), `log_migrations = false` by default, bounded handshake concurrency (`server_max_reactor_taskpool_size`, 10s deadline), `EndpointConfig.max_connections` alignment, draining endpoint retention, and UDP readiness reporting.
+- Preserve shared Lynn framing (10 MiB body limit), Handlers, `AppState`, middleware chains, background broadcast, `SessionHandle` targeted push, bounded draining (`start_with_shutdown`), reconnect/state subscriptions, and server transport metrics (counting decrypted framework bytes only).
+
+2.build / ci — Rust 1.100.1 & dependency bump
+
+- Upgrade MSRV (`Cargo.toml` `rust-version`, `.clippy.toml` `msrv`, CI and publish workflows) from `1.99.1` to `1.100.1`, `tokio` to `=1.54.1`, and `bytes` to `=1.12.2` as required by `spate-udp 0.1.0`.
+- Expand CI `feature-matrix` with `spate`, `client,spate`, `server,spate`, `client,server,spate`, `client,server,spate,tls`, and `client,server,spate,kcp` (21 total combinations).
+
+3.compatibility, limitations, and pre-release verification
+
+- Breaking MSRV/dependency requirement: consumers must use Rust `>=1.100.1` and remain compatible with `tokio =1.54.1` and `bytes =1.12.2`.
+- Disclosed native `spate-udp 0.1.0` limits: plaintext/unauthenticated trusted-network-only (no TLS/DoS protection), unbounded in-order receive queue (`mpsc::unbounded_channel`; `max_stream_ooo_bytes` bounds out-of-order data only), unvalidated migration peer updates vs initial `SocketAddr` map keys, non-disableable DPLPMTUD probe ladder (`1337 -> 4096 -> 8960`), `idle_timeout` refreshed on outbound retransmissions, and approximate `SessionObserver` wrapper-drop notification without an upstream `wait_closed` handle.
+- Pre-release verification in OrbStack Debian 13 (`963f20c` and v2.7.0 snapshot): `cargo fmt`, strict `clippy` (default & `--all-features`), `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features`, `cargo test --locked --all-features` (358 passed, 0 failed), 11 isolated feature combinations, `metrics_blackbox.py`, `spate_echo` smoke, and `cargo publish --dry-run --locked` passed; `SKIP=test prek run --all-files` passed 12/12 static checks.
+- Pre-release 132-round `tc netem` comparison on `963f20c` (Debian 13 arm64, 2 CPU quota, loopback bidirectional netem) is archived in [v2.6.0-arm64-tcp-kcp-spate-study.json](benchmark/v2.6.0-arm64-tcp-kcp-spate-study.json) keeping its pre-release filename and all 15 `receive_timeout` partial runs; see [spate-performance.md](spate-performance.md).
+
 ### v2.6.0
 
 #### v2.6.0
