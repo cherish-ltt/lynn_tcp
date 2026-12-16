@@ -93,9 +93,13 @@ mod middleware {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::var("LYNN_BENCH_SERVER_STATS")?;
     let mode = std::env::var("LYNN_MIDDLEWARE_MODE")?;
-    let kcp = std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("kcp");
+    let transport = std::env::var("LYNN_BENCH_TRANSPORT").unwrap_or_else(|_| "tcp".into());
+    let kcp = transport == "kcp";
+    let spate = transport == "spate";
     #[cfg(not(feature = "kcp"))]
     assert!(!kcp, "rebuild with --features kcp");
+    #[cfg(not(feature = "spate"))]
+    assert!(!spate, "rebuild with --features spate");
     let tls_cert = std::env::var("LYNN_BENCH_TLS_CERT").ok();
     let tls_key = std::env::var("LYNN_BENCH_TLS_KEY").ok();
     assert_eq!(tls_cert.is_some(), tls_key.is_some(), "TLS identity pair");
@@ -128,6 +132,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "kcp")]
         let config = if kcp {
             config.with_kcp(lynn_tcp::lynn_kcp::KcpConfig::default())
+        } else {
+            config
+        };
+        #[cfg(feature = "spate")]
+        let config = if spate {
+            config.with_spate(lynn_tcp::lynn_spate::SpateConfig::default())
         } else {
             config
         };

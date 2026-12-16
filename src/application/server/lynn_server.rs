@@ -35,6 +35,9 @@ use crate::infrastructure::tcp::tcp_socket_config::TcpSocketConfig;
 #[cfg(all(test, feature = "kcp"))]
 #[path = "server_shutdown_kcp_tests.rs"]
 mod shutdown_kcp_tests;
+#[cfg(all(test, feature = "spate"))]
+#[path = "server_shutdown_spate_tests.rs"]
+mod shutdown_spate_tests;
 #[cfg(test)]
 #[path = "server_shutdown_tests.rs"]
 mod shutdown_tests;

@@ -8,6 +8,10 @@ use lynn_tcp::{
     lynn_server::{BroadcastHandle, BroadcastReport, LynnServer, LynnServerConfigBuilder},
     lynn_tcp_dependents::{HandlerResult, InputBufVO},
 };
+#[cfg(feature = "spate")]
+#[path = "support/spate_peer.rs"]
+mod spate_peer;
+
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -265,6 +269,56 @@ async fn background_push_uses_authenticated_tls_and_owner_cancellation() {
         other => panic!("TLS connection survived owner cancellation: {other:?}"),
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "spate")]
+#[tokio::test]
+async fn background_push_uses_spate_and_does_not_retain_udp_listener() {
+    use lynn_tcp::lynn_spate::SpateConfig;
+    use spate_udp::EndpointConfig;
+
+    let _lock = LOCK.lock().await;
+    let mut config = SpateConfig::default();
+    config.endpoint.ack_delay = Duration::from_millis(1);
+    config.endpoint.idle_timeout = Some(Duration::from_secs(1));
+    config.flush_timeout = Some(Duration::from_secs(2));
+    let (addr, handle, task) = start(LynnServerConfigBuilder::new().with_spate(config)).await;
+    let mut peer = timeout(
+        Duration::from_secs(3),
+        spate_peer::SpatePeer::connect_with_config(
+            addr,
+            31,
+            EndpointConfig {
+                idle_timeout: Some(Duration::from_secs(1)),
+                ..spate_peer::fast_config()
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let sent = METRICS.messages.sent_total.get();
+    let bytes = METRICS.network.bytes_sent_total.get();
+    first_push(&handle, "spate push".into()).await;
+    read_frame(&mut peer, 42, b"spate push", (9177, 7719)).await;
+    wait_for(|| METRICS.messages.sent_total.get() == sent + 1.0).await;
+    assert_eq!(METRICS.network.bytes_sent_total.get(), bytes + 25.0);
+    roundtrip(&mut peer, (9177, 7719)).await;
+    task.abort();
+    let _ = task.await;
+    wait_for(|| METRICS.connections.active.get() == 0.0).await;
+    assert!(handle.broadcast(42, Bytes::new()).is_err());
+    let socket = tokio::net::UdpSocket::bind(addr).await.unwrap();
+    drop(socket);
+    let mut byte = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(3), peer.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    drop(peer);
 }
 
 #[cfg(all(feature = "kcp", feature = "client"))]

@@ -266,6 +266,11 @@ async fn wait_server(addr: SocketAddr) {
         drop(connect_client(addr).await);
         return;
     }
+    #[cfg(feature = "spate")]
+    if std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("spate") {
+        drop(connect_client(addr).await);
+        return;
+    }
     for _ in 0..400 {
         if tokio::net::TcpStream::connect(addr).await.is_ok() {
             return;
@@ -324,6 +329,12 @@ async fn connect_client(addr: SocketAddr) -> LynnClient<'static> {
                 Ok("fast") | Err(_) => lynn_tcp::lynn_kcp::KcpConfig::default(),
                 _ => panic!("LYNN_BENCH_KCP_MODE must be fast or normal"),
             })
+        } else {
+            config
+        };
+        #[cfg(feature = "spate")]
+        let config = if std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("spate") {
+            config.with_spate(lynn_tcp::lynn_spate::SpateConfig::default())
         } else {
             config
         };
@@ -634,11 +645,13 @@ fn write_json(path: &str, results: &[CellResult], args: &Args) -> std::io::Resul
 async fn main() {
     let transport = std::env::var("LYNN_BENCH_TRANSPORT").unwrap_or_else(|_| "tcp".into());
     assert!(
-        transport == "tcp" || transport == "kcp",
-        "LYNN_BENCH_TRANSPORT must be tcp or kcp"
+        transport == "tcp" || transport == "kcp" || transport == "spate",
+        "LYNN_BENCH_TRANSPORT must be tcp, kcp or spate"
     );
     #[cfg(not(feature = "kcp"))]
     assert!(transport != "kcp", "rebuild with --features kcp");
+    #[cfg(not(feature = "spate"))]
+    assert!(transport != "spate", "rebuild with --features spate");
     #[cfg(not(feature = "tls"))]
     assert!(
         std::env::var_os("LYNN_BENCH_TLS_CA").is_none(),

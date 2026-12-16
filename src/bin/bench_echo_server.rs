@@ -36,9 +36,13 @@ async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
 }
 
 fn main() {
-    let kcp = std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("kcp");
+    let transport = std::env::var("LYNN_BENCH_TRANSPORT").unwrap_or_else(|_| "tcp".into());
+    let kcp = transport == "kcp";
+    let spate = transport == "spate";
     #[cfg(not(feature = "kcp"))]
     assert!(!kcp, "rebuild with --features kcp");
+    #[cfg(not(feature = "spate"))]
+    assert!(!spate, "rebuild with --features spate");
     let tls_cert = std::env::var("LYNN_BENCH_TLS_CERT").ok();
     let tls_key = std::env::var("LYNN_BENCH_TLS_KEY").ok();
     assert_eq!(
@@ -73,6 +77,12 @@ fn main() {
                 Ok("fast") | Err(_) => lynn_tcp::lynn_kcp::KcpConfig::default(),
                 _ => panic!("LYNN_BENCH_KCP_MODE must be fast or normal"),
             })
+        } else {
+            config
+        };
+        #[cfg(feature = "spate")]
+        let config = if spate {
+            config.with_spate(lynn_tcp::lynn_spate::SpateConfig::default())
         } else {
             config
         };

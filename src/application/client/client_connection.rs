@@ -285,3 +285,82 @@ pub(super) async fn connection_supervisor(
     drop(tx_read);
     state_tx.send_replace(ConnectionState::Stopped { generation });
 }
+
+#[cfg(all(test, feature = "spate"))]
+mod spate_config_tests {
+    use super::*;
+    use crate::application::client::client_config::LynnClientConfigBuilder;
+    use crate::infrastructure::spate::SpateConfig;
+    use spate_udp::EndpointConfig;
+
+    #[test]
+    fn validates_spate_configuration_before_connecting() {
+        let invalid = SpateConfig {
+            endpoint: EndpointConfig {
+                max_concurrent_streams: 2,
+                ..EndpointConfig::default()
+            },
+            ..SpateConfig::default()
+        };
+        let config = LynnClientConfigBuilder::new()
+            .with_server_addr("127.0.0.1:9177")
+            .unwrap()
+            .with_spate(invalid)
+            .build();
+        assert!(matches!(
+            ConnectionParams::from_config(&config),
+            Err(LynnError::Config(_))
+        ));
+    }
+
+    #[cfg(any(feature = "kcp", feature = "tls"))]
+    fn assert_config_error(result: Result<ConnectionParams, LynnError>, expected: &str) {
+        match result {
+            Err(LynnError::Config(message)) => assert_eq!(message, expected),
+            Err(other) => panic!("expected config error, got {other:?}"),
+            Ok(_) => panic!("mixed transport configuration must fail"),
+        }
+    }
+
+    #[cfg(any(feature = "kcp", feature = "tls"))]
+    #[test]
+    fn rejects_spate_combined_with_kcp_or_tls() {
+        let base = || {
+            LynnClientConfigBuilder::new()
+                .with_server_addr("127.0.0.1:9177")
+                .unwrap()
+                .with_spate(SpateConfig::default())
+        };
+        #[cfg(feature = "kcp")]
+        {
+            let config = base()
+                .with_kcp(crate::infrastructure::kcp::KcpConfig::default())
+                .build();
+            assert_config_error(
+                ConnectionParams::from_config(&config),
+                "Spate cannot be combined with KCP",
+            );
+        }
+        #[cfg(feature = "tls")]
+        {
+            let config = base()
+                .with_tls(crate::infrastructure::tls::tls_config::TlsClientConfig::default())
+                .build();
+            assert_config_error(
+                ConnectionParams::from_config(&config),
+                "Spate cannot be combined with TLS",
+            );
+        }
+        #[cfg(all(feature = "kcp", feature = "tls"))]
+        {
+            let config = base()
+                .with_kcp(crate::infrastructure::kcp::KcpConfig::default())
+                .with_tls(crate::infrastructure::tls::tls_config::TlsClientConfig::default())
+                .build();
+            assert_config_error(
+                ConnectionParams::from_config(&config),
+                "Spate cannot be combined with KCP",
+            );
+        }
+    }
+}

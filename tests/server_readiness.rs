@@ -290,3 +290,88 @@ async fn kcp_readiness_returns_the_udp_address() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }
+
+#[cfg(feature = "spate")]
+#[tokio::test]
+async fn invalid_spate_never_reports_ready() {
+    use lynn_tcp::lynn_spate::SpateConfig;
+
+    let mut invalid = SpateConfig::default();
+    invalid.endpoint.max_concurrent_streams = 2;
+    let config = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")
+        .unwrap()
+        .with_spate(invalid)
+        .build();
+    let server = LynnServer::new_with_config(config).await;
+    let ready = server.startup_handle();
+    assert!(matches!(
+        server.start().await,
+        Err(lynn_tcp::LynnError::Config(_))
+    ));
+    assert_eq!(ready.wait().await, Err(ServerStartupError::Failed));
+
+    let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = LynnServerConfigBuilder::new()
+        .with_addr(occupied.local_addr().unwrap())
+        .unwrap()
+        .with_spate(SpateConfig::default())
+        .build();
+    let server = LynnServer::new_with_config(config).await;
+    let ready = server.startup_handle();
+    assert!(
+        matches!(server.start().await, Err(lynn_tcp::LynnError::Io(error))
+        if error.kind() == std::io::ErrorKind::AddrInUse)
+    );
+    assert_eq!(ready.wait().await, Err(ServerStartupError::Failed));
+}
+
+#[cfg(all(feature = "spate", feature = "client"))]
+#[tokio::test]
+async fn spate_readiness_returns_the_udp_address() {
+    use lynn_tcp::{
+        lynn_client::{LynnClient, LynnClientConfigBuilder},
+        lynn_spate::SpateConfig,
+        lynn_tcp_dependents::InputBufVOTrait,
+    };
+
+    let mut config = SpateConfig::default();
+    config.endpoint.ack_delay = Duration::from_millis(1);
+    config.flush_timeout = Some(Duration::from_secs(2));
+    let server = LynnServer::new_with_config(
+        LynnServerConfigBuilder::new()
+            .with_addr("127.0.0.1:0")
+            .unwrap()
+            .with_spate(config.clone())
+            .build(),
+    )
+    .await
+    .add_router(1, echo);
+    let ready = server.startup_handle();
+    let task = tokio::spawn(server.start());
+    let addr = address(ready).await;
+    let config = LynnClientConfigBuilder::new()
+        .with_server_addr(addr)
+        .unwrap()
+        .with_reconnect_max_attempts(&1)
+        .with_spate(config)
+        .build();
+    let mut client = timeout(
+        Duration::from_secs(3),
+        LynnClient::new_with_config(config).await.start(),
+    )
+    .await
+    .unwrap();
+    assert!(client.is_connected());
+    client
+        .send_data(HandlerResult::new_with_send_to_server(1, "hello".into()).unwrap())
+        .await
+        .unwrap();
+    let response = timeout(Duration::from_secs(3), client.get_receive_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.get_all_bytes(), &b"ok"[..]);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}

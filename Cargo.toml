@@ -186,6 +186,22 @@ required-features = ["server", "client", "kcp-tls"]
 name = "readme_kcp_tls_config"
 required-features = ["server", "client", "kcp-tls"]
 
+[[test]]
+name = "spate_dependency_contract"
+required-features = ["spate"]
+
+[[test]]
+name = "spate_transport"
+required-features = ["server", "client", "spate"]
+
+[[test]]
+name = "spate_draining"
+required-features = ["server", "client", "spate"]
+
+[[test]]
+name = "spate_process"
+required-features = ["server", "client", "spate"]
+
 [[bin]]
 name = "bench_echo_server"
 required-features = ["server"]

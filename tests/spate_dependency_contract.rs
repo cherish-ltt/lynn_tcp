@@ -1,0 +1,214 @@
+#![cfg(feature = "spate")]
+
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use spate_udp::{
+    EndpointConfig, Frame, Packet, PacketHeader, ProtocolError,
+    connection::ReliabilityState,
+    protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN},
+    stream::StreamRecvBuffer,
+};
+
+// The final application, not the transport dependency, owns allocator selection.
+#[global_allocator]
+static ALLOCATOR: std::alloc::System = std::alloc::System;
+
+#[test]
+fn spate_dependency_defaults_and_validation_are_locked() {
+    let config = EndpointConfig::default();
+    assert_eq!(config.max_chunk_size, 1337);
+    assert_eq!(config.rto, Duration::from_millis(300));
+    assert_eq!(config.ack_delay, Duration::from_millis(5));
+    assert_eq!(config.ack_batch_threshold, 8);
+    assert_eq!(config.initial_cwnd, 64);
+    assert_eq!(config.min_cwnd, 8);
+    assert_eq!(config.max_cwnd, 128);
+    assert_eq!(config.fast_loss_threshold, Some(3));
+    assert_eq!(config.max_connections, 10_000);
+    assert_eq!(config.max_concurrent_streams, 1024);
+    assert_eq!(config.max_stream_ooo_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
+    assert!(config.log_migrations);
+    assert!(config.outbound_filter.is_none());
+    config.validate().unwrap();
+
+    let invalid_cases = [
+        (
+            EndpointConfig {
+                max_chunk_size: 0,
+                ..EndpointConfig::default()
+            },
+            "max_chunk_size must be in 1..=9181",
+        ),
+        (
+            EndpointConfig {
+                min_cwnd: 0,
+                ..EndpointConfig::default()
+            },
+            "cwnd bounds require 0 < min_cwnd <= max_cwnd",
+        ),
+        (
+            EndpointConfig {
+                rto: Duration::ZERO,
+                ..EndpointConfig::default()
+            },
+            "rto must be greater than zero",
+        ),
+        (
+            EndpointConfig {
+                ack_batch_threshold: 0,
+                ..EndpointConfig::default()
+            },
+            "ack_batch_threshold must be greater than zero",
+        ),
+        (
+            EndpointConfig {
+                max_connections: 0,
+                ..EndpointConfig::default()
+            },
+            "connection, stream, and OOO memory limits must be greater than zero",
+        ),
+        (
+            EndpointConfig {
+                max_concurrent_streams: 0,
+                ..EndpointConfig::default()
+            },
+            "connection, stream, and OOO memory limits must be greater than zero",
+        ),
+        (
+            EndpointConfig {
+                max_stream_ooo_bytes: 0,
+                ..EndpointConfig::default()
+            },
+            "connection, stream, and OOO memory limits must be greater than zero",
+        ),
+        (
+            EndpointConfig {
+                idle_timeout: Some(Duration::ZERO),
+                ..EndpointConfig::default()
+            },
+            "idle_timeout must be greater than zero when enabled",
+        ),
+    ];
+    for (config, expected) in invalid_cases {
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn spate_packet_encoding_keeps_frame_layout_and_rejects_malformed_input() {
+    assert_eq!(PACKET_HEADER_LEN, 16);
+    assert_eq!(MAX_DATAGRAM_SIZE, 9216);
+    let packet = Packet {
+        header: PacketHeader { cid: 7, pn: 3 },
+        frames: vec![Frame::Stream {
+            stream_id: 1,
+            offset: 0,
+            data: Bytes::from_static(b"abc"),
+        }],
+    };
+    let mut encoded = BytesMut::new();
+    packet.encode(&mut encoded).unwrap();
+    assert_eq!(packet.encoded_len(), encoded.len());
+    assert_eq!(Packet::decode(&encoded).unwrap(), packet);
+    assert_eq!(
+        Packet::decode(&[0; 15]).unwrap_err(),
+        ProtocolError::TruncatedHeader
+    );
+    let mut unknown = encoded.clone();
+    unknown[16] = 0x7f;
+    assert_eq!(
+        Packet::decode(&unknown).unwrap_err(),
+        ProtocolError::UnknownFrameType(0x7f)
+    );
+    let truncated = Packet {
+        header: PacketHeader { cid: 1, pn: 1 },
+        frames: vec![Frame::Stream {
+            stream_id: 1,
+            offset: 0,
+            data: Bytes::from_static(b"x"),
+        }],
+    };
+    let mut bytes = BytesMut::new();
+    truncated.encode(&mut bytes).unwrap();
+    bytes.truncate(bytes.len() - 1);
+    assert_eq!(
+        Packet::decode(&bytes).unwrap_err(),
+        ProtocolError::TruncatedFrame
+    );
+}
+
+#[test]
+fn reliability_state_tracks_inflight_acks_cwnd_and_fast_loss() {
+    let mut state = ReliabilityState::new(64, 8, 128, Some(3));
+    assert_eq!(state.cwnd(), 64);
+    assert_eq!(state.alloc_pn(), 1);
+    assert_eq!(state.alloc_pn(), 2);
+    assert_eq!(state.alloc_pn(), 3);
+    assert_eq!(state.alloc_pn(), 4);
+    let now = Instant::now();
+    for pn in 1..=4 {
+        state.on_packet_sent(
+            pn,
+            now,
+            vec![Frame::Stream {
+                stream_id: 1,
+                offset: (pn - 1) * 4,
+                data: Bytes::from_static(b"data"),
+            }],
+        );
+    }
+    assert_eq!(state.inflight_len(), 4);
+    assert!(state.can_send());
+    assert!(state.on_ack_eliciting_received(3));
+    assert_eq!(state.pending_ack_count(), 1);
+    assert!(state.has_pending_acks());
+    let ack = state.take_ack_frame(128).unwrap();
+    assert!(matches!(
+        ack,
+        Frame::Ack {
+            largest_acked: 3,
+            ref acked_pns
+        } if acked_pns == &[3]
+    ));
+    assert!(!state.has_pending_acks());
+    assert!(state.take_ack_frame(128).is_none());
+
+    let later = now + Duration::from_millis(10);
+    let retransmits = state.on_ack_received(7, 4, &[4], later);
+    assert_eq!(retransmits.len(), 1, "fast loss threshold retransmits pn 1");
+    assert_eq!(retransmits[0].header.cid, 7);
+    assert_eq!(retransmits[0].header.pn, 5);
+    assert_eq!(state.inflight_len(), 3);
+    assert_eq!(state.srtt(), Some(Duration::from_millis(10)));
+    let rto = state.effective_rto(Duration::from_millis(300));
+    assert!(rto >= Duration::from_millis(10) && rto <= Duration::from_millis(300));
+}
+
+#[test]
+fn stream_reassembly_buffer_orders_deduplicates_and_bounds_out_of_order_bytes() {
+    let mut buffer = StreamRecvBuffer::with_max_ooo_bytes(8);
+    assert_eq!(buffer.next_offset(), 0);
+    assert_eq!(buffer.insert(4, Bytes::from_static(b"efgh")), 0);
+    assert_eq!(buffer.ooo_bytes(), 4);
+    assert_eq!(buffer.insert(4, Bytes::from_static(b"efgh")), 0);
+    assert_eq!(buffer.ooo_bytes(), 4);
+    assert_eq!(buffer.insert(0, Bytes::from_static(b"abcd")), 8);
+    assert_eq!(buffer.next_offset(), 8);
+    assert_eq!(buffer.pop_ready().unwrap(), Bytes::from_static(b"abcd"));
+    assert_eq!(buffer.pop_ready().unwrap(), Bytes::from_static(b"efgh"));
+    assert!(buffer.pop_ready().is_none());
+    assert_eq!(buffer.insert(0, Bytes::from_static(b"old")), 0);
+    assert_eq!(buffer.insert(8, Bytes::new()), 0);
+    assert!(buffer.is_eof());
+
+    let mut bounded = StreamRecvBuffer::with_max_ooo_bytes(4);
+    assert_eq!(bounded.insert(4, Bytes::from_static(b"12345")), 0);
+    assert_eq!(bounded.ooo_bytes(), 0);
+    assert_eq!(bounded.insert(0, Bytes::from_static(b"abcd")), 4);
+    assert_eq!(bounded.next_offset(), 4);
+    assert_eq!(bounded.ooo_bytes(), 0);
+}

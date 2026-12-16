@@ -8,6 +8,10 @@ use lynn_tcp::{
     lynn_server::{LynnServer, LynnServerConfigBuilder, SessionHandle, SessionSendOutcome},
     lynn_tcp_dependents::{AppState, HandlerResult},
 };
+#[cfg(feature = "spate")]
+#[path = "support/spate_peer.rs"]
+mod spate_peer;
+
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -470,4 +474,51 @@ async fn kcp_targeted_push_and_owner_cancellation_release_listener() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(feature = "spate")]
+#[tokio::test]
+async fn spate_targeted_push_and_close_observation() {
+    use lynn_tcp::lynn_spate::SpateConfig;
+
+    let _lock = LOCK.lock().await;
+    let mut config = SpateConfig::default();
+    config.endpoint.ack_delay = Duration::from_millis(1);
+    config.endpoint.idle_timeout = Some(Duration::from_secs(2));
+    config.flush_timeout = Some(Duration::from_secs(2));
+    let (addr, mut registrations, task) =
+        start(LynnServerConfigBuilder::new().with_spate(config)).await;
+    let mut peer = timeout(LIMIT, spate_peer::SpatePeer::connect(addr, 41))
+        .await
+        .unwrap()
+        .unwrap();
+    let session = registered(&mut peer, &mut registrations, (9177, 7719)).await;
+    assert_eq!(
+        session.try_send(42, "private".into()).unwrap(),
+        SessionSendOutcome::Enqueued
+    );
+    read_frame(&mut peer, 42, b"private", (9177, 7719)).await;
+    assert!(matches!(
+        session.try_send(43, vec![7; 10 * 1024 * 1024 - 4].into()),
+        Err(lynn_tcp::LynnError::Protocol(_))
+    ));
+    assert_eq!(
+        session.try_send(44, Bytes::new()).unwrap(),
+        SessionSendOutcome::Enqueued
+    );
+    read_frame(&mut peer, 44, b"", (9177, 7719)).await;
+    let observer = session.observer();
+    assert!(!observer.is_closed());
+    timeout(LIMIT, peer.shutdown()).await.unwrap().unwrap();
+    timeout(LIMIT, observer.closed()).await.unwrap();
+    assert_eq!(
+        timeout(LIMIT, peer.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    assert_eq!(
+        session.try_send(42, Bytes::new()).unwrap(),
+        SessionSendOutcome::Closed
+    );
+    task.abort();
+    let _ = task.await;
 }
