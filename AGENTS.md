@@ -74,7 +74,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       - name: Show rustup info
@@ -111,7 +111,7 @@ jobs:
   - `name`、`version`、`edition`、`authors`、`description`、`license`、`repository` 等。
 - 依赖项必须**归类**，使用 `#` 注释说明每组依赖的用途。
 - 每个依赖必须使用 `version = "x.y.z"` **锁定具体版本**（使用 `=` 号），不得使用范围限定符。
-- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.95"`
+- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.100.1"`
 
 示例结构：
 
@@ -120,7 +120,7 @@ jobs:
 name = "my_crate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100.1"
 authors = ["Your Name <email@example.com>"]
 description = "A short description"
 license = "MIT OR Apache-2.0"
@@ -176,7 +176,7 @@ cognitive-complexity-threshold = 15
 too-many-arguments-threshold = 5
 too-many-lines-threshold = 30
 allow-unwrap-in-tests = true
-msrv = "1.99.1"
+msrv = "1.100.1"
 ```
 
 所有代码必须通过 `cargo clippy --all-targets -- -D warnings` 检查，无警告。
@@ -226,7 +226,7 @@ msrv = "1.99.1"
 
 - **保持本文件（AGENTS.md）更新**：每次修正代码或引入新规范后，请同步更新此文档。
 - **所有变更**必须通过 CI 检查（格式、lint、构建、测试）。
-- **版本锁定**：工具链版本统一使用环境中的版本，但需>=1.99.1（如 CI 和 clippy 配置所示）。
+- **版本锁定**：工具链版本统一使用环境中的版本，但需>=1.100.1（如 CI 和 clippy 配置所示）。
 - **遵循设计**：改动必须遵循原有结构设计，不得私自添加和修改，除非用户发出明确重构指令。
 - **后续开发追加 AGENTS.md 内容**：写入第 10 章节。
 - **测试**：编写单元测试，如果已经安装`cargo-llvm-cov`则检测测试覆盖率>=80%。
@@ -292,6 +292,7 @@ docs/
 ├── kcp-performance.md  # KCP 参数及同条件性能研究
 ├── kcp-v0.6.0-validation.md # kcp-ovo 0.5.2/0.6.0 配对复测
 ├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
+├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
 ├── graceful-shutdown.md # 限时排空、准入边界、结果与取消契约
 ├── middleware-performance.md # 中间件独立进程性能对照与复测方法
@@ -337,6 +338,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
+| `spate` | `spate-udp`（`=0.1.0`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP/TLS 运行时互斥，详见 §10.30 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
 
@@ -346,7 +348,7 @@ docs/
 - **mTLS 身份**：服务端证书校验策略不得丢弃显式配置的客户端身份；证书与私钥必须成对配置，两种校验模式均须验证真实 mTLS 握手与残缺身份报错。
 - **TLS 地址名称**：默认校验名称须从结构化 SocketAddr 提取 IP，支持 IPv4/IPv6；显式 server_name 保持优先，回归测试须验证真实 IP SAN 握手且不能关闭证书校验。
 - **AppState 注入**：`LynnServer::with_state(T)` 按 `TypeId` 注册，一个服务可共存多个状态类型；`AppState<T>` 在请求时解析（注册顺序与 `add_router` 无关），未注册时 panic（会被 reactor 的 handler panic 隔离捕获，不影响服务存活），因此状态必须在 `start()` 前注册。
-- **传输抽象**：连接管道统一走 `LynnStream`（明文/TLS 枚举），新增传输类型时在枚举上扩展变体并实现 `AsyncRead + AsyncWrite` 委派。
+- **传输抽象**：连接管道统一走 `LynnStream`（明文/TLS/KCP/Spate 枚举），新增传输类型时在枚举上扩展变体并实现 `AsyncRead + AsyncWrite` 委派。
 
 ### 10.8 独立 feature 构建
 
@@ -460,7 +462,7 @@ docs/
 
 ### 10.24 启动就绪
 
-- `startup_handle()` 只观察一次初始化结果；真实绑定地址必须取自 TCP listener 或 KCP UDP socket，配置校验、TLS acceptor 与 worker 准备完成后才报告成功。
+- `startup_handle()` 只观察一次初始化结果；真实绑定地址必须取自 TCP listener、KCP UDP socket 或 Spate UDP endpoint，配置校验、TLS acceptor 与 worker 准备完成后才报告成功。
 - 失败观察保留类型化状态，`start()` 原错误不降级；成功前取消或 owner Drop 必须唤醒等待，晚等待保留结果，观察者不保活资源。
 - 就绪不代表实时健康或客户端已连接；动态端口示例直接绑定 `:0`，不得预选端口后释放再绑定或依赖探活。
 
@@ -470,7 +472,7 @@ docs/
 - 订阅仅保留最新快照，允许合并中间变化，不承诺逐帧代次或跨通道排序；慢订阅者不能阻塞监督任务，订阅不能保活 owner。
 - 未启动及初次失败返回 None；重试耗尽发布 Stopped 后关闭，Drop/启动取消/再次启动以旧通道关闭为结束信号，缓存 Connected 不代表在线。再次启动须重新订阅，代次仅在同一监督生命周期内比较。
 - 正常终止须先关闭发送准入与接收生产端，再发布 Stopped，不能让观察者收到终态后仍成功入队。
-- 文档先复制并读取初始快照，再等待 changed 并处理关闭；回归覆盖多订阅、慢读取、接收并发、重试结束及 TCP/TLS/KCP 初始化与取消边界。
+- 文档先复制并读取初始快照，再等待 changed 并处理关闭；回归覆盖多订阅、慢读取、接收并发、重试结束及 TCP/TLS/KCP/Spate 初始化与取消边界。
 
 ### 10.26 原会话能力
 
@@ -508,3 +510,22 @@ docs/
 
 - 启动就绪、客户端状态、原会话推送/关闭观察、限时排空和 TLS-over-KCP 归入 v2.6.0；版本更新同步 Cargo、双语 README、当前配置示例、中文日志及英文版本历史。
 - 最终集成的功能验证与版本/package 预检分别记录；v2.5.0 KCP+TLS 开发性能样本保持原名与哈希，不得将版本更新描述为重新测量。GitHub Release 和 crates.io 必须分别核实。
+
+### 10.30 Spate UDP 传输
+
+- `spate` 默认关闭，精确锁定 `spate-udp =0.1.0`（MSRV Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；本项目同步锁定 Rust 1.100.1、Tokio `=1.54.1`、bytes `=1.12.2`。当前分支保持 crate 版本 `2.6.0`，不创建 `docs/update_logs/` 日志、不升级版本、不打 tag。
+- 纯 Spate 传输：双端使用 `with_spate(SpateConfig)` 显式选择；服务端 `TransportListener::bind` 与客户端 `ConnectionParams::from_config` 在 `with_spate` 与 `with_kcp` 或 `with_tls` 混用时返回 `LynnError::Config`（`Spate cannot be combined with KCP` / `Spate cannot be combined with TLS`），不得静默回退 TCP 或降级。禁止使用 `compile_error!`，因为 CI `--all-features` 会同时启用 `tls`、`kcp`、`kcp-tls`、`spate`。
+- 适配层：HELLO 固定 `\0lynn-spate/1` 双向回显确认就绪；单流 `STREAM_ID = 1`，`SpateConfig::validate()` 强制 `endpoint.max_concurrent_streams == 1`、`flush_timeout` 非零（`None` 表示无限等待）并保留上游 `EndpointConfig::validate()` 错误；默认 `log_migrations = false`、`idle_timeout = Some(60s)`、`flush_timeout = Some(30s)`。
+- `SpateStream` 必须提供真实 `poll_flush` 与 `poll_shutdown`：包装 `Connection::flush()` 并受 `flush_timeout` 约束，超时返回 `ErrorKind::TimedOut`（`Spate flush timed out`）；`poll_shutdown` 先驱动上游 `Stream::poll_shutdown` 入队 FIN，再等待同一期限的 ACK 刷新。`flush` 只代表传输层 ACK，不代表业务交付；失败不重试可能已部分写出的帧。
+- 服务端准入：`SpateListener::bind` 在 `Some(max)` 时把 `endpoint.max_connections` 压到 `<= max.max(1)`，`None` 时仍受上游 `max_connections` 默认 10,000 约束；握手并发以 `server_max_reactor_taskpool_size` 为信号量上限，从准入开始 10 秒总期限，先取得 `ConnectionObservation`、全局/每 IP/速率许可与 `try_admit`，读取/校验 HELLO、回显并 `Connection::flush()`，再次 `try_admit` 后才进入 reactor/在线表；失败、超时、取消须释放全部许可。draining 期间保持 UDP endpoint 存活但丢弃新连接。
+- 客户端按目标地址族绑定临时 UDP socket，生成非零 CID（`RandomState` 哈希本地端口，非安全令牌），`open_stream(1)`、写并 flush HELLO、校验回显；整体受 `connect_timeout_secs` 约束，沿用重试与 `ConnectionState` 语义；释放 owner 取消任务与上游 actor。`startup_handle()` 的真实地址来自 UDP endpoint；`SessionObserver` 的 Spate completion 由 `SpateStream` wrapper 析构关闭。
+- 必须如实披露 `spate-udp 0.1.0` 原生边界，不得夸大保证：
+  - 明文、无认证/加密；HELLO 不是认证，任意合法数据报可触发连接/握手（受配额约束），仅限可信网络；不提供抗源地址伪造、放大或 DoS 防护。
+  - 无按序接收流控：按序就绪数据进入 `mpsc::unbounded_channel()`，`max_stream_ooo_bytes` 只限制乱序缓冲；慢读端可能无界增长，应用须限制请求速率/payload。
+  - 连接迁移无路径校验：已有 CID 的任意源地址合法数据报立即更新 `peer_addr`；Lynn 在线表/广播/`InputBufVO` 地址仍以握手初始 `SocketAddr` 为键；CID 非秘密；默认 `log_migrations=false` 避免 stdout 泄露。
+  - DPLPMTUD 候选 4096/8960 不可独立关闭：默认 `max_chunk_size=1337` 在 32 个已确认包预热后仍探测并提升到 4096/8960（受 9181 上限约束），只有 `max_chunk_size >= 8960` 时初始即完成、不再探测。
+  - `idle_timeout` 在成功发送与入站数据报时均刷新，不可达对端有在途重传时可能长期不回收；`flush_timeout` 仅约束 flush/shutdown；Drop/abort 异步取消；`Connection::close` 不可靠，适配不依赖它。
+  - `poll_read` 的 EOF 与连接终止/错误可能同为 `Ok(0)`；框架非法帧仍显式终止并释放会话。上游 `Stream::poll_flush` 为空操作，必须由适配层补齐；`SessionObserver` 无上游 `wait_closed`，仅近似 wrapper 释放，不能证明 actor 退出或对端 ACK。
+- 指标仅统计服务端框架字节与帧，不含 UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销；发送消息计数在完整写入并刷新后增加；不得把传输 ACK 当作业务交付证明。
+- 回归：`tests/spate_dependency_contract.rs`（`std::alloc::System`、配置校验、`ReliabilityState`、`StreamRecvBuffer`）、`tests/spate_transport.rs`（多路由/AppState/空与近 10 MiB 帧、多客户端、限流与不可达、互斥拒绝、畸形帧恢复、确定性 UDP 丢包/重复/延迟/乱序中继、重连/`ConnectionState`/`Stopped`、并发精确 payload 与指标、IPv6/自定义 marks）、`tests/spate_draining.rs`、`tests/spate_process.rs`、`tests/readme_spate_config.rs`、`src/infrastructure/spate/tests.rs`、`src/application/server/server_shutdown_spate_tests.rs` 及既有 `server_readiness`、`background_broadcast`、`session_handles`、`middleware_transport` 的 Spate 分支。
+- 示例、文档与 CI：新增 `examples/spate_echo.rs`、`docs/spate.md`、双语 README 的 Spate 章节与配对配置回归；CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,server,spate`、`client,server,spate,tls`、`client,server,spate,kcp`；基准入口 `bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 支持 `LYNN_BENCH_TRANSPORT=spate` 并在 JSON meta 记录 `transport: "spate"`。不声明 Spate 性能优势，目标网络实测前不得推广回环结果。

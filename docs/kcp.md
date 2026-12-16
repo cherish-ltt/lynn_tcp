@@ -4,7 +4,7 @@
 
 ## 从 TCP 或早期 PR 迁移
 
-1. 使用 Rust 1.99.1，更新依赖与 lock；本项目继续精确锁定 Tokio/bytes 为 `=1.52.3` / `=1.11.1`，即使保持 TCP 也需验证下游依赖解析。kcp-ovo 0.8.0 已放宽为兼容版本范围，但本项目的精确约束仍有效；应用直接依赖 Tokio/bytes 时须与此组合兼容。
+1. 使用 Rust 1.100.1，更新依赖与 lock；本项目继续精确锁定 Tokio/bytes 为 `=1.54.1` / `=1.12.2`，即使保持 TCP 也需验证下游依赖解析。kcp-ovo 0.8.0 已放宽为兼容版本范围，但本项目的精确约束仍有效；应用直接依赖 Tokio/bytes 时须与此组合兼容。
 2. 双端显式启用 `kcp`，通过公开 builder 选择同一适配；只启用 feature 不会把默认 TCP 自动改成 KCP。无需直接依赖 kcp-ovo 或替换业务 handler。
 3. 对应地址须允许 UDP 流量；TCP 端口可达不代表 UDP 可达，框架不会穿透 NAT 或自动回退 TCP。生产灰度保留独立 TCP/TCP+TLS 实例和部署配置，客户端明确选择目标传输；不要把敏感数据从 TLS 迁移为明文 KCP。
 4. 从默认 fast 和窗口 32/128 开始，保留既有协议标记、心跳及应用层回复检查，再按下文逐项测量调整。旧 PR 中 `KcpConfig { idle_timeout_secs: n }` 字面量补 `..KcpConfig::default()`；不继续使用旧 tick-only 性能结果或 kcp-ovo 0.5.0。
@@ -18,7 +18,7 @@
 ```toml
 [dependencies]
 lynn_tcp = { version = "=2.6.0", features = ["kcp"] }
-tokio = { version = "=1.52.3", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
 配置片段仅构造两端配置；启动及逐内容 echo 的完整可运行代码见 [kcp_echo](../examples/kcp_echo.rs)：
@@ -64,14 +64,14 @@ fn main() -> lynn_tcp::Result<()> {
 
 ## 选择与兼容
 
-- TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。
+- TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。`spate` 是独立的明文 UDP 传输，不可与 KCP/TLS 混用，见 [Spate 配置与原生限制](spate.md)。
 - `kcp-tls` 同样默认关闭，并启用 `kcp` 和 `tls`；只有该 feature 加双端 `with_kcp`/`with_tls` 才选择 TLS-over-KCP。仅启用 `kcp,tls` 仍拒绝运行时同时配置，原 TCP+TLS 不受影响。
 - TCP 专用的 nodelay、keepalive 和 socket buffer 配置不作用于 KCP；KCP 通过 `KcpConfig::protocol` 设置底层参数，框架读写超时继续生效。
 - 业务 handler、AppState、多路由、广播和既有帧格式复用；只改变传输接入。独立角色关闭默认 feature 后使用 `client,kcp` 或 `server,kcp`。
 - 固定 kcp-ovo `=0.8.0`，直接使用 `core::kcp::Kcp`；继续由本适配管理 accept、会话及 driver 所有权，不接入上游高层 KcpStream/KcpListener 或 drain API。
 - `KcpConfig.protocol` 暴露上游配置类型；应用若另外依赖 kcp-ovo 0.6.0 或更早版本并直接传入配置，需同步升级至 0.8.0，或改用本库的 `lynn_kcp::KcpOptions` 重导出，避免两个版本的 Rust 类型不匹配。普通 builder/默认配置与线路格式不变。
 - 上游字节 API 改用标准库类型：头部解析接收 `&mut &[u8]`，接收及编码/输出返回 `Vec<u8>`；本适配保留完整数据报供 `Kcp::input` 使用，并严格校验声明长度与实际 payload，继续维护 HELLO/DATA/EOF 消息边界。
-- Rust 1.99.1；本项目保留 Tokio/bytes 的 `=1.52.3` / `=1.11.1` 精确约束。上游 0.8.0 使用兼容版本范围，本项目并未随之放宽自身依赖。
+- Rust 1.100.1；本项目保留 Tokio/bytes 的 `=1.54.1` / `=1.12.2` 精确约束。上游 0.8.0 使用兼容版本范围，本项目并未随之放宽自身依赖。
 - 上游 [#36](https://github.com/cherish-ltt/kcp-ovo/issues/36) 已修复；0.5.2 起不再强制全局 mimalloc，下游自定义全局分配器可与 `kcp` 共存，已有实际编译/运行回归。上游仍启用 Tokio `full`。没有修改、fork 或发布上游。
 
 ## Fast、Normal 与流模式

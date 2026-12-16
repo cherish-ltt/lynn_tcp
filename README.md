@@ -15,14 +15,14 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.99.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
   </a>
 </p>
 </div>
 
 English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/README_ZH.md)
 
-**Lynn_tcp** is a lightweight asynchronous TCP framework built on Tokio, with opt-in KCP transport.
+**Lynn_tcp** is a lightweight asynchronous TCP framework built on Tokio, with opt-in KCP, Spate UDP and TLS transports.
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
@@ -54,14 +54,14 @@ See the [v2.6.0 changelog](docs/update_logs/v2.6.0.md),
 and [KCP+TLS configuration and migration](docs/kcp-tls.md).
 
 The final feature integration passed **316 all-feature tests** and **232 default-feature tests**; production line coverage was **94.0280% (5,369/5,710)**.
-All **15 isolated feature combinations** passed compilation and tests.
+All **15 isolated feature combinations** passed compilation and tests; CI now additionally covers the six Spate feature combinations.
 The [performance comparison](docs/kcp-tls-performance.md) retains all failed and successful runs,
 including the complete 18-cell rerun with **1,622,486 requests and matching responses**.
 Archives retain their **v2.5.0 development-snapshot** names and hashes; the version update
 does not imply a performance rerun or a public-network guarantee.
 
-Rust **1.99.1**, Tokio/bytes **1.52.3/1.11.1** and optional kcp-ovo **0.8.0** remain unchanged.
-TCP stays the default, and plain KCP stays unencrypted and unauthenticated. Existing
+This branch pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.8.0** and optional spate-udp **0.1.0**.
+TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)). Existing
 handlers and valid frame formats remain supported. Direct users of older upstream KCP
 configuration types must upgrade that dependency or use `lynn_kcp::KcpOptions`; see
 [KCP migration and scenarios](docs/kcp.md). Upgrades from before v2.4.0 still require removing
@@ -300,6 +300,8 @@ All examples are located in the [`examples/`](examples/) directory. Run them wit
 | `state_example` | `cargo run --example state_example` | **Global state injection** (`AppState<T>`) |
 | `middleware_example` | `cargo run --example middleware_example` | Request authentication, context injection, timeout and error mapping |
 | `session_push` | `cargo run --example session_push` | Register, return, push to the original session and await final close |
+| `kcp_echo` | `cargo run --example kcp_echo --features kcp` | Plaintext KCP echo (UDP, trusted networks) |
+| `spate_echo` | `cargo run --example spate_echo --features spate` | Plaintext Spate UDP echo (trusted networks only) |
 | `tls_example` | `cargo run --example tls_example --features tls` | **TLS 1.3 encrypted** server ↔ client |
 | `metrics_example` | `cargo run --example metrics_example --features metrics` | Prometheus metrics integration |
 
@@ -316,12 +318,13 @@ The **`echo_server_client`** and **`multi_route_service`** examples are the best
 | `metrics` | Prometheus integration (17 production metrics, HTTP /metrics endpoint) | ✅ (via `server`) |
 | `kcp` | Optional plaintext UDP/KCP transport using kcp-ovo 0.8.0 | opt-in |
 | `kcp-tls` | TLS 1.3 over KCP; enables `kcp` and `tls`, requires both runtime configurations | opt-in |
+| `spate` | Optional plaintext Spate UDP transport using spate-udp 0.1.0; cannot be combined with KCP or TLS | opt-in |
 | `tls` | TLS 1.3 transport encryption for server & client (rustls/ring) | ❌ opt-in |
 | `seaorm` | Built-in SeaORM support: `with_db(...)` + `DbConn` state handle | ❌ opt-in |
 
-> **Note**: `metrics` is automatically enabled when `server` is selected. To use it independently: `default-features = false, features = ["metrics"]`. `tls` and `seaorm` are disabled by default and must be enabled explicitly.
+> **Note**: `metrics` is automatically enabled when `server` is selected. To use it independently: `default-features = false, features = ["metrics"]`. `tls`, `kcp`, `kcp-tls`, `spate` and `seaorm` are disabled by default and must be enabled explicitly.
 
-`client` and `server` compile independently, including with `tls`, `kcp`, or `kcp-tls`. With no features enabled, the crate builds without either transport API. Examples, integration tests, and benchmark targets require their declared roles; CI also retains `kcp,tls` without `kcp-tls` to verify that an unapproved runtime combination fails explicitly.
+`client` and `server` compile independently, including with `tls`, `kcp`, `kcp-tls`, or `spate`. With no features enabled, the crate builds without either transport API. Examples, integration tests, and benchmark targets require their declared roles; CI also retains `kcp,tls` without `kcp-tls`, `client,server,spate,tls`, and `client,server,spate,kcp` to verify that unapproved runtime combinations fail explicitly. Spate cannot be combined with KCP or TLS; no transport mode falls back to another.
 
 The metrics HTTP endpoint accepts TCP-fragmented request lines for `/metrics` and `/health`.
 Each request line must end with CRLF within 1024 bytes and 5 seconds; oversized or incomplete
@@ -348,22 +351,24 @@ and OS retransmissions still require an external/manual collector. See
 | Method | Description | Default |
 |--------|-------------|---------|
 | `with_addr()` | Server listen address | `0.0.0.0:9177` |
-| `with_server_max_connections()` | Max accepted connections, including queued/TLS handshakes and active sessions (`None` = unlimited) | `100_000` |
+| `with_server_max_connections()` | Max accepted connections, including queued/TLS handshakes and active sessions (`None` = unlimited) | `1000` |
 | `with_server_max_taskpool_size()` | Async task pool size (throughput) | `512` |
 | `with_server_single_process_permit()` | Max queued/running requests per connection (0 = reject requests) | `14` |
-| `with_server_check_heart_interval()` | Heartbeat check interval (s) | `60` |
-| `with_server_check_heart_timeout_time()` | Heartbeat timeout (s) | `180` |
+| `with_server_check_heart_interval()` | Heartbeat check interval (s) | `5` |
+| `with_server_check_heart_timeout_time()` | Heartbeat timeout (s) | `30` |
 | `with_tcp_nodelay()` | TCP_NODELAY (disable Nagle) | `true` |
-| `with_tcp_keepalive_enabled()` | TCP keep-alive | `true` |
-| `with_tcp_keepalive_time_secs()` | Keep-alive interval (s) | `120` |
+| `with_tcp_keepalive_enabled()` | TCP keep-alive | `false` |
+| `with_tcp_keepalive_time_secs()` | Keep-alive interval (s) | `60` |
 | `with_message_header_mark()` | Custom message header mark | `0x23D9` |
 | `with_message_tail_mark()` | Custom message tail mark | `0x1E27` |
 | `with_max_connections_per_ip()` | Max active connections per IP (0 = disabled) | `10` |
-| `with_connection_rate_limit()` | Connection rate (per second) | `0` (disabled) |
+| `with_connection_rate_limit()` | Connection rate (per second; 0 = disabled) | `100` |
 | `with_read_timeout_secs()` | Read-idle timeout (s, 0 = disabled) | `0` |
 | `with_write_timeout_secs()` | Per-response write and shutdown timeout (s, 0 = disabled) | `0` |
-| `with_recv_buffer_size()` | Receive buffer (bytes) | `65535` |
-| `with_send_buffer_size()` | Send buffer (bytes) | `65535` |
+| `with_recv_buffer_size()` | Receive buffer (bytes) | `8192` |
+| `with_send_buffer_size()` | Send buffer (bytes) | `8192` |
+| `with_kcp()` *(feature `kcp`)* | Select plaintext KCP instead of TCP (see [KCP guide](docs/kcp.md)) | off |
+| `with_spate()` *(feature `spate`)* | Select plaintext Spate UDP instead of TCP (cannot be combined with KCP or TLS) | off |
 | `with_tls()` *(feature `tls`)* | Enable TLS 1.3 with a `TlsServerConfig` | off |
 | `with_tls_cert_paths()` *(feature `tls`)* | Enable TLS 1.3 from PEM cert/key paths | off |
 
@@ -387,6 +392,8 @@ Every response is flushed, including small TLS responses; zero disables the dead
 | `with_reconnect_max_attempts()` | Connect attempts per session (initial connect & each reconnect) | `3` |
 | `with_reconnect_interval_secs()` | Delay between attempts (s) | `1` |
 | `with_connect_timeout_secs()` | Per-attempt connect/TLS-handshake timeout (s) | `3` |
+| `with_kcp()` *(feature `kcp`)* | Select plaintext KCP instead of TCP (see [KCP guide](docs/kcp.md)) | off |
+| `with_spate()` *(feature `spate`)* | Select plaintext Spate UDP instead of TCP (cannot be combined with KCP or TLS) | off |
 | `with_tls()` *(feature `tls`)* | Enable TLS 1.3 with a `TlsClientConfig` (CA, SNI, mTLS) | off |
 
 The client flushes each frame, so TLS backpressure does not leave the last request waiting
@@ -399,7 +406,7 @@ immediately close. Zero explicitly disables this delay; dropping the client canc
 
 ---
 
-### TCP Or KCP
+### TCP, KCP Or Spate
 
 TCP remains the default. Enable `kcp`, then use
 `LynnServerConfigBuilder::with_kcp(KcpConfig::default())` and
@@ -450,8 +457,8 @@ split into bounded KCP messages. `send_data` means local queue acceptance;
 KCP flush waits for transport ACKs, **not application delivery**. Complete an
 application-level exchange before dropping its owner.
 
-Rust **1.99.1** is required. This project retains exact Tokio/bytes pins at
-**1.52.3/1.11.1** (including default TCP builds), although kcp-ovo 0.8.0 now accepts
+Rust **1.100.1** is required. This project retains exact Tokio/bytes pins at
+**1.54.1/1.12.2** (including default TCP builds), although kcp-ovo 0.8.0 now accepts
 compatible dependency ranges. The pinned kcp-ovo **0.8.0** retains the fixes for the global allocator conflict
 ([#36](https://github.com/cherish-ltt/kcp-ovo/issues/36)) and timeout backoff/deadlines
 ([#38](https://github.com/cherish-ltt/kcp-ovo/issues/38)); application-owned allocators
@@ -466,6 +473,76 @@ Applications passing a separately imported upstream configuration must also upgr
 that dependency to 0.8.0, or use the `lynn_kcp::KcpOptions` re-export to avoid versioned type mismatches.
 See [KCP transport contract](docs/kcp.md)
 for lifecycle, bounds, metrics, security, interoperability and test details.
+
+#### Spate UDP (feature `spate`)
+
+Spate is an additional **opt-in plaintext UDP transport** built on the pinned
+`spate-udp =0.1.0` crate. Enable `spate`, then call
+`LynnServerConfigBuilder::with_spate(SpateConfig::default())` and
+`LynnClientConfigBuilder::with_spate(SpateConfig::default())`, importing
+`lynn_tcp::lynn_spate::SpateConfig` (and `SpateOptions` for the re-exported
+`spate_udp::EndpointConfig`). Both endpoints must use this adapter and the same
+configuration; handlers, framing, routes, state, middleware and session APIs are
+unchanged. A single instance listens on one transport only.
+
+Spate is **plaintext and unauthenticated**, and it is not compatible with
+standard QUIC, KCP or raw upstream high-level API users. HELLO
+`\0lynn-spate/1` only confirms adapter readiness, not identity. Use it only on
+trusted networks; use TCP+TLS or `kcp-tls` for untrusted networks. `spate` cannot
+be combined with `kcp` or `tls`: server and client reject that configuration at
+runtime with `LynnError::Config` (`Spate cannot be combined with KCP` /
+`Spate cannot be combined with TLS`); there is no automatic fallback to TCP.
+
+```rust
+use lynn_tcp::{
+    lynn_client::LynnClientConfigBuilder,
+    lynn_server::LynnServerConfigBuilder,
+    lynn_spate::SpateConfig,
+};
+
+let server = LynnServerConfigBuilder::new()
+    .with_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .build();
+let client = LynnClientConfigBuilder::new()
+    .with_server_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .build();
+```
+
+`SpateConfig::default()` enforces a single stream (`max_concurrent_streams = 1`,
+stream id `1`), disables migration stdout logging (`log_migrations = false`),
+sets `idle_timeout = Some(60s)` and bounds `flush`/`shutdown` ACK waits with
+`flush_timeout = Some(30s)` (`None` waits forever; zero is rejected). The adapter
+replaces upstream's no-op `Stream::poll_flush` with `Connection::flush()` and
+drives FIN plus a bounded ACK flush on shutdown. `flush` waits for transport ACKs,
+**not application delivery**; missing ACK returns `TimedOut` and terminates the
+connection without retrying partially written frames. Server handshakes are
+bounded by `server_max_reactor_taskpool_size` and a 10-second deadline;
+`EndpointConfig::max_connections` is capped to the configured server connection
+limit when `Some(max)` is set (with `None` the upstream default 10,000 still
+applies). Drop is asynchronous cancellation.
+
+Native `spate-udp 0.1.0` boundaries remain: **no in-order receive flow control**
+(the ready queue uses an unbounded channel; `max_stream_ooo_bytes` bounds only
+out-of-order data), **no path validation on connection migration** (and Lynn's
+address-keyed online table keeps the original handshake address), **DPLPMTUD
+probing cannot be disabled** (default 1337 grows to 4096/8960 after warmup), and
+`SessionObserver` only approximates wrapper release (there is no upstream
+`wait_closed`, and actor exit/peer ACK is not proven). See
+[Spate configuration and native limitations](docs/spate.md) for the full contract.
+
+```sh
+cargo run --example spate_echo --features spate
+# Isolated client: default-features = false, features = ["client", "spate"]
+# Isolated server: default-features = false, features = ["server", "spate"]
+LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
+```
+
+Spate does not claim a performance advantage or TCP/KCP parity; validate on the
+target network and retain failed runs. Rust **1.100.1** and exact Tokio/bytes
+pins **1.54.1/1.12.2** are required (also for default TCP builds), with
+`spate-udp =0.1.0` and `kcp-ovo =0.8.0` pinned.
 
 ### KCP + TLS 1.3 (feature `kcp-tls`)
 

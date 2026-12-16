@@ -15,14 +15,14 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.99.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
   </a>
 </p>
 </div>
 
 [English](https://github.com/cherish-ltt/lynn_tcp/blob/main/README.md) | 简体中文
 
-**Lynn_tcp** 是基于 Tokio 构建的轻量级异步 TCP 框架，支持显式启用 KCP 传输。
+**Lynn_tcp** 是基于 Tokio 构建的轻量级异步 TCP 框架，支持显式启用 KCP、Spate UDP 与 TLS 传输。
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
@@ -49,13 +49,13 @@
 [排空停机指南](docs/graceful-shutdown.md) 和 [KCP+TLS 配置与迁移](docs/kcp-tls.md)。
 
 最终功能集成通过 **316 项全 feature 测试**和 **232 项默认 feature 测试**，生产代码行覆盖率为 **94.0280%（5,369/5,710）**。
-**15 组独立 feature 组合**的编译和测试全部通过。
+**15 组独立 feature 组合**的编译和测试全部通过；CI 现已额外覆盖 6 组 Spate 组合。
 [性能对照](docs/kcp-tls-performance.md) 保留所有失败和成功轮次，包括完整重跑的 18 格结果：
 请求与响应各 **1,622,486** 条。存档保留 **v2.5.0 开发快照**名称与哈希；版本更新不代表
 重新测量性能，也不提供公网表现保证。
 
-Rust **1.99.1**、Tokio/bytes **1.52.3/1.11.1** 与可选 kcp-ovo **0.8.0** 不变。
-TCP 保持默认，明文 KCP 仍不加密、不认证；现有 Handler 与合法帧格式继续支持。
+本分支锁定 Rust **1.100.1**、Tokio/bytes **1.54.1/1.12.2**、可选 kcp-ovo **0.8.0** 与可选 spate-udp **0.1.0**。
+TCP 保持默认，明文 KCP 仍不加密、不认证；Spate 是额外的显式启用明文 UDP 传输（详见 [Spate 配置与原生限制](docs/spate.md)）。现有 Handler 与合法帧格式继续支持。
 直接使用旧版上游 KCP 配置类型的应用须同步升级该依赖或使用 `lynn_kcp::KcpOptions`，
 详见 [KCP 迁移与建议场景](docs/kcp.md)。从 v2.4.0 之前升级仍须删除重复的
 内置 [指标累加](METRICS.md)，更早版本用户还须适配
@@ -290,6 +290,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `state_example` | `cargo run --example state_example` | **全局状态注入**（`AppState<T>`） |
 | `middleware_example` | `cargo run --example middleware_example` | 请求鉴权、上下文注入、超时与错误映射 |
 | `session_push` | `cargo run --example session_push` | 注册后返回、向原会话推送并等待最终关闭 |
+| `kcp_echo` | `cargo run --example kcp_echo --features kcp` | 明文 KCP 回显（UDP，可信网络） |
+| `spate_echo` | `cargo run --example spate_echo --features spate` | 明文 Spate UDP 回显（仅限可信网络） |
 | `tls_example` | `cargo run --example tls_example --features tls` | **TLS 1.3 加密**服务器 ↔ 客户端 |
 | `metrics_example` | `cargo run --example metrics_example --features metrics` | Prometheus 指标集成演示 |
 
@@ -306,12 +308,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `metrics` | Prometheus 集成（17 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
 | `kcp` | 基于 kcp-ovo 0.8.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
+| `spate` | 基于 spate-udp 0.1.0 的可选明文 Spate UDP 传输；不可与 KCP 或 TLS 混用 | 默认关闭 |
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 
-> **注意**: 选择 `server` 特性时 `metrics` 会自动启用。单独使用：`default-features = false, features = ["metrics"]`。`tls` 与 `seaorm` 默认关闭，必须显式启用。
+> **注意**: 选择 `server` 特性时 `metrics` 会自动启用。单独使用：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate` 与 `seaorm` 默认关闭，必须显式启用。
 
-`client` 与 `server` 可独立编译，也可分别搭配 `tls`、`kcp` 或 `kcp-tls`。未启用任何 feature 时，crate 仍可构建，但不提供两种传输 API。示例、集成测试及基准目标须启用其声明的角色；CI 还保留未启用 `kcp-tls` 的 `kcp,tls` 组合，验证未经显式开启的运行时组合会报错。
+`client` 与 `server` 可独立编译，也可分别搭配 `tls`、`kcp`、`kcp-tls` 或 `spate`。未启用任何 feature 时，crate 仍可构建，但不提供两种传输 API。示例、集成测试及基准目标须启用其声明的角色；CI 还保留未启用 `kcp-tls` 的 `kcp,tls` 组合，以及 `client,server,spate,tls`、`client,server,spate,kcp`，验证未经显式允许的运行时组合会报错。Spate 不可与 KCP 或 TLS 混用，任何传输模式都不会回退到另一种。
 
 metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达。
 请求行必须在 1024 字节内以 CRLF 结束，并在 5 秒内收齐；超长或不完整的请求会关闭连接。
@@ -335,22 +338,24 @@ metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达
 | 方法 | 说明 | 默认值 |
 |------|------|--------|
 | `with_addr()` | 服务器监听地址 | `0.0.0.0:9177` |
-| `with_server_max_connections()` | 已接受连接总上限，包含排队、TLS 握手与在线会话（`None` = 不限制） | `100_000` |
+| `with_server_max_connections()` | 已接受连接总上限，包含排队、TLS 握手与在线会话（`None` = 不限制） | `1000` |
 | `with_server_max_taskpool_size()` | 异步任务池大小（吞吐量） | `512` |
 | `with_server_single_process_permit()` | 每连接排队及执行中的请求上限（0=拒绝请求） | `14` |
-| `with_server_check_heart_interval()` | 心跳检测间隔（秒） | `60` |
-| `with_server_check_heart_timeout_time()` | 心跳超时时间（秒） | `180` |
+| `with_server_check_heart_interval()` | 心跳检测间隔（秒） | `5` |
+| `with_server_check_heart_timeout_time()` | 心跳超时时间（秒） | `30` |
 | `with_tcp_nodelay()` | TCP_NODELAY（禁用 Nagle 算法） | `true` |
-| `with_tcp_keepalive_enabled()` | TCP 保活 | `true` |
-| `with_tcp_keepalive_time_secs()` | 保活间隔（秒） | `120` |
+| `with_tcp_keepalive_enabled()` | TCP 保活 | `false` |
+| `with_tcp_keepalive_time_secs()` | 保活间隔（秒） | `60` |
 | `with_message_header_mark()` | 自定义消息头标记 | `0x23D9` |
 | `with_message_tail_mark()` | 自定义消息尾标记 | `0x1E27` |
 | `with_max_connections_per_ip()` | 每 IP 活跃连接上限（0=禁用） | `10` |
-| `with_connection_rate_limit()` | 连接速率限制（每秒，0=禁用） | `0` |
+| `with_connection_rate_limit()` | 连接速率限制（每秒，0=禁用） | `100` |
 | `with_read_timeout_secs()` | 读取空闲超时（秒，0=禁用） | `0` |
 | `with_write_timeout_secs()` | 单次响应写入及关闭超时（秒，0=禁用） | `0` |
-| `with_recv_buffer_size()` | 接收缓冲区（字节） | `65535` |
-| `with_send_buffer_size()` | 发送缓冲区（字节） | `65535` |
+| `with_recv_buffer_size()` | 接收缓冲区（字节） | `8192` |
+| `with_send_buffer_size()` | 发送缓冲区（字节） | `8192` |
+| `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](docs/kcp.md)） | 关闭 |
+| `with_spate()` *（feature `spate`）* | 选择明文 Spate UDP 而非 TCP（不可与 KCP 或 TLS 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsServerConfig` 开启 TLS 1.3 | 关闭 |
 | `with_tls_cert_paths()` *（feature `tls`）* | 从 PEM 证书/私钥路径开启 TLS 1.3 | 关闭 |
 
@@ -372,6 +377,8 @@ I/O 超时适用于明文 TCP 和握手后的 TLS。每次收到字节都会重�
 | `with_reconnect_max_attempts()` | 每轮连接尝试次数（初始连接与每次重连） | `3` |
 | `with_reconnect_interval_secs()` | 两次尝试的间隔（秒） | `1` |
 | `with_connect_timeout_secs()` | 单次连接/TLS 握手超时（秒） | `3` |
+| `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](docs/kcp.md)） | 关闭 |
+| `with_spate()` *（feature `spate`）* | 选择明文 Spate UDP 而非 TCP（不可与 KCP 或 TLS 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsClientConfig` 开启 TLS 1.3（CA、SNI、mTLS） | 关闭 |
 
 客户端逐帧刷新，TLS 背压解除后最后一条请求不必等待后续消息或心跳。
@@ -382,7 +389,7 @@ I/O 超时适用于明文 TCP 和握手后的 TLS。每次收到字节都会重�
 
 ---
 
-### TCP 或 KCP
+### TCP、KCP 或 Spate
 
 TCP 保持默认。启用 `kcp` 后，分别使用
 `LynnServerConfigBuilder::with_kcp(KcpConfig::default())` 和
@@ -426,8 +433,8 @@ LYNN_BENCH_TRANSPORT=kcp cargo bench --features kcp --bench benchmark -- --model
 上限，拆分为有界 KCP 消息。`send_data` 表示本地入队，KCP flush 等待传输 ACK，
 **不代表业务交付**；释放 owner 前应完成应用层确认交互。
 
-要求 Rust **1.99.1**。尽管 kcp-ovo 0.8.0 已允许兼容依赖范围，本项目仍将 Tokio/bytes 精确锁定为
-**1.52.3/1.11.1**（包括默认 TCP 构建）。锁定的 kcp-ovo **0.8.0** 保留全局分配器冲突
+要求 Rust **1.100.1**。尽管 kcp-ovo 0.8.0 已允许兼容依赖范围，本项目仍将 Tokio/bytes 精确锁定为
+**1.54.1/1.12.2**（包括默认 TCP 构建）。锁定的 kcp-ovo **0.8.0** 保留全局分配器冲突
 （[#36](https://github.com/cherish-ltt/kcp-ovo/issues/36)）与超时退避/重传期限
 （[#38](https://github.com/cherish-ltt/kcp-ovo/issues/38)）修复，支持应用自选全局分配器。
 上游仍启用 Tokio `full`；适配层在上游字节 API 边界改用借用切片与 `Vec<u8>`，自定义 fast 配置不变。
@@ -438,6 +445,63 @@ KCP 仍默认关闭且不承诺更快。
 应用若直接传入另行依赖的上游配置类型，须同步升级该依赖至 0.8.0，或使用
 `lynn_kcp::KcpOptions` 重导出，避免不同版本的 Rust 类型不匹配。
 生命周期、内存边界、指标、安全、互操作与测试见 [KCP 传输契约](docs/kcp.md)。
+
+#### Spate UDP（feature `spate`）
+
+Spate 是基于精确锁定 `spate-udp =0.1.0` 的额外**显式启用明文 UDP 传输**。启用 `spate` 后，在两端分别调用
+`LynnServerConfigBuilder::with_spate(SpateConfig::default())` 和
+`LynnClientConfigBuilder::with_spate(SpateConfig::default())`，配置类型从
+`lynn_tcp::lynn_spate::SpateConfig` 导入（底层 `spate_udp::EndpointConfig` 以 `SpateOptions` 重导出）。
+双端必须都使用本适配及相同配置；Handler、帧格式、路由、状态、中间件与会话 API 均不变。
+单个实例只监听一种传输。
+
+Spate **明文且不认证**，不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用。HELLO
+`\0lynn-spate/1` 仅确认适配就绪，不代表身份认证。仅限可信网络使用；不可信网络应使用 TCP+TLS 或 `kcp-tls`。
+`spate` 不可与 `kcp` 或 `tls` 混用：服务端与客户端会在运行时返回 `LynnError::Config`
+（`Spate cannot be combined with KCP` / `Spate cannot be combined with TLS`），不会自动回退到 TCP。
+
+```rust
+use lynn_tcp::{
+    lynn_client::LynnClientConfigBuilder,
+    lynn_server::LynnServerConfigBuilder,
+    lynn_spate::SpateConfig,
+};
+
+let server = LynnServerConfigBuilder::new()
+    .with_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .build();
+let client = LynnClientConfigBuilder::new()
+    .with_server_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .build();
+```
+
+`SpateConfig::default()` 强制单流（`max_concurrent_streams = 1`，stream id `1`），关闭迁移 stdout 日志
+（`log_migrations = false`），设置 `idle_timeout = Some(60s)`，并用 `flush_timeout = Some(30s)` 约束
+`flush`/`shutdown` 的 ACK 等待（`None` 表示无限等待；零值被拒绝）。适配用 `Connection::flush()` 替换上游
+空操作的 `Stream::poll_flush`，并在关闭时驱动 FIN 加有界 ACK 刷新。`flush` 等待传输 ACK，**不代表应用层交付**；
+缺失 ACK 返回 `TimedOut` 并终止连接，不重试可能已部分写出的帧。服务端握手并发受
+`server_max_reactor_taskpool_size` 限制并有 10 秒总期限；服务端配置 `Some(max)` 时
+`EndpointConfig::max_connections` 会压到不超过该连接上限（`None` 时仍受上游默认 10,000 约束）。
+Drop 是异步取消。
+
+`spate-udp 0.1.0` 原生边界仍然存在：**没有按序接收流控**（按序就绪队列使用无界 channel；
+`max_stream_ooo_bytes` 只限制乱序缓冲）、**连接迁移无路径校验**（Lynn 按地址索引的在线表仍保留握手时初始地址）、
+**DPLPMTUD 探测不可关闭**（默认 1337 在预热后提升到 4096/8960），以及 `SessionObserver` 只近似观察
+wrapper 释放（上游没有 `wait_closed`，不能证明 actor 已退出或对端已 ACK）。完整契约见
+[Spate 配置与原生限制](docs/spate.md)。
+
+```sh
+cargo run --example spate_echo --features spate
+# 独立客户端：default-features = false, features = ["client", "spate"]
+# 独立服务端：default-features = false, features = ["server", "spate"]
+LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
+```
+
+Spate 不声明性能优势或与 TCP/KCP 持平；请在目标网络验证并保留失败轮次。
+要求 Rust **1.100.1** 以及精确锁定的 Tokio/bytes **1.54.1/1.12.2**（默认 TCP 构建同样适用），
+并锁定 `spate-udp =0.1.0` 与 `kcp-ovo =0.8.0`。
 
 ### KCP + TLS 1.3（feature `kcp-tls`）
 
