@@ -2,7 +2,7 @@
 name = "lynn_tcp"
 version = "2.6.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 authors = ["lynn_tcp Contributors"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -13,13 +13,13 @@ keywords = ["tcp" , "tcp-server" , "tcp-client" , "network" , "lynn"]
 
 # 异步运行时
 [dependencies]
-tokio = { version = "=1.52.3", features = ["macros","net","sync","rt-multi-thread","time","io-util"] }
+tokio = { version = "=1.54.1", features = ["macros","net","sync","rt-multi-thread","time","io-util"] }
 
 # 可选：KCP 传输（使用底层控制块，不使用高层消息监听器）
 kcp-ovo = { version = "=0.8.0", default-features = false, optional = true }
 
 # 数据结构与并发容器
-bytes = "=1.11.1"
+bytes = "=1.12.2"
 crossbeam-deque = "=0.8.8"
 dashmap = "=6.2.1"
 lazy_static = "=1.5.0"
@@ -64,7 +64,7 @@ seaorm=["dep:sea-orm"]
 # 测试与示例专用依赖
 [dev-dependencies]
 # 虚拟时钟回归测试
-tokio = { version = "=1.52.3", features = ["test-util"] }
+tokio = { version = "=1.54.1", features = ["test-util"] }
 # TLS 集成测试与示例用的临时证书生成
 rcgen = "=0.14.10"
 # 基准测试中提升/检查文件描述符上限
