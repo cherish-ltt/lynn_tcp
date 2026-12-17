@@ -1,6 +1,6 @@
 # Spate UDP 传输（feature `spate`）
 
-`spate` 是默认关闭的纯 Spate UDP 传输适配，基于精确锁定的 `spate-udp =0.1.0`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时应继续使用 TCP+TLS 或 `kcp-tls`。
+`spate` 是默认关闭的纯 Spate UDP 传输适配，基于精确锁定的 `spate-udp =0.1.2026121723`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时应继续使用 TCP+TLS 或 `kcp-tls`。
 
 ## 特性与运行互斥
 
@@ -19,7 +19,7 @@ CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,serv
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.0", features = ["spate"] }
+lynn_tcp = { version = "=2.7.1", features = ["spate"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -54,7 +54,7 @@ let client = LynnClientConfigBuilder::new()
 | `endpoint.log_migrations` | `false` | 禁用上游 `println!`，避免污染 `READY <port>` stdout 及泄露对端地址 |
 | `endpoint.idle_timeout` | `Some(60s)` | 上游默认 30s；可设为 `None` 或非零时长 |
 | `flush_timeout` | `Some(30s)` | `flush`/`shutdown` 等待传输 ACK 的期限；`None` 表示无限等待 |
-| `endpoint.max_chunk_size` | `1337`（上游默认） | 合法范围 `1..=9181`；有效分块会由 DPLPMTUD 提升至 8960，见下文限制 |
+| `endpoint.max_chunk_size` | `1337`（上游默认） | 合法范围 `1..=9181`；有效分块会由 DPLPMTUD 提升至 9181，见下文限制 |
 | `endpoint.max_connections` | `10_000`（上游默认） | 服务端 `Some(max)` 时进一步压到 `<= max.max(1)` |
 | `endpoint.max_stream_ooo_bytes` | `4 MiB`（上游默认） | 仅限制乱序重组缓冲，不限制按序接收队列 |
 
@@ -97,20 +97,20 @@ let _ = SpateOptions::default();
 - 写入沿用上游 `Stream::poll_write` 的分片/拷贝语义；`flush` 失败会终止当前连接，框架不会重试可能已部分写出的帧。`flush` 只表示对端 Spate 传输层 ACK，**不代表**对端 Handler 完成、业务持久化或应用层交付；需要确认交付时须完成应用层请求/响应交互。
 - 上游 `poll_read` 在正常 FIN 与连接终止/错误时都可能返回 `Ok(0)`；适配层无法把两者可靠区分，因此读取端看到 EOF 时按框架正常 EOF 排空处理，而框架自身的非法帧/长度/标记错误仍会显式终止连接并回收会话。
 - 适配不使用上游 `Connection::close`（该调用只发送一次 `ConnectionClose`，不保证对端收到或确认）；正常关闭依赖 FIN + `flush_timeout`，`Drop`/`abort` 则是异步强制取消，不保证排空或优雅关闭。
-- `SessionObserver` 的 Spate completion 来自 `SpateStream` 内部的 watch sender，在两个拆分半部实际析构后关闭；它只是 wrapper 释放的近似观察，**不能**证明上游 `ConnectionActor` 任务已经退出、对端已收到 FIN/ACK 或业务已完成。`spate-udp 0.1.0` 没有公开 `wait_closed` 一类 API，适配层不伪造该保证。
+- `SessionObserver` 的 Spate completion 来自 `SpateStream` 内部的 watch sender，在两个拆分半部实际析构后关闭；它只是 wrapper 释放的近似观察，**不能**证明上游 `ConnectionActor` 任务已经退出、对端已收到 FIN/ACK 或业务已完成。`spate-udp 0.1.2026121723` 没有公开 `wait_closed` 一类 API，适配层不伪造该保证。
 
 ## 原生限制与安全边界
 
-以下限制来自 `spate-udp 0.1.0` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
+以下限制来自 `spate-udp 0.1.2026121723` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
 
 1. **明文、无认证、无加密。** HELLO 只是适配兼容与双向就绪校验，不是身份认证或安全令牌。任意能向服务端 UDP 端口发送合法 `spate-udp` 数据报的客户端都可以触发服务端创建连接与握手任务（受连接/握手配额约束）；服务端不验证源地址、不提供 cookie 握手、抗放大或公网 DoS 防护。只在可信内网/回环/实验环境使用；公网或不可信网络应使用 TCP+TLS 或 `kcp-tls`。
 2. **没有按序接收流控。** 上游把按序就绪的流数据写入 `mpsc::unbounded_channel()`，读端消费慢时该队列可无限增长；`max_stream_ooo_bytes`（默认 4 MiB）只约束乱序重组缓冲，不约束按序队列。应用必须限制请求速率/payload，并避免对不可信对端暴露无限读取的业务；不能依赖框架或 Spate 自动背压保护接收内存。
 3. **连接迁移无路径校验。** 任意携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`（不要求挑战/验证），并重置 PMTUD 状态。CID 由客户端本地端口哈希生成，不是秘密，不能作为认证凭据。Lynn 服务端的在线表、广播和 `InputBufVO::get_input_addr()` 仍以握手时的初始 `SocketAddr` 为键，迁移后不会重新映射；业务若按地址识别会话或授权，必须自行考虑该差异，不能假设地址稳定或已验证。默认 `log_migrations = false` 可避免迁移日志打印到 stdout 泄露对端地址。
-4. **DPLPMTUD 探测阶梯不可独立关闭。** 上游默认 `max_chunk_size = 1337`，候选阶梯为 `4096` 与 `8960` 字节（`PMTU_MAX_CANDIDATE = 8960`，`max_chunk_size` 合法范围 `1..=9181`）。即使保持默认 1337，预热 32 个已确认包后上游仍会自动探测 4096，再探测 8960，并把实际有效分块提升到 `4096`/`8960`（探测目标受 `9181` 数据报上限约束）；探测失败/超限重传会回退到配置分块，达到重试上限后停止探测。没有独立开关可禁用该探测：只有把 `max_chunk_size` 设为 `>= 8960` 时上游初始即视为完成、不再探测，但此时有效分块一开始就是 8960，并非关闭探测而保留 1337。评估 MTU/UDP 分片与流量开销时必须计入该行为。
+4. **DPLPMTUD 探测阶梯不可独立关闭。** 上游默认 `max_chunk_size = 1337`，候选阶梯为 `4096` 与 `9181` 字节（`PMTU_MAX_CANDIDATE = 9181`，即 `MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19`，`max_chunk_size` 合法范围 `1..=9181`）。即使保持默认 1337，预热 `4` 个已确认包后上游仍会自动探测 4096，再探测 9181，并把实际有效分块提升到 `4096`/`9181`；探测失败/超限重传会回退到配置分块，达到重试上限后停止探测。没有独立开关可禁用该探测：只有把 `max_chunk_size` 设为 `9181` 时上游初始即视为完成、不再探测，但此时有效分块一开始就是 9181，并非关闭探测而保留 1337。评估 MTU/UDP 分片与流量开销时必须计入该行为。
 5. **空闲回收与不可达对端。** `idle_timeout` 默认 60 秒；上游在成功发送数据报和收到入站数据报时都会刷新 `last_activity`，因此对端不可达但仍有在途数据重传时，`idle_timeout` 可能持续被刷新，无法及时回收该连接。适配的 `flush_timeout`（默认 30 秒）只约束 `flush`/`shutdown` 的 ACK 等待；没有在途写入的空闲连接仍由 `idle_timeout` 回收。Drop/abort 异步取消，不等待对端。
-6. **单流、单连接约束与上游队列。** 适配强制 `max_concurrent_streams = 1` 且只使用 `stream_id = 1`，拒绝其他 stream id；上游 `Endpoint` 默认 `max_connections = 10_000`，每个连接有界写通道（容量 512）与有界 demux 队列（2048），乱序配额满时会丢弃乱序数据且不 ACK，依赖重传恢复；这些边界不等于接收端应用内存有界。
+6. **单流、单连接约束与上游队列。** 适配强制 `max_concurrent_streams = 1` 且只使用 `stream_id = 1`，拒绝其他 stream id；上游 `Endpoint` 默认 `max_connections = 10_000`，每个连接有界写通道（容量 32，单块写分片上限 64 KiB）与有界 demux 批通道（128 批），乱序配额满时会丢弃乱序数据且不 ACK，依赖重传恢复；这些边界不等于接收端应用内存有界。
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入并完成刷新后增加。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
-8. **互通与上游版本。** 双端必须都使用本适配及相同模式；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.1.0`（其 MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；上游 0.1.0 仍是早期版本，后续升级需重新核对 API 与上述限制。
+8. **互通与上游版本。** 双端必须都使用本适配及相同模式；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.1.2026121723`（其 MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；后续上游升级仍需重新核对 API 与上述限制，升级对照见 [spate-udp 0.1.2026121723 升级复测](spate-v0.1.2026121723-validation.md)。
 
 ## 启动、排空与关闭
 
@@ -129,7 +129,7 @@ cargo test --locked --all-features --lib infrastructure::spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/spate_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate，并输出结构化 JSON 与 manifest；Debian 13 的 132 轮对照、失败轮次与适用边界见 [Spate 性能对照](spate-performance.md)。该结果仅适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
+`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/spate_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate，并输出结构化 JSON 与 manifest；Debian 13 下 `0.1.0` 基线 132 轮对照见 [Spate 性能对照](spate-performance.md)，`0.1.2026121723` 升级回归与 132 轮三方复测见 [spate-udp 0.1.2026121723 升级复测](spate-v0.1.2026121723-validation.md)。结果均只适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
 
 回归覆盖：
 
@@ -146,4 +146,4 @@ LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --m
 - 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。
 - 需要 TLS/KCP+TLS：继续使用既有 TCP+TLS 或 `kcp-tls`；Spate 无加密/认证，`with_spate` 与 `with_tls` 混用会被拒绝。
 - 适用场景：可信内网、回环、实验/受控 UDP 链路的吞吐或行为验证；不建议作为公网敏感业务传输。Spate 的性能、丢包行为和长期稳定性需在目标环境实测后评估，不应仅凭回环或单一仿真结果推广。
-- 相关文档：TCP/TLS 与通用配置见 [README.md](../README.md) / [README_ZH.md](../README_ZH.md)，KCP 见 [kcp.md](kcp.md)，KCP+TLS 见 [kcp-tls.md](kcp-tls.md)，性能对照见 [spate-performance.md](spate-performance.md)，限时排空见 [graceful-shutdown.md](graceful-shutdown.md)，原会话见 [session-handles.md](session-handles.md)。
+- 相关文档：TCP/TLS 与通用配置见 [README.md](../README.md) / [README_ZH.md](../README_ZH.md)，KCP 见 [kcp.md](kcp.md)，KCP+TLS 见 [kcp-tls.md](kcp-tls.md)，0.1.0 性能对照见 [spate-performance.md](spate-performance.md)，0.1.2026121723 升级验证见 [spate-v0.1.2026121723-validation.md](spate-v0.1.2026121723-validation.md)，限时排空见 [graceful-shutdown.md](graceful-shutdown.md)，原会话见 [session-handles.md](session-handles.md)。

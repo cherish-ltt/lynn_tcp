@@ -293,7 +293,8 @@ docs/
 ├── kcp-v0.6.0-validation.md # kcp-ovo 0.5.2/0.6.0 配对复测
 ├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
 ├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
-├── spate-performance.md # TCP/KCP(fast)/Spate Debian 13 tc netem 弱网对照
+├── spate-performance.md # TCP/KCP(fast)/Spate (0.1.0) Debian 13 tc netem 弱网基线对照
+├── spate-v0.1.2026121723-validation.md # spate-udp 0.1.2026121723 升级验证与 132 轮三方复测
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
 ├── graceful-shutdown.md # 限时排空、准入边界、结果与取消契约
 ├── middleware-performance.md # 中间件独立进程性能对照与复测方法
@@ -339,7 +340,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.1.0`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP/TLS 运行时互斥，详见 §10.30 | ❌ |
+| `spate` | `spate-udp`（`=0.1.2026121723`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP/TLS 运行时互斥，详见 §10.30 / §10.32 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
 
@@ -535,3 +536,9 @@ docs/
 
 - 可选 `spate` 传输（`spate-udp =0.1.0`）以及 Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2` 工具链/依赖升级归入 v2.7.0；版本更新同步 `Cargo.toml`、`Cargo.lock`、双语 README、当前配置示例、`METRICS.md`、`docs/kcp.md`、`docs/spate.md`、中文更新日志 `docs/update_logs/v2.7.0.md` 及英文版本历史 `docs/version.md`。
 - 发布前 `tc netem` 三方对照样本保留采样时的 `v2.6.0-arm64-tcp-kcp-spate-study.json` 原名、集成提交哈希 `963f20c` 与全部失败/不完整轮次，不得将版本更新描述为重新测量；GitHub Release 和 crates.io 发布必须分别核实。
+
+### 10.32 spate-udp 0.1.2026121723 升级与 v2.7.1 发布记录
+
+- 将 `Cargo.toml` / `Cargo.lock` 的可选 `spate-udp` 精确锁定升级至 `=0.1.2026121723` 并随 `v2.7.1` 发布；同步 `Cargo.toml`、`Cargo.lock`、双语 README、当前配置示例、`METRICS.md`、`docs/kcp.md`、`docs/spate.md`、中文更新日志 `docs/update_logs/v2.7.1.md` 及英文版本历史 `docs/version.md`（不修改 `v2.7.0` 历史更新日志与 `v2.6.0-arm64-tcp-kcp-spate-study.json` 基线样本）。
+- 上游边界更新（适配层契约与互斥不变）：DPLPMTUD 探测阶梯上探至 `4096/9181`（`PMTU_WARMUP_ACKS=4` 预热，`max_chunk_size=9181` 时初始完成不再探测），连接有界写通道容量 `32`（`STREAM_WRITE_BLOCK = 64 KiB`）、demux 批通道容量 `128` 批；明文无认证、无按序接收流控（`mpsc::unbounded_channel()`）、迁移无路径校验、`Stream::poll_flush` 为空操作及 `SessionObserver` 近似析构的原生限制保持不变。
+- `benches/spate_compare.py` 动态读取 `Cargo.toml` / `Cargo.lock` 版本写入 `meta`；Debian 13 下发布前同矩阵 132 轮对照结果（采样于 `f19d237` + 升级补丁，含 18 轮 `receive_timeout` 不完整记录与 qdisc 统计）存档于 `docs/benchmark/v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json`（保留原名与哈希，不把发布动作描述为重新测量），分析报告见 `docs/spate-v0.1.2026121723-validation.md`；GitHub Release 和 crates.io 发布必须分别核实。

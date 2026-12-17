@@ -1,5 +1,27 @@
 # Version Note
 
+### v2.7.1
+
+#### v2.7.1
+
+Release notes dated 2026-12-18. This patch release upgrades the optional `spate-udp` dependency from `=0.1.0` to `=0.1.2026121723` while keeping Rust **1.100.1**, `tokio =1.54.1`, `bytes =1.12.2`, `kcp-ovo =0.8.0`, and all default TCP/TLS/KCP/`kcp-tls` behavior unchanged. See the [full changelog](update_logs/v2.7.1.md), [Spate guide](spate.md), and [0.1.2026121723 upgrade validation](spate-v0.1.2026121723-validation.md).
+
+1.build / perf — upgrade `spate-udp` to `=0.1.2026121723`
+
+- Bump `spate-udp` in `Cargo.toml` / `Cargo.lock` to `=0.1.2026121723` (checksum `41f8939524468b6a3eb6ee779978223b438b4d4a3dbbd49027a7a0a3c1aebbda`), retaining full adapter compatibility in `src/infrastructure/spate/*` with no public API breakage.
+- Reflect updated upstream `0.1.2026121723` internals in [spate.md](spate.md): `u128` sliding-window ACKs, redundant tail/PTO `dup_group` retirement, batched demux/emit (`DEMUX_CONN_CHANNEL_CAP = 128`, `WRITE_CHANNEL_CAPACITY = 32` with `64 KiB` write blocks), slice-based frame decoding, and DPLPMTUD ladder `1337 -> 4096 -> 9181` after `4` warmup ACKs.
+
+2.test / docs — paired `tc netem` re-validation and documentation sync
+
+- Update `benches/spate_compare.py` `build_meta()` to resolve crate/dependency versions dynamically from `Cargo.toml` / `Cargo.lock`.
+- Archive the pre-release 132-run Debian 13 aarch64 `tc netem` TCP/KCP(`fast`)/Spate(`0.1.2026121723`) comparison in [v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json](benchmark/v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json) and [spate-v0.1.2026121723-validation.md](spate-v0.1.2026121723-validation.md), keeping its original sample metadata and all 18 `receive_timeout` partial runs without modifying the `0.1.0` baseline ([spate-performance.md](spate-performance.md)).
+- Under 10%/20%/30% per-packet random loss without extra delay (128 B), Spate throughput rose +52–59%, +174–218% (all 20% 32-client runs valid), and +298–356% (32-client Spate/KCP flipped `0.57× -> 2.71×`) at the cost of higher qdisc packet/retransmission amplification (`loss20/30` ~4–4.5× KCP drops); KCP `fast` continues to lead under 20 ms RTT weak-network jitter/reordering with 5% loss (`weaknet_*`), and TCP continues to lead clean loopback and 4 KiB throughput.
+
+3.compatibility and verification
+
+- Downstream callers directly passing an externally imported `spate_udp::EndpointConfig` must upgrade that dependency to `0.1.2026121723` or use `lynn_spate::SpateOptions`. Native upstream limits (plaintext/unauthenticated trusted-network-only, unbounded `mpsc::unbounded_channel()` ready queue, unvalidated migration, non-disableable DPLPMTUD, no-op upstream `Stream::poll_flush` wrapped by `SpateStream`, and approximate `SessionObserver`) remain unchanged.
+- Verified in OrbStack Debian 13 (Rust `1.100.1`): `cargo fmt --all -- --check`, strict `clippy` (default & `--all-features`), `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features`, `cargo test --locked --all-features` (358 passed, 0 failed), isolated `client,spate`/`server,spate` checks, and `cargo publish --dry-run --locked --registry crates-io`.
+
 ### v2.7.0
 
 #### v2.7.0
