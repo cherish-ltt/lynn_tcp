@@ -273,4 +273,4 @@ sudo /usr/sbin/tc qdisc show dev lo   # 期望仅 qdisc noqueue 0: root refcnt 2
 
 **总体取舍：** 纯回环/稳定局域网与 4 KiB 吞吐优先仍选 TCP；约 20 ms RTT 无丢包时 TCP 与 KCP 接近；需要在不增加 RTT 的独立随机丢包（1%–10%）下追求吞吐与尾延迟，且能接受 Spate 的明文与接收流控边界时，Spate 在本次矩阵中表现最好；高丢包 30% 或带延迟抖动/reorder 的弱网下 KCP fast 更稳。该结论仅适用于本次 2 CPU 配额 Debian 13 回环 `tc netem`、model 1、2 轮、128 B/4 KiB 负载，不构成通用性能承诺。
 
-**相关文档：** [Spate 配置与原生限制](spate.md)、[KCP 配置与迁移](kcp.md)、[KCP+TLS](kcp-tls.md)、[KCP 性能研究](kcp-performance.md)、[KCP+TLS 性能对照](kcp-tls-performance.md)、[原始数据](benchmark/v2.6.0-arm64-tcp-kcp-spate-study.json)、[复跑脚本](../benches/spate_compare.py)。
+**相关文档：** [Spate 配置与原生限制](spate.md)、[spate-udp 0.1.2026121723 升级复测](spate-v0.1.2026121723-validation.md)、[KCP 配置与迁移](kcp.md)、[KCP+TLS](kcp-tls.md)、[KCP 性能研究](kcp-performance.md)、[KCP+TLS 性能对照](kcp-tls-performance.md)、[原始数据](benchmark/v2.6.0-arm64-tcp-kcp-spate-study.json)、[复跑脚本](../benches/spate_compare.py)。

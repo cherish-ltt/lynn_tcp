@@ -330,8 +330,41 @@ def run_benchmark(args, scenario, transport, round_index, clients, temp_dir, cou
     return record
 
 
+def crate_package_version(cargo_toml):
+    in_package = False
+    for line in cargo_toml.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_package = stripped == "[package]"
+            continue
+        if in_package and stripped.startswith("version"):
+            _, _, val = stripped.partition("=")
+            return val.strip().strip('"')
+    return "unknown"
+
+
+def locked_dep_version(cargo_lock, crate_name):
+    target_line = f'name = "{crate_name}"'
+    lines = cargo_lock.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip() == target_line:
+            for follow in lines[idx + 1 : idx + 5]:
+                stripped = follow.strip()
+                if stripped.startswith("version"):
+                    _, _, val = stripped.partition("=")
+                    return val.strip().strip('"')
+                if stripped.startswith("[["):
+                    break
+    return "unknown"
+
+
 def build_meta(args, selected_scenarios):
     root = Path(__file__).resolve().parents[1]
+    cargo_toml_text = (root / "Cargo.toml").read_text()
+    cargo_lock_text = (root / "Cargo.lock").read_text()
+    crate_version = crate_package_version(cargo_toml_text)
+    spate_ver = locked_dep_version(cargo_lock_text, "spate-udp")
+    kcp_ver = locked_dep_version(cargo_lock_text, "kcp-ovo")
     binaries = {
         "benchmark": {
             "path": str(args.benchmark.resolve()),
@@ -343,10 +376,12 @@ def build_meta(args, selected_scenarios):
         },
     }
     return {
-        "study": "v2.6.0 arm64 TCP/KCP(fast)/Spate tc netem paired study",
+        "study": f"v{crate_version} arm64 TCP/KCP(fast)/Spate ({spate_ver}) tc netem paired study",
         "study_date": time.strftime("%Y-%m-%d", time.gmtime()),
         "source_commit": args.revision,
-        "crate_version": "2.6.0",
+        "crate_version": crate_version,
+        "spate_udp_version": spate_ver,
+        "kcp_ovo_version": kcp_ver,
         "rustc": subprocess.check_output(["rustc", "-Vv"], text=True),
         "environment": environment_meta(),
         "binaries": binaries,
@@ -365,7 +400,7 @@ def build_meta(args, selected_scenarios):
             "model": 1,
             "transports": TRANSPORTS,
             "kcp": "fast: KcpConfig::default() nodelay=true/interval=10ms/fastresend=2/nocwnd=true; LYNN_BENCH_KCP_MODE=fast",
-            "spate": "SpateConfig::default()",
+            "spate": f"SpateConfig::default() (spate-udp {spate_ver})",
             "rounds": args.rounds,
             "warmup_secs": args.warmup,
             "duration_secs": args.duration,
