@@ -8,6 +8,8 @@ use std::{
     },
     task::{Context, Poll},
 };
+#[cfg(feature = "tls")]
+use tokio::io::AsyncReadExt;
 use tokio::{io::AsyncWrite, time::timeout};
 
 struct FlushWriter {
