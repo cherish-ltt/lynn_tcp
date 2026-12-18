@@ -36,7 +36,6 @@ tracing-subscriber = "=0.3.23"
 
 # 错误处理
 thiserror = "=2.0.20"
-anyhow = "=1.0.104"
 
 # 指标监控
 prometheus = "=0.14.0"
