@@ -292,9 +292,11 @@ docs/
 ├── kcp-performance.md  # KCP 参数及同条件性能研究
 ├── kcp-v0.6.0-validation.md # kcp-ovo 0.5.2/0.6.0 配对复测
 ├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
+├── kcp-v0.11.0-validation.md # kcp-ovo 0.11.0 升级验证与 132 轮三方复测
 ├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
 ├── spate-performance.md # TCP/KCP(fast)/Spate (0.1.0) Debian 13 tc netem 弱网基线对照
 ├── spate-v0.1.2026121723-validation.md # spate-udp 0.1.2026121723 升级验证与 132 轮三方复测
+├── spate-v0.1.2026121818-validation.md # spate-udp 0.1.2026121818 升级验证与 132 轮三方复测
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
 ├── graceful-shutdown.md # 限时排空、准入边界、结果与取消契约
 ├── middleware-performance.md # 中间件独立进程性能对照与复测方法
@@ -340,7 +342,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.1.2026121723`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP/TLS 运行时互斥，详见 §10.30 / §10.32 | ❌ |
+| `spate` | `spate-udp`（`=0.1.2026121818`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP/TLS 运行时互斥，详见 §10.30 / §10.32 / §10.33 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
 
@@ -432,7 +434,7 @@ docs/
 ### 10.21 可选 KCP 传输
 
 - `kcp` 默认关闭，双端使用 `with_kcp` 显式选择；单实例不自动回退或同时监听。未启用 `kcp-tls` 时 TLS+KCP 必须显式拒绝。
-- 使用 kcp-ovo 0.8.0 底层控制块及有界适配，保持现有帧/业务层不变；明文 KCP 会话没有加密认证，不兼容标准 KCP 或上游高层 API。
+- 使用 kcp-ovo 0.11.0 底层控制块及有界适配，保持现有帧/业务层不变；明文 KCP 会话没有加密认证，不兼容标准 KCP 或上游高层 API。
 - 会话先取得总数/每 IP 配额再分派，地址与 conv 同时区分报文；活跃旧会话不被不同 conv 抢占，失效后清理；owner 持有 driver，Drop 必须取消。
 - KCP flush 等待已写字节的传输 ACK，shutdown 等待有序 EOF 确认；均不代表业务交付，强制释放不承诺排空。
 - KCP 保持 10 MiB 帧 body 上限；适配发送分片、接收队列及逐会话报文队列均有界。
@@ -441,9 +443,9 @@ docs/
 - KCP 默认采用自定义 fast（nodelay/10ms/fastresend=2/nocwnd），新数据及 ACK 立即驱动；normal 保留周期输出。底层参数必须验证，不得启用破坏 HELLO/DATA/EOF 边界的原生 stream_mode。
 - 性能测试须独立统计请求和响应、校验内容；不得用响应数反填请求数证明无丢失。TCP/KCP 丢包比较须使用同条件包级网络仿真，不能以 TCP 应用代理替代。
 - 高丢包研究保留每轮退出码、请求/响应差值及 qdisc 统计，不删除失败轮次；有限接收期限内的缺失回复不能直接认定为协议永久丢失。
-- 依赖复测说明存放于 `docs/kcp-v0.5.2-validation.md`、`docs/kcp-v0.6.0-validation.md` 和 `docs/kcp-v0.8.0-validation.md`，原始数据存放于 `docs/benchmark/`；新旧依赖版本结果分开存档，不覆盖历史数据。性能升级须同源码配对复跑，使用独立 target 并记录二进制哈希；所有构建完成后串行测量，不能把上游微基准收益直接当作本项目端到端收益。
+- 依赖复测说明存放于 `docs/kcp-v0.5.2-validation.md`、`docs/kcp-v0.6.0-validation.md`、`docs/kcp-v0.8.0-validation.md` 和 `docs/kcp-v0.11.0-validation.md`，原始数据存放于 `docs/benchmark/`；新旧依赖版本结果分开存档，不覆盖历史数据。性能升级须同源码配对复跑，使用独立 target 并记录二进制哈希；所有构建完成后串行测量，不能把上游微基准收益直接当作本项目端到端收益。
 - KCP 发布说明须链接 `docs/kcp.md` 的双端配置、迁移和建议场景，区分发布前实测与发布验证；版本更新不得重命名旧性能样本或承诺普遍快于 TCP。
-- v2.4.2 起锁定 kcp-ovo 0.8.0；即使是补丁发布，也须说明公开的 `KcpConfig.protocol` 存在上游版本类型边界，直接传入旧版上游配置的应用需同步升级或使用 `lynn_kcp::KcpOptions` 重导出。
+- v2.4.2 起锁定 kcp-ovo 0.8.0，v2.7.2 起升级至 0.11.0；即使是补丁发布，也须说明公开的 `KcpConfig.protocol` 存在上游版本类型边界，直接传入旧版上游配置的应用需同步升级或使用 `lynn_kcp::KcpOptions` 重导出。
 - 上游切片头部解析仅推进头部游标，不保证剩余切片等于声明 payload；必须保留声明长度相等检查及完整报文输入，回归覆盖 HELLO 声明长度偏短/偏长、尾随字节和合法握手。
 
 ### 10.22 后台广播
@@ -542,3 +544,10 @@ docs/
 - 将 `Cargo.toml` / `Cargo.lock` 的可选 `spate-udp` 精确锁定升级至 `=0.1.2026121723` 并随 `v2.7.1` 发布；同步 `Cargo.toml`、`Cargo.lock`、双语 README、当前配置示例、`METRICS.md`、`docs/kcp.md`、`docs/spate.md`、中文更新日志 `docs/update_logs/v2.7.1.md` 及英文版本历史 `docs/version.md`（不修改 `v2.7.0` 历史更新日志与 `v2.6.0-arm64-tcp-kcp-spate-study.json` 基线样本）。
 - 上游边界更新（适配层契约与互斥不变）：DPLPMTUD 探测阶梯上探至 `4096/9181`（`PMTU_WARMUP_ACKS=4` 预热，`max_chunk_size=9181` 时初始完成不再探测），连接有界写通道容量 `32`（`STREAM_WRITE_BLOCK = 64 KiB`）、demux 批通道容量 `128` 批；明文无认证、无按序接收流控（`mpsc::unbounded_channel()`）、迁移无路径校验、`Stream::poll_flush` 为空操作及 `SessionObserver` 近似析构的原生限制保持不变。
 - `benches/spate_compare.py` 动态读取 `Cargo.toml` / `Cargo.lock` 版本写入 `meta`；Debian 13 下发布前同矩阵 132 轮对照结果（采样于 `f19d237` + 升级补丁，含 18 轮 `receive_timeout` 不完整记录与 qdisc 统计）存档于 `docs/benchmark/v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json`（保留原名与哈希，不把发布动作描述为重新测量），分析报告见 `docs/spate-v0.1.2026121723-validation.md`；GitHub Release 和 crates.io 发布必须分别核实。
+
+### 10.33 kcp-ovo 0.11.0 / spate-udp 0.1.2026121818 升级与 v2.7.2 发布记录
+
+- 将 `Cargo.toml` / `Cargo.lock` 的可选 `kcp-ovo` 精确锁定从 `=0.8.0` 升级至 `=0.11.0`、可选 `spate-udp` 从 `=0.1.2026121723` 升级至 `=0.1.2026121818`，随 v2.7.2 发布；同步 `Cargo.toml`、`Cargo.lock`、双语 README、`METRICS.md`、`docs/kcp.md`、`docs/spate.md`、`docs/kcp-tls.md`、`docs/spate-performance.md`、`docs/version.md` 与 `docs/update_logs/v2.7.2.md`，不改历史更新日志或历史 benchmark。
+- 上游边界：kcp-ovo 0.9–0.11 保持公开 API、Trait 实现与 28 字节线格式兼容，0.11.0 修复 4 处批处理末位边界丢弃；本项目仍只用底层 `core::kcp::Kcp`，不接入高层诊断/发送句柄/`close_session` API。spate-udp 0.1.2026121809/1818 的 `WRITE_CHANNEL_CAPACITY = 8`、`STREAM_WRITE_BLOCK = 256 KiB`、`MAX_INFLIGHT_BYTES = 512 KiB`、`DEMUX_SLAB_CAP = 1 MiB`、`PMTU_WARMUP_ACKS = 2`；1818 修复双向 FIN 的 `max_concurrent_streams` 配额泄漏和超限入站流静默 ACK，新增 `MAX_CLOSE_REASON_LEN = 9195` 与 `Connection::close` 的 `InvalidInput` 边界。`EndpointConfig::validate()` 非法文案合并为 `invalid endpoint configuration limit`，`tests/spate_dependency_contract.rs` 同步 7 处断言。原生 Spate 边界（明文无认证、无按序接收流控、迁移无路径校验、DPLPMTUD 不可关闭、`Stream::poll_flush` 空操作、`SessionObserver` 近似）保持不变。
+- 发布前验证：Debian 13 aarch64 下 `fmt`、默认/全特性严格 `clippy`、严格 `rustdoc`、`cargo test --locked`（37 suites / 232 passed）、`cargo test --locked --all-features`（45 suites / 358 passed）与 `cargo publish --dry-run --locked --registry crates-io` 通过。最终 `0.1.2026121818` 未重跑 21 个 feature 组合矩阵（`0.1.2026121809` 阶段曾 21/21 通过，其中 `client,server,spate,kcp` 一次偶发 Cargo 测试二进制未执行，单独重跑 42 suites / 302 passed）。
+- 132 轮 `tc netem` 复测（采样于 `29a4e28` + 升级补丁，`crate_version=2.7.1`）存档于 `docs/benchmark/v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json`（SHA-256 `1f79baad7d13c3ba443b8bfc6ffc182853be390ddbf062515552d10fc8638dda`）：115 valid / 17 invalid（TCP 13 / KCP 2 / Spate 2），缺失 59；qdisc Sent 9,943,080 / dropped 799,166 / requeues 12,455；报告见 `docs/kcp-v0.11.0-validation.md` 与 `docs/spate-v0.1.2026121818-validation.md`。基线 `v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json` 保留原名；本轮 Spate `loss30` c32 2,094.7→4,731.7 RPS (+125.9%)，`weaknet_reorder_dup_loss5` c1 29.3→18.2 (-37.9%，波动大)。GitHub Release 和 crates.io 发布必须分别核实。

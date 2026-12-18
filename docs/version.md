@@ -1,5 +1,29 @@
 # Version Note
 
+### v2.7.2
+
+#### v2.7.2
+
+Release notes dated 2026-12-18. This patch release upgrades the optional `kcp-ovo` dependency from `=0.8.0` to `=0.11.0` and the optional `spate-udp` dependency from `=0.1.2026121723` to `=0.1.2026121818`, while keeping Rust **1.100.1**, `tokio =1.54.1`, `bytes =1.12.2`, and default TCP/TLS behavior unchanged. See the [full changelog](update_logs/v2.7.2.md), [KCP guide](kcp.md), [Spate guide](spate.md), [kcp-ovo 0.11.0 validation](kcp-v0.11.0-validation.md), and [spate-udp 0.1.2026121818 validation](spate-v0.1.2026121818-validation.md).
+
+1.build / perf — upgrade `kcp-ovo` to `=0.11.0`
+
+- Bump `kcp-ovo` in `Cargo.toml` / `Cargo.lock` to `=0.11.0` (checksum `71c27547da6448d1cea63d16ede54d63845ca61134e1a4544cb3a56f0baff736`), keeping `default-features = false` and the low-level `core::kcp::Kcp` adapter unchanged. Upstream declares 100% compatibility for public API, trait implementations and the 28-byte KCP wire format; 0.9–0.11 add high-level diagnostics, sender handles and `close_session` (not adopted here), optimize core paths and fix four end-of-batch boundary drops in 0.11.0.
+- Downstream callers passing an externally imported older `kcp_ovo` configuration type must upgrade that dependency to `0.11.0` or use `lynn_kcp::KcpOptions`.
+
+2.build / fix — upgrade `spate-udp` to `=0.1.2026121818`
+
+- Bump `spate-udp` in `Cargo.toml` / `Cargo.lock` to `=0.1.2026121818` (checksum `053ff79ff50792cde69855041604556e18eaf287a69819c33506709ffa13c44f`); `src/infrastructure/spate/*` is unchanged. 0.1.2026121809/1818 adjust internal quotas (512 KiB in-flight byte cap, `WRITE_CHANNEL_CAPACITY = 8` with `256 KiB` write blocks, `DEMUX_SLAB_CAP = 1 MiB`, 2-ACK DPLPMTUD warmup), fix the bidirectional-FIN stream-quota leak and silent ACK for over-limit inbound streams, add public `MAX_CLOSE_REASON_LEN = 9195` with `Connection::close` `InvalidInput` behavior, and consolidate invalid `EndpointConfig::validate()` messages to `invalid endpoint configuration limit` (7 contract-test expectations updated).
+- Native Spate boundaries are unchanged (plaintext/unauthenticated, no in-order receive flow control, unvalidated migration, non-disableable DPLPMTUD, no-op upstream `Stream::poll_flush` wrapped by `SpateStream`, approximate `SessionObserver`).
+
+3.test / docs — Debian 13 132-run `tc netem` re-validation
+
+- Archive the pre-release 132-run Debian 13 aarch64 TCP/KCP(`fast`)/Spate(`0.1.2026121818`) comparison in [v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json](benchmark/v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json), with analysis in [kcp-v0.11.0-validation.md](kcp-v0.11.0-validation.md) and [spate-v0.1.2026121818-validation.md](spate-v0.1.2026121818-validation.md): 115 valid / 17 invalid (all `receive_timeout`), 59 missing replies, qdisc sent 9,943,080 / dropped 799,166 / requeues 12,455. Spate `loss30` 32-client 2,094.7 → 4,731.7 RPS (+125.9%, Spate/KCP 2.71× → 5.96×), `loss20` 32-client +36.9%; the `weaknet_reorder_dup_loss5` 1-client point regressed 29.3 → 18.2 RPS (-37.9%, high round variance). The 21-combination feature matrix was not re-run for 0.1.2026121818.
+
+4.compatibility and verification
+
+- Verified in OrbStack Debian 13 (Rust `1.100.1`): `cargo fmt --all -- --check`, strict `clippy` (default & `--all-features`), `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features`, `cargo test --locked` (232 passed, 0 failed), `cargo test --locked --all-features` (358 passed, 0 failed), and `cargo publish --dry-run --locked --registry crates-io`.
+
 ### v2.7.1
 
 #### v2.7.1

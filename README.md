@@ -26,15 +26,15 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-### v2.7.1 - Spate UDP 0.1.2026121723 Upgrade
+### v2.7.2 - kcp-ovo 0.11.0 and spate-udp 0.1.2026121818 Upgrade
 
-- Upgrades the optional `spate-udp` transport dependency from `=0.1.0` to `=0.1.2026121723` while preserving Rust **1.100.1**, `tokio = "=1.54.1"`, `bytes = "=1.12.2"`, `kcp-ovo = "=0.8.0"`, default TCP/TLS/KCP/`kcp-tls` behavior, and all adapter safeguards in `src/infrastructure/spate/*` (`\0lynn-spate/1` HELLO, `stream_id = 1`, `Connection::flush()` ACK wait in `poll_flush`/`poll_shutdown` with `flush_timeout = Some(30s)`, `log_migrations = false`, runtime rejection when combined with KCP or TLS).
-- **Updated upstream internals & unchanged native boundaries**: upstream `0.1.2026121723` adds `u128` sliding-window ACKs, redundant tail/PTO `dup_group` linkage, batched demux/emit (`128` batches, `32` write-queue capacity with `64 KiB` write blocks), slice-based frame decoding, and DPLPMTUD probing (`1337 -> 4096 -> 9181` after `4` warmup ACKs). Spate remains plaintext/unauthenticated (trusted networks only), lacks in-order receive flow control (`mpsc::unbounded_channel`), has unvalidated peer migration vs initial `SocketAddr` keys, non-disableable DPLPMTUD, and approximate `SessionObserver` teardown. See [Spate configuration and native limitations](docs/spate.md) and [v2.7.1 changelog](docs/update_logs/v2.7.1.md).
-- **Pre-release verification & Debian 13 `tc netem` re-validation**: OrbStack Debian 13 checks passed `fmt`, strict `clippy`/`rustdoc`, isolated `client,spate`/`server,spate` checks, and **358 all-feature tests** (`0` failed). Paired 132-run `tc netem` comparison (sampled at `f19d237` + upgrade patch, retaining 18 incomplete `receive_timeout` runs) archived in [v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json](docs/benchmark/v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json) and [docs/spate-v0.1.2026121723-validation.md](docs/spate-v0.1.2026121723-validation.md) shows +52–59%, +174–218%, and +298–356% throughput gains at 10%/20%/30% standalone random loss (at higher wire/retransmission drops), while KCP `fast` continues to lead 20 ms RTT weak-network jitter/reorder with 5% loss.
+- Upgrades the optional `kcp-ovo` dependency from `=0.8.0` to `=0.11.0` (public API, trait implementations and the 28-byte KCP wire format remain 100% compatible; no new external dependencies) and the optional `spate-udp` dependency from `=0.1.2026121723` to `=0.1.2026121818` (fixes the bidirectional-FIN stream-quota leak and silent ACK for over-limit inbound streams, and validates `Connection::close` reasons against the new `MAX_CLOSE_REASON_LEN = 9195`). Rust **1.100.1**, `tokio = "=1.54.1"`, `bytes = "=1.12.2"`, default TCP/TLS behavior and the KCP/Spate adapter contracts are unchanged.
+- **Upstream changes**: kcp-ovo 0.9–0.11 add high-level diagnostics, sender handles and `close_session` (not adopted by this low-level adapter), optimize the core path and fix four end-of-batch boundary drops in 0.11.0. spate-udp 0.1.2026121809/1818 adjust internal write/in-flight quotas (512 KiB in-flight byte cap, 8-slot × 256 KiB write blocks, 1 MiB demux slab, 2-ACK DPLPMTUD warmup) and consolidate invalid `EndpointConfig::validate()` messages to `invalid endpoint configuration limit` (contract-test expectations updated). Native Spate limits are unchanged: plaintext/unauthenticated, no in-order receive flow control, unvalidated migration, non-disableable DPLPMTUD, approximate `SessionObserver`.
+- **Pre-release verification & Debian 13 `tc netem` re-validation**: OrbStack Debian 13 passed `fmt`, strict default/all-feature `clippy`, strict `rustdoc`, `cargo test --locked` (232 passed) and `cargo test --locked --all-features` (358 passed). The paired 132-run `tc netem` comparison (sampled at `29a4e28` + upgrade patch with `crate_version=2.7.1`; 17 incomplete `receive_timeout` runs retained) is archived in [v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json](docs/benchmark/v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json), [docs/kcp-v0.11.0-validation.md](docs/kcp-v0.11.0-validation.md) and [docs/spate-v0.1.2026121818-validation.md](docs/spate-v0.1.2026121818-validation.md): 115 valid / 17 invalid with 59 missing replies; Spate `loss30` 32-client 2,094.7 → 4,731.7 RPS (+125.9%, Spate/KCP 2.71× → 5.96×), `loss20` 32-client +36.9%, while the 1-client `weaknet_reorder_dup_loss5` point regressed (29.3 → 18.2 RPS, large round-to-round variance). The 21-combination feature matrix was not re-run for 0.1.2026121818.
 
-Previous release notes: [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
+Previous release notes: [v2.7.1 changelog](docs/update_logs/v2.7.1.md), [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
 
-This release pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.8.0** and optional spate-udp **0.1.2026121723**.
+This release pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.11.0** and optional spate-udp **0.1.2026121818**.
 TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)). Existing
 handlers and valid frame formats remain supported. Direct users of older upstream KCP
 configuration types must upgrade that dependency or use `lynn_kcp::KcpOptions`; see
@@ -128,7 +128,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.7.1"
+lynn_tcp = "=2.7.2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -137,7 +137,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.1", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.7.2", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -146,7 +146,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.1", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.7.2", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -288,9 +288,9 @@ The **`echo_server_client`** and **`multi_route_service`** examples are the best
 | `server` | TCP server with multi-route async handlers, heartbeat, connection management | ✅ |
 | `client` | TCP client for sending/receiving messages, automatic reconnection | ✅ |
 | `metrics` | Prometheus integration (17 production metrics, HTTP /metrics endpoint) | ✅ (via `server`) |
-| `kcp` | Optional plaintext UDP/KCP transport using kcp-ovo 0.8.0 | opt-in |
+| `kcp` | Optional plaintext UDP/KCP transport using kcp-ovo 0.11.0 | opt-in |
 | `kcp-tls` | TLS 1.3 over KCP; enables `kcp` and `tls`, requires both runtime configurations | opt-in |
-| `spate` | Optional plaintext Spate UDP transport using spate-udp 0.1.2026121723; cannot be combined with KCP or TLS | opt-in |
+| `spate` | Optional plaintext Spate UDP transport using spate-udp 0.1.2026121818; cannot be combined with KCP or TLS | opt-in |
 | `tls` | TLS 1.3 transport encryption for server & client (rustls/ring) | ❌ opt-in |
 | `seaorm` | Built-in SeaORM support: `with_db(...)` + `DbConn` state handle | ❌ opt-in |
 
@@ -430,26 +430,27 @@ KCP flush waits for transport ACKs, **not application delivery**. Complete an
 application-level exchange before dropping its owner.
 
 Rust **1.100.1** is required. This project retains exact Tokio/bytes pins at
-**1.54.1/1.12.2** (including default TCP builds), although kcp-ovo 0.8.0 now accepts
-compatible dependency ranges. The pinned kcp-ovo **0.8.0** retains the fixes for the global allocator conflict
+**1.54.1/1.12.2** (including default TCP builds), although kcp-ovo 0.11.0 now accepts
+compatible dependency ranges. The pinned kcp-ovo **0.11.0** retains the fixes for the global allocator conflict
 ([#36](https://github.com/cherish-ltt/kcp-ovo/issues/36)) and timeout backoff/deadlines
-([#38](https://github.com/cherish-ltt/kcp-ovo/issues/38)); application-owned allocators
+([#38](https://github.com/cherish-ltt/kcp-ovo/issues/38)) plus the 0.11.0 end-of-batch boundary fixes; application-owned allocators
 are supported. Upstream still enables Tokio `full`. The adapter now uses borrowed
 slices and `Vec<u8>` at upstream byte API boundaries; the custom fast preset is unchanged.
-See the [v2.4.2 upgrade validation](docs/kcp-v0.8.0-validation.md) for the 0.8.0 migration.
+See the [v0.11.0 upgrade validation](docs/kcp-v0.11.0-validation.md) for the current upgrade and the
+[v2.4.2 upgrade validation](docs/kcp-v0.8.0-validation.md) for the 0.8.0 API migration.
 The [0.5.2/0.6.0 paired retest](docs/kcp-v0.6.0-validation.md) and earlier data remain
 historical evidence, with gains and declines preserved. The separate
 [KCP/TCP+TLS/KCP+TLS comparison](docs/kcp-tls-performance.md) uses a new development snapshot;
 KCP remains optional without a speed guarantee.
 Applications passing a separately imported upstream configuration must also upgrade
-that dependency to 0.8.0, or use the `lynn_kcp::KcpOptions` re-export to avoid versioned type mismatches.
+that dependency to 0.11.0, or use the `lynn_kcp::KcpOptions` re-export to avoid versioned type mismatches.
 See [KCP transport contract](docs/kcp.md)
 for lifecycle, bounds, metrics, security, interoperability and test details.
 
 #### Spate UDP (feature `spate`)
 
 Spate is an additional **opt-in plaintext UDP transport** built on the pinned
-`spate-udp =0.1.2026121723` crate. Enable `spate`, then call
+`spate-udp =0.1.2026121818` crate. Enable `spate`, then call
 `LynnServerConfigBuilder::with_spate(SpateConfig::default())` and
 `LynnClientConfigBuilder::with_spate(SpateConfig::default())`, importing
 `lynn_tcp::lynn_spate::SpateConfig` (and `SpateOptions` for the re-exported
@@ -495,7 +496,7 @@ bounded by `server_max_reactor_taskpool_size` and a 10-second deadline;
 limit when `Some(max)` is set (with `None` the upstream default 10,000 still
 applies). Drop is asynchronous cancellation.
 
-Native `spate-udp 0.1.2026121723` boundaries remain: **no in-order receive flow control**
+Native `spate-udp 0.1.2026121818` boundaries remain: **no in-order receive flow control**
 (the ready queue uses an unbounded channel; `max_stream_ooo_bytes` bounds only
 out-of-order data), **no path validation on connection migration** (and Lynn's
 address-keyed online table keeps the original handshake address), **DPLPMTUD
@@ -511,14 +512,15 @@ cargo run --example spate_echo --features spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-The [TCP/KCP fast/Spate tc netem baseline comparison (0.1.0)](docs/spate-performance.md) and
-[spate-udp 0.1.2026121723 upgrade validation](docs/spate-v0.1.2026121723-validation.md) record
+The [TCP/KCP fast/Spate tc netem baseline comparison (0.1.0)](docs/spate-performance.md),
+[spate-udp 0.1.2026121723 upgrade validation](docs/spate-v0.1.2026121723-validation.md) and
+[spate-udp 0.1.2026121818 upgrade validation](docs/spate-v0.1.2026121818-validation.md) record
 132 paired runs each, including incomplete client windows and qdisc statistics;
 results are specific to that environment and workload and do not establish a
 universal advantage or TCP/KCP parity. Validate on the target network and retain
 failed runs. Rust **1.100.1** and exact Tokio/bytes pins **1.54.1/1.12.2** are
-required (also for default TCP builds), with `spate-udp =0.1.2026121723` and
-`kcp-ovo =0.8.0` pinned.
+required (also for default TCP builds), with `spate-udp =0.1.2026121818` and
+`kcp-ovo =0.11.0` pinned.
 
 ### KCP + TLS 1.3 (feature `kcp-tls`)
 
@@ -571,7 +573,7 @@ TLS is **disabled by default**. Enable the `tls` feature and attach certificates
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.1", features = ["tls"] }
+lynn_tcp = { version = "=2.7.2", features = ["tls"] }
 ```
 
 ```rust

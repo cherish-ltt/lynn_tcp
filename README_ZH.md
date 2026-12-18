@@ -26,15 +26,15 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-### v2.7.1 - Spate UDP 0.1.2026121723 升级
+### v2.7.2 - kcp-ovo 0.11.0 与 spate-udp 0.1.2026121818 升级
 
-- 将默认关闭的可选 `spate-udp` 传输依赖由 `=0.1.0` 升级至 `=0.1.2026121723`，保持 Rust **1.100.1**、`tokio = "=1.54.1"`、`bytes = "=1.12.2"`、`kcp-ovo = "=0.8.0"`、默认 TCP/TLS/KCP/`kcp-tls` 行为以及 `src/infrastructure/spate/*` 适配保障不变（`\0lynn-spate/1` HELLO、`stream_id = 1`、`poll_flush`/`poll_shutdown` 等待 `Connection::flush()` ACK 与 `flush_timeout = Some(30s)`、`log_migrations = false`、与 KCP/TLS 混用运行时拒绝）。
-- **上游内部更新与既有原生边界**：上游 `0.1.2026121723` 引入 `u128` 滑动窗口 ACK、冗余尾包/PTO `dup_group` 联动退役、批量 demux/收发（demux 128 批、写通道 32×64 KiB）、切片逐帧解码及 DPLPMTUD（`4` 个 ACK 后按 `1337 -> 4096 -> 9181` 探测）。Spate 仍为纯明文无认证传输（仅限可信网络），无按序接收流控（`mpsc::unbounded_channel`），迁移无路径校验且与 `SocketAddr` 在线表键存在语义差异，DPLPMTUD 不可关闭，`SessionObserver` 仅近似观察 wrapper 释放。详见 [Spate 配置与原生限制](docs/spate.md) 与 [v2.7.1 变更日志](docs/update_logs/v2.7.1.md)。
-- **发布前验证与 Debian 13 `tc netem` 复测**：OrbStack Debian 13 通过 `fmt`、严格 `clippy`/`rustdoc`、独立 `client,spate`/`server,spate` 检查与 **358 项全 feature 测试**（0 失败）。132 轮配对 `tc netem` 复测（采样于 `f19d237` + 升级补丁，保留 18 轮 `receive_timeout` 不完整记录）存档于 [v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json](docs/benchmark/v2.7.0-arm64-tcp-kcp-spate-0.1.2026121723-study.json) 与 [docs/spate-v0.1.2026121723-validation.md](docs/spate-v0.1.2026121723-validation.md)：10%/20%/30% 独立随机丢包下吞吐分别提升 +52–59%、+174–218% 与 +298–356%（伴随更高重传报文放大），而 20 ms RTT 抖动/乱序 5% 丢包弱网仍由 KCP fast 领先。
+- 将默认关闭的可选 `kcp-ovo` 依赖由 `=0.8.0` 升级至 `=0.11.0`（公开 API、Trait 实现与 28 字节 KCP 线格式 100% 兼容，无新增外部依赖），并将可选 `spate-udp` 由 `=0.1.2026121723` 升级至 `=0.1.2026121818`（修复双向 FIN 的流配额泄漏、超限入站流静默 ACK，并为 `Connection::close` 增加 `MAX_CLOSE_REASON_LEN = 9195` 的长度校验与发送结果反馈）。Rust **1.100.1**、`tokio = "=1.54.1"`、`bytes = "=1.12.2"`、默认 TCP/TLS 行为及 KCP/Spate 适配契约不变。
+- **上游变更**：kcp-ovo 0.9–0.11 新增高层诊断、发送句柄与 `close_session`（本项目底层适配不接入），优化核心路径并在 0.11.0 修复 4 处批处理末位边界丢弃。spate-udp 0.1.2026121809/1818 调整内部写入/在途配额（512 KiB 在途字节上限、8 槽 × 256 KiB 写块、1 MiB demux slab、2 ACK DPLPMTUD 预热），并把非法 `EndpointConfig::validate()` 文案合并为 `invalid endpoint configuration limit`（契约测试期望已同步）。Spate 原生边界不变：明文无认证、无按序接收流控、迁移无路径校验、DPLPMTUD 不可关闭、`SessionObserver` 仅近似观察。
+- **发布前验证与 Debian 13 `tc netem` 复测**：OrbStack Debian 13 通过 `fmt`、默认/全特性严格 `clippy`、严格 `rustdoc`、`cargo test --locked`（232 passed）与 `cargo test --locked --all-features`（358 passed）。132 轮配对 `tc netem` 复测（采样于 `29a4e28` + 升级补丁；`crate_version=2.7.1`，保留 17 轮 `receive_timeout` 不完整记录）存档于 [v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json](docs/benchmark/v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json)、[docs/kcp-v0.11.0-validation.md](docs/kcp-v0.11.0-validation.md) 与 [docs/spate-v0.1.2026121818-validation.md](docs/spate-v0.1.2026121818-validation.md)：115 valid / 17 invalid，缺失 59；Spate `loss30` 32 并发 2,094.7 → 4,731.7 RPS（+125.9%，Spate/KCP 2.71× → 5.96×），`loss20` 32 并发 +36.9%，而 1 并发 `weaknet_reorder_dup_loss5` 点退化（29.3 → 18.2 RPS，轮间波动大）。0.1.2026121818 未重跑 21 个 feature 组合矩阵。
 
-历史更新日志见 [v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
+历史更新日志见 [v2.7.1 变更日志](docs/update_logs/v2.7.1.md)、[v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
 
-本版本锁定 Rust **1.100.1**、Tokio/bytes **1.54.1/1.12.2**、可选 kcp-ovo **0.8.0** 与可选 spate-udp **0.1.2026121723**。
+本版本锁定 Rust **1.100.1**、Tokio/bytes **1.54.1/1.12.2**、可选 kcp-ovo **0.11.0** 与可选 spate-udp **0.1.2026121818**。
 TCP 保持默认，明文 KCP 仍不加密、不认证；Spate 是额外的显式启用明文 UDP 传输（详见 [Spate 配置与原生限制](docs/spate.md)）。现有 Handler 与合法帧格式继续支持。
 直接使用旧版上游 KCP 配置类型的应用须同步升级该依赖或使用 `lynn_kcp::KcpOptions`，
 详见 [KCP 迁移与建议场景](docs/kcp.md)。从 v2.4.0 之前升级仍须删除重复的
@@ -124,7 +124,7 @@ TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.7.1"
+lynn_tcp = "=2.7.2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -133,7 +133,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.1", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.7.2", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -142,7 +142,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.1", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.7.2", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -284,9 +284,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `server` | TCP 服务器，支持多路由异步 Handler、心跳、连接管理 | ✅ |
 | `client` | TCP 客户端，支持消息收发与断线自动重连 | ✅ |
 | `metrics` | Prometheus 集成（17 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
-| `kcp` | 基于 kcp-ovo 0.8.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
+| `kcp` | 基于 kcp-ovo 0.11.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
-| `spate` | 基于 spate-udp 0.1.2026121723 的可选明文 Spate UDP 传输；不可与 KCP 或 TLS 混用 | 默认关闭 |
+| `spate` | 基于 spate-udp 0.1.2026121818 的可选明文 Spate UDP 传输；不可与 KCP 或 TLS 混用 | 默认关闭 |
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 
@@ -411,22 +411,23 @@ LYNN_BENCH_TRANSPORT=kcp cargo bench --features kcp --bench benchmark -- --model
 上限，拆分为有界 KCP 消息。`send_data` 表示本地入队，KCP flush 等待传输 ACK，
 **不代表业务交付**；释放 owner 前应完成应用层确认交互。
 
-要求 Rust **1.100.1**。尽管 kcp-ovo 0.8.0 已允许兼容依赖范围，本项目仍将 Tokio/bytes 精确锁定为
-**1.54.1/1.12.2**（包括默认 TCP 构建）。锁定的 kcp-ovo **0.8.0** 保留全局分配器冲突
+要求 Rust **1.100.1**。尽管 kcp-ovo 0.11.0 已允许兼容依赖范围，本项目仍将 Tokio/bytes 精确锁定为
+**1.54.1/1.12.2**（包括默认 TCP 构建）。锁定的 kcp-ovo **0.11.0** 保留全局分配器冲突
 （[#36](https://github.com/cherish-ltt/kcp-ovo/issues/36)）与超时退避/重传期限
-（[#38](https://github.com/cherish-ltt/kcp-ovo/issues/38)）修复，支持应用自选全局分配器。
+（[#38](https://github.com/cherish-ltt/kcp-ovo/issues/38)）修复及 0.11.0 批处理末位边界修复，支持应用自选全局分配器。
 上游仍启用 Tokio `full`；适配层在上游字节 API 边界改用借用切片与 `Vec<u8>`，自定义 fast 配置不变。
-0.8.0 迁移结果见 [v2.4.2 升级验证](docs/kcp-v0.8.0-validation.md)。
+当前升级见 [v0.11.0 升级验证](docs/kcp-v0.11.0-validation.md)，0.8.0 API 迁移见
+[v2.4.2 升级验证](docs/kcp-v0.8.0-validation.md)。
 [0.5.2/0.6.0 配对复测](docs/kcp-v0.6.0-validation.md) 与更早数据仍是历史证据，保留其中的改善与下降。
 独立的 [KCP/TCP+TLS/KCP+TLS 对照](docs/kcp-tls-performance.md) 使用新的开发快照；
 KCP 仍默认关闭且不承诺更快。
-应用若直接传入另行依赖的上游配置类型，须同步升级该依赖至 0.8.0，或使用
+应用若直接传入另行依赖的上游配置类型，须同步升级该依赖至 0.11.0，或使用
 `lynn_kcp::KcpOptions` 重导出，避免不同版本的 Rust 类型不匹配。
 生命周期、内存边界、指标、安全、互操作与测试见 [KCP 传输契约](docs/kcp.md)。
 
 #### Spate UDP（feature `spate`）
 
-Spate 是基于精确锁定 `spate-udp =0.1.2026121723` 的额外**显式启用明文 UDP 传输**。启用 `spate` 后，在两端分别调用
+Spate 是基于精确锁定 `spate-udp =0.1.2026121818` 的额外**显式启用明文 UDP 传输**。启用 `spate` 后，在两端分别调用
 `LynnServerConfigBuilder::with_spate(SpateConfig::default())` 和
 `LynnClientConfigBuilder::with_spate(SpateConfig::default())`，配置类型从
 `lynn_tcp::lynn_spate::SpateConfig` 导入（底层 `spate_udp::EndpointConfig` 以 `SpateOptions` 重导出）。
@@ -464,7 +465,7 @@ let client = LynnClientConfigBuilder::new()
 `EndpointConfig::max_connections` 会压到不超过该连接上限（`None` 时仍受上游默认 10,000 约束）。
 Drop 是异步取消。
 
-`spate-udp 0.1.2026121723` 原生边界仍然存在：**没有按序接收流控**（按序就绪队列使用无界 channel；
+`spate-udp 0.1.2026121818` 原生边界仍然存在：**没有按序接收流控**（按序就绪队列使用无界 channel；
 `max_stream_ooo_bytes` 只限制乱序缓冲）、**连接迁移无路径校验**（Lynn 按地址索引的在线表仍保留握手时初始地址）、
 **DPLPMTUD 探测不可关闭**（默认 1337 在预热后提升到 4096/9181），以及 `SessionObserver` 只近似观察
 wrapper 释放（上游没有 `wait_closed`，不能证明 actor 已退出或对端已 ACK）。完整契约见
@@ -477,12 +478,13 @@ cargo run --example spate_echo --features spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-独立的 [TCP/KCP fast/Spate tc netem 基线对照（0.1.0）](docs/spate-performance.md) 与
-[spate-udp 0.1.2026121723 升级复测](docs/spate-v0.1.2026121723-validation.md) 各保留全部 132 轮配对记录、
+独立的 [TCP/KCP fast/Spate tc netem 基线对照（0.1.0）](docs/spate-performance.md)、
+[spate-udp 0.1.2026121723 升级复测](docs/spate-v0.1.2026121723-validation.md) 与
+[spate-udp 0.1.2026121818 升级复测](docs/spate-v0.1.2026121818-validation.md) 各保留全部 132 轮配对记录、
 不完整客户端窗口与 qdisc 统计；结果仅适用于所述环境与负载，不构成普遍性能优势或与 TCP/KCP 持平。
 请在目标网络验证并保留失败轮次。
 要求 Rust **1.100.1** 以及精确锁定的 Tokio/bytes **1.54.1/1.12.2**（默认 TCP 构建同样适用），
-并锁定 `spate-udp =0.1.2026121723` 与 `kcp-ovo =0.8.0`。
+并锁定 `spate-udp =0.1.2026121818` 与 `kcp-ovo =0.11.0`。
 
 ### KCP + TLS 1.3（feature `kcp-tls`）
 
@@ -531,7 +533,7 @@ TLS **默认关闭**。启用 `tls` feature 并配置证书即手动开启 —�
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.1", features = ["tls"] }
+lynn_tcp = { version = "=2.7.2", features = ["tls"] }
 ```
 
 ```rust

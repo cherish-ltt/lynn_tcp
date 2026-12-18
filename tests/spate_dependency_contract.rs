@@ -46,49 +46,49 @@ fn spate_dependency_defaults_and_validation_are_locked() {
                 min_cwnd: 0,
                 ..EndpointConfig::default()
             },
-            "cwnd bounds require 0 < min_cwnd <= max_cwnd",
+            "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
                 rto: Duration::ZERO,
                 ..EndpointConfig::default()
             },
-            "rto must be greater than zero",
+            "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
                 ack_batch_threshold: 0,
                 ..EndpointConfig::default()
             },
-            "ack_batch_threshold must be greater than zero",
+            "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
                 max_connections: 0,
                 ..EndpointConfig::default()
             },
-            "connection, stream, and OOO memory limits must be greater than zero",
+            "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
                 max_concurrent_streams: 0,
                 ..EndpointConfig::default()
             },
-            "connection, stream, and OOO memory limits must be greater than zero",
+            "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
                 max_stream_ooo_bytes: 0,
                 ..EndpointConfig::default()
             },
-            "connection, stream, and OOO memory limits must be greater than zero",
+            "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
                 idle_timeout: Some(Duration::ZERO),
                 ..EndpointConfig::default()
             },
-            "idle_timeout must be greater than zero when enabled",
+            "invalid endpoint configuration limit",
         ),
     ];
     for (config, expected) in invalid_cases {

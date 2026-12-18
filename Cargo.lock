@@ -698,9 +698,9 @@ dependencies = [
 
 [[package]]
 name = "kcp-ovo"
-version = "0.8.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1abcb820bb907ee04bc4504421fe8ad6affddf93c673272524884f46e238f11e"
+checksum = "71c27547da6448d1cea63d16ede54d63845ca61134e1a4544cb3a56f0baff736"
 dependencies = [
  "bytes",
  "dashmap",
@@ -744,7 +744,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lynn_tcp"
-version = "2.7.1"
+version = "2.7.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1320,9 +1320,9 @@ dependencies = [
 
 [[package]]
 name = "spate-udp"
-version = "0.1.2026121723"
+version = "0.1.2026121818"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41f8939524468b6a3eb6ee779978223b438b4d4a3dbbd49027a7a0a3c1aebbda"
+checksum = "053ff79ff50792cde69855041604556e18eaf287a69819c33506709ffa13c44f"
 dependencies = [
  "bytes",
  "tokio",
