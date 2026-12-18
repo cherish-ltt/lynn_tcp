@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
-use crossbeam_deque::Injector;
+use crossbeam_deque::{Injector, Steal};
 use dashmap::DashMap;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tracing::{Level, error, info, warn};
 use tracing_subscriber::fmt;
 
@@ -51,8 +51,59 @@ pub(crate) type TaskBodyOutChannel = (
     RequestWork,
 );
 
-/// Event sender for the reactor, backed by a crossbeam injector.
-pub(crate) type ReactorEventSender = Arc<Injector<ReactorEvent>>;
+/// Event-driven queue for reactor dispatch, backed by a crossbeam injector and Tokio notify.
+#[derive(Clone)]
+pub(crate) struct ReactorEventSender(Arc<(Injector<ReactorEvent>, Notify)>);
+
+impl ReactorEventSender {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new((Injector::new(), Notify::new())))
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&self, event: ReactorEvent) {
+        self.0.0.push(event);
+        self.0.1.notify_one();
+    }
+
+    fn try_pop(&self) -> Option<ReactorEvent> {
+        loop {
+            match self.0.0.steal() {
+                Steal::Success(event) => return Some(event),
+                Steal::Empty => return None,
+                Steal::Retry => continue,
+            }
+        }
+    }
+
+    pub(crate) async fn pop(&self) -> ReactorEvent {
+        loop {
+            if let Some(event) = self.try_pop() {
+                return event;
+            }
+            let notified = self.0.1.notified();
+            if let Some(event) = self.try_pop() {
+                return event;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn steal(&self) -> Steal<ReactorEvent> {
+        self.0.0.steal()
+    }
+
+    #[cfg(all(test, any(feature = "kcp", feature = "spate")))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.0.is_empty()
+    }
+
+    #[cfg(all(test, any(feature = "kcp", feature = "spate")))]
+    pub(crate) fn len(&self) -> usize {
+        self.0.0.len()
+    }
+}
 
 /// Represents a server for the Lynn application.
 ///

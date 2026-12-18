@@ -75,7 +75,7 @@ impl<Param: SystemParam, F: SystemParamFunction<Param>> IHandler for FunctionSys
         context: HandlerContext,
     ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>> {
         let param = Param::State::get_param(&self.1, &context);
-        Box::pin(self.0.run(param))
+        self.0.run(param)
     }
 }
 

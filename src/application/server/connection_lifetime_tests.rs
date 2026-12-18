@@ -8,7 +8,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crossbeam_deque::Injector;
 use dashmap::DashMap;
 use tokio::{
     io::{AsyncRead, ReadBuf},
@@ -203,6 +202,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
     let (entered, destroying) = oneshot::channel();
     let (release, gate) = mpsc::channel();
     tasks.begin_draining();
+    use crate::application::server::lynn_server::ReactorEventSender;
     let reader = tasks.spawn(read_connection(
         Box::new(GatedReadDrop {
             inner: read,
@@ -215,7 +215,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         9177,
         7719,
         Arc::new(LynnRouter::new()),
-        Arc::new(Injector::new()),
+        ReactorEventSender::new(),
         identity,
         Arc::new(StateRegistry::new()),
         session,

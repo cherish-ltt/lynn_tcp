@@ -26,7 +26,7 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
     )
     .unwrap();
     let (owner, tasks) = ServerTasks::new();
-    let queue = Arc::new(crossbeam_deque::Injector::new());
+    let queue = crate::application::server::lynn_server::ReactorEventSender::new();
     let limiter = Arc::new(ConnectionLimiter::new(0, 1));
     let listener_task = tasks.spawn(listener.run(
         Some(1),

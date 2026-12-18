@@ -108,7 +108,7 @@ impl Drop for ConnectionSession {
 mod tests {
     use super::*;
     use crate::{
-        application::server::server_common::read_connection,
+        application::server::{lynn_server::ReactorEventSender, server_common::read_connection},
         domain::{
             model::lynn_user::LynnUser, routing::router::LynnRouter,
             state::state_registry::StateRegistry,
@@ -117,7 +117,6 @@ mod tests {
         infrastructure::tcp::stream::BoxedWriteHalf,
     };
     use bytes::BytesMut;
-    use crossbeam_deque::Injector;
     use dashmap::DashMap;
     use std::{
         io,
@@ -254,7 +253,7 @@ mod tests {
             9177,
             7719,
             Arc::new(LynnRouter::new()),
-            Arc::new(Injector::new()),
+            ReactorEventSender::new(),
             time,
             Arc::new(StateRegistry::new()),
             session,

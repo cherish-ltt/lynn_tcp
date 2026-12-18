@@ -1,4 +1,9 @@
-use tokio::sync::watch;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use tokio::sync::Notify;
 
 /// The result of an explicit, bounded server shutdown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,28 +19,43 @@ pub enum ShutdownOutcome {
 }
 
 #[derive(Clone)]
-pub(crate) struct Activity(watch::Sender<usize>);
+pub(crate) struct Activity(Arc<ActivityInner>);
 
-pub(crate) struct ActivityGuard(watch::Sender<usize>);
+struct ActivityInner {
+    count: AtomicUsize,
+    zero: Notify,
+}
+
+pub(crate) struct ActivityGuard(Arc<ActivityInner>);
 
 impl Activity {
     pub(crate) fn new() -> Self {
-        Self(watch::channel(0).0)
+        Self(Arc::new(ActivityInner {
+            count: AtomicUsize::new(0),
+            zero: Notify::new(),
+        }))
     }
 
     pub(crate) fn enter(&self) -> ActivityGuard {
-        self.0.send_modify(|active| *active += 1);
+        self.0.count.fetch_add(1, Ordering::AcqRel);
         ActivityGuard(self.0.clone())
     }
 
     pub(crate) async fn wait(&self) {
-        let mut active = self.0.subscribe();
-        let _ = active.wait_for(|active| *active == 0).await;
+        loop {
+            let notified = self.0.zero.notified();
+            if self.0.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        self.0.send_modify(|active| *active -= 1);
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.zero.notify_waiters();
+        }
     }
 }

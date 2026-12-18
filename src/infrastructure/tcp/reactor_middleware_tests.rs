@@ -12,11 +12,15 @@ use crate::{
 };
 use bytes::BytesMut;
 use dashmap::DashMap;
-use tokio::{io::AsyncReadExt, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{RwLock, mpsc},
+    time::{Duration, timeout},
+};
 
 async fn blocked_response_keeps_permit(cancel_owner: bool) {
     let (owner, tasks) = ServerTasks::new();
-    let manager = EventManager::new(tasks);
+    let manager = EventManager::new(Arc::new(StateRegistry::new()), tasks);
     let clients = Arc::new(DashMap::new());
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let (transport, mut peer) = tokio::io::duplex(1);
@@ -52,7 +56,6 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         }),
     );
     let permits = Arc::new(Semaphore::new(1));
-    let (tx, _rx) = mpsc::channel(1);
     manager.run(
         clients.clone(),
         &1,
@@ -60,7 +63,6 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         7719,
         router.clone(),
         manager.get_global_queue(),
-        tx,
         &1,
         Arc::new(StreamAcceptor::Plain),
         0,
@@ -168,7 +170,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
             next.run(request)
         }),
     );
-    let queue = Arc::new(Injector::new());
+    let queue = ReactorEventSender::new();
     input_dto_build(
         addr,
         1,

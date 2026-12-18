@@ -153,7 +153,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             9177,
             7719,
             server.lynn_router.clone(),
-            Arc::new(Injector::new()),
+            ReactorEventSender::new(),
             identity,
             server.state_registry.clone(),
             session,
