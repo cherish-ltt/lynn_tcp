@@ -114,6 +114,69 @@ impl AsyncWrite for LynnStream {
     }
 }
 
+#[cfg(feature = "server")]
+struct SessionCloseGuard {
+    _completion: tokio::sync::watch::Sender<()>,
+    _active: crate::application::server::server_shutdown::ActivityGuard,
+}
+
+#[cfg(feature = "server")]
+struct PlainReadHalf {
+    // Field order guarantees the socket closes before observers/drain barriers fire.
+    inner: tokio::net::tcp::OwnedReadHalf,
+    received: prometheus::Counter,
+    _guard: Arc<SessionCloseGuard>,
+}
+
+#[cfg(feature = "server")]
+impl AsyncRead for PlainReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            this.received.inc_by((buf.filled().len() - before) as f64);
+        }
+        result
+    }
+}
+
+#[cfg(feature = "server")]
+struct PlainWriteHalf {
+    // Field order guarantees the socket closes before observers/drain barriers fire.
+    inner: tokio::net::tcp::OwnedWriteHalf,
+    sent: prometheus::Counter,
+    _guard: Arc<SessionCloseGuard>,
+}
+
+#[cfg(feature = "server")]
+impl AsyncWrite for PlainWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &result {
+            this.sent.inc_by(*written as f64);
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// Splits a transport into a boxed read half (for the per-connection read
 /// loop) and a boxed write half (for the clients-map writer task).
 #[cfg(feature = "server")]
@@ -126,6 +189,31 @@ pub(crate) fn split_transport(
     crate::domain::model::session::SessionObserver,
 ) {
     let (completion, observer) = crate::domain::model::session::SessionObserver::new();
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "additional LynnStream variants are enabled by optional transport features"
+    )]
+    if let LynnStream::Plain(tcp) = stream {
+        let metrics = &crate::infrastructure::metrics::metrics::METRICS.network;
+        let guard = Arc::new(SessionCloseGuard {
+            _completion: completion,
+            _active: active,
+        });
+        let (read_half, write_half) = tcp.into_split();
+        return (
+            Box::new(PlainReadHalf {
+                inner: read_half,
+                received: metrics.bytes_received_total.clone(),
+                _guard: Arc::clone(&guard),
+            }),
+            Box::new(PlainWriteHalf {
+                inner: write_half,
+                sent: metrics.bytes_sent_total.clone(),
+                _guard: guard,
+            }),
+            observer,
+        );
+    }
     #[cfg(feature = "kcp")]
     let observer = match &stream {
         LynnStream::Kcp(stream) => observer.with_driver(stream.completion()),

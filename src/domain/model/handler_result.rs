@@ -167,51 +167,42 @@ impl HandlerResult {
         self.message_tail_mark = Some(message_tail_mark);
     }
 
+    /// Encodes the response frame directly into `dst`, returning `true` if a payload existed.
+    pub(crate) fn encode_into(&self, dst: &mut BytesMut) -> bool {
+        let Some((method_id, bytes)) = &self.result_data else {
+            return false;
+        };
+        let frame_len = bytes.len() + 15;
+        dst.reserve(frame_len);
+
+        let header_mark = self
+            .message_header_mark
+            .unwrap_or(DEFAULT_MESSAGE_HEADER_MARK);
+        dst.extend_from_slice(&header_mark.to_le_bytes());
+
+        let constructor_id: u8 = if self.is_heart { 2 } else { 1 };
+        let method_id_bytes = method_id.to_le_bytes();
+        let msg_len = (1 + method_id_bytes.len() + bytes.len() + 2) as u64;
+        dst.extend_from_slice(&msg_len.to_le_bytes());
+        dst.extend_from_slice(&[constructor_id]);
+        dst.extend_from_slice(&method_id_bytes);
+        dst.extend_from_slice(bytes);
+
+        let tail_mark = self.message_tail_mark.unwrap_or(DEFAULT_MESSAGE_TAIL_MARK);
+        dst.extend_from_slice(&tail_mark.to_le_bytes());
+        true
+    }
+
     /// Gets the response data, converting the u64 number to a big-endian byte slice and inserting it at the beginning of the byte vector.
     ///
     /// # Returns
     ///
     /// The response data as an optional byte vector.
     pub(crate) fn get_response_data(&self) -> Option<BytesMut> {
-        match &self.result_data {
-            Some((method_id, bytes)) => {
-                let mut bytes_mut = BytesMut::with_capacity(bytes.len() + 15);
-
-                if let Some(mark) = self.message_header_mark {
-                    bytes_mut.extend_from_slice(&mark.to_le_bytes());
-                } else {
-                    bytes_mut.extend_from_slice(&DEFAULT_MESSAGE_HEADER_MARK.to_le_bytes());
-                }
-
-                let constructor_id = if self.is_heart {
-                    2_u8.to_le_bytes()
-                } else {
-                    1_u8.to_le_bytes()
-                };
-                let method_id_bytes = method_id.to_le_bytes();
-                let bytes_body_len = bytes.len();
-                let msg_tail_len = 2_u64;
-                let msg_len = constructor_id.len() as u64
-                    + method_id_bytes.len() as u64
-                    + bytes_body_len as u64
-                    + msg_tail_len;
-
-                bytes_mut.extend_from_slice(&msg_len.to_le_bytes());
-
-                bytes_mut.extend_from_slice(&constructor_id);
-
-                bytes_mut.extend_from_slice(&method_id_bytes);
-
-                bytes_mut.extend_from_slice(bytes);
-                if let Some(mark) = self.message_tail_mark {
-                    bytes_mut.extend_from_slice(&mark.to_le_bytes());
-                } else {
-                    bytes_mut.extend_from_slice(&DEFAULT_MESSAGE_TAIL_MARK.to_le_bytes());
-                }
-                Some(bytes_mut)
-            },
-            None => None,
-        }
+        let (_, bytes) = self.result_data.as_ref()?;
+        let mut bytes_mut = BytesMut::with_capacity(bytes.len() + 15);
+        self.encode_into(&mut bytes_mut);
+        Some(bytes_mut)
     }
 }
 

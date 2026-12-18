@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bytes::BytesMut;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc::{self, Sender},
@@ -26,6 +27,18 @@ pub(super) async fn run_connection_pumps(
     tx_read: Sender<InputBufVO>,
     rx_write: &mut mpsc::Receiver<HandlerResult>,
 ) {
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "additional LynnStream variants are enabled by optional transport features"
+    )]
+    if let LynnStream::Plain(tcp) = stream {
+        let (read_half, write_half) = tcp.into_split();
+        tokio::select! {
+            () = write_pump(write_half, message_header_mark, message_tail_mark, rx_write) => {},
+            () = read_pump(read_half, message_header_mark, message_tail_mark, tx_read) => {},
+        }
+        return;
+    }
     let (read_half, write_half) = tokio::io::split(stream);
     tokio::select! {
         () = write_pump(write_half, message_header_mark, message_tail_mark, rx_write) => {},
@@ -34,8 +47,8 @@ pub(super) async fn run_connection_pumps(
 }
 
 /// Reads frames from the connection and forwards them to the user channel.
-async fn read_pump(
-    mut read_half: tokio::io::ReadHalf<LynnStream>,
+async fn read_pump<R: tokio::io::AsyncRead + Unpin>(
+    mut read_half: R,
     message_header_mark: u16,
     message_tail_mark: u16,
     tx_read: Sender<InputBufVO>,
@@ -86,6 +99,7 @@ async fn write_pump<W: tokio::io::AsyncWrite + Unpin>(
     message_tail_mark: u16,
     rx_write: &mut mpsc::Receiver<HandlerResult>,
 ) {
+    let mut scratch = BytesMut::with_capacity(512);
     loop {
         let received = rx_write.recv().await;
         match received {
@@ -93,8 +107,9 @@ async fn write_pump<W: tokio::io::AsyncWrite + Unpin>(
                 if !handler_result.is_with_mark() {
                     handler_result.set_marks(message_header_mark, message_tail_mark);
                 }
-                if let Some(response) = handler_result.get_response_data() {
-                    if let Err(e) = write_half.write_all(&response).await {
+                scratch.clear();
+                if handler_result.encode_into(&mut scratch) {
+                    if let Err(e) = write_half.write_all(&scratch).await {
                         // Connection is gone: stop writing, otherwise a
                         // persistent transport error would spin this task.
                         error!("write to server failed - e: {:?}", e);
