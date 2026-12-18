@@ -4,13 +4,12 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::SystemTime,
 };
 
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
-    sync::{RwLock, Semaphore},
+    sync::Semaphore,
 };
 use tracing::{error, info, warn};
 
@@ -19,7 +18,7 @@ use crate::application::server::server_common::{
     add_client, check_handler_result, read_connection,
 };
 use crate::application::server::server_tasks::ServerTasks;
-use crate::domain::model::lynn_user::ClientsStructType;
+use crate::domain::model::lynn_user::{ClientsStructType, new_last_active};
 use crate::domain::routing::router::LynnRouter;
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::{ConnectionLimiter, ConnectionPermits};
@@ -90,7 +89,6 @@ impl EventManager {
         message_header_mark: u16,
         message_tail_mark: u16,
         lynn_router: Arc<LynnRouter>,
-        reactor_event_sender: ReactorEventSender,
         server_max_reactor_taskpool_size: &usize,
         stream_acceptor: Arc<StreamAcceptor>,
         read_timeout_secs: u64,
@@ -131,7 +129,7 @@ impl EventManager {
                         let stream_acceptor = stream_acceptor.clone();
                         let clients = clients.clone();
                         let lynn_router = lynn_router.clone();
-                        let reactor_event_sender = reactor_event_sender.clone();
+                        let task_slots = exec_slots.clone();
                         let states = states.clone();
                         let setup_tasks = tasks.clone();
                         let setup = async move {
@@ -144,8 +142,8 @@ impl EventManager {
                             let Some(stream) = stream else {
                                 return;
                             };
-                            let last_communicate_time = Arc::new(RwLock::new(SystemTime::now()));
-                            let Some((read_half, session)) = add_client(
+                            let last_communicate_time = new_last_active();
+                            let Some((read_half, self_tx, session)) = add_client(
                                 clients.clone(),
                                 stream,
                                 addr,
@@ -169,7 +167,8 @@ impl EventManager {
                                 message_header_mark,
                                 message_tail_mark,
                                 lynn_router,
-                                reactor_event_sender,
+                                task_slots,
+                                self_tx,
                                 last_communicate_time,
                                 states,
                                 session,
@@ -400,7 +399,6 @@ impl TcpReactor {
             message_header_mark,
             message_tail_mark,
             lynn_router,
-            self.event_manager.get_global_queue(),
             server_max_reactor_taskpool_size,
             stream_acceptor.clone(),
             tcp_config.read_timeout_secs,

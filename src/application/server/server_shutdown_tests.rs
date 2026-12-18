@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     application::server::{connection_session::ConnectionSession, server_common::read_connection},
     domain::model::{
-        lynn_user::LynnUser,
+        lynn_user::{LynnUser, new_last_active},
         session::{SessionHandle, SessionObserver},
     },
     infrastructure::connection::connection_limiter::ConnectionPermits,
@@ -13,11 +13,10 @@ use std::{
     pin::Pin,
     sync::atomic::AtomicUsize,
     task::{Context, Poll},
-    time::SystemTime,
 };
 use tokio::{
     io::AsyncWrite,
-    sync::{Notify, RwLock, Semaphore},
+    sync::{Notify, Semaphore},
     time::timeout,
 };
 
@@ -91,7 +90,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
         let written = Arc::new(AtomicUsize::new(0));
         let blocked = Arc::new(Notify::new());
         let address: SocketAddr = "127.0.0.1:60000".parse().unwrap();
-        let identity = Arc::new(RwLock::new(SystemTime::now()));
+        let identity = new_last_active();
         let (completion, observer) = SessionObserver::new();
         let (user, writer, closed) = LynnUser::new(
             Box::new(SessionIo::new(
@@ -108,6 +107,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             0,
             tasks.clone(),
         );
+        let response_tx = user.response_sender();
         let handle = SessionHandle::new(
             &user,
             observer.clone(),
@@ -153,7 +153,8 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             9177,
             7719,
             server.lynn_router.clone(),
-            ReactorEventSender::new(),
+            Arc::new(Semaphore::new(1)),
+            response_tx,
             identity,
             server.state_registry.clone(),
             session,

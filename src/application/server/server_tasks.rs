@@ -1,8 +1,9 @@
 use std::{
+    cell::Cell,
     future::Future,
     sync::{
         Arc, RwLock, RwLockReadGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -10,12 +11,23 @@ use tokio::{sync::watch, task::JoinHandle};
 
 use super::server_shutdown::{Activity, ActivityGuard};
 
+const ADMISSION_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct AdmissionShard(RwLock<bool>);
+
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+std::thread_local! {
+    static LOCAL_SHARD: Cell<usize> = Cell::new(NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (ADMISSION_SHARDS - 1));
+}
+
 #[derive(Clone)]
 pub(crate) struct ServerTasks(Arc<TaskState>);
 
 struct TaskState {
     cancelled: watch::Receiver<()>,
-    accepting: RwLock<bool>,
+    accepting: [AdmissionShard; ADMISSION_SHARDS],
     draining: watch::Sender<bool>,
     requests: Activity,
     connections: Activity,
@@ -50,7 +62,7 @@ impl ServerTasks {
             owner,
             Self(Arc::new(TaskState {
                 cancelled,
-                accepting: RwLock::new(true),
+                accepting: std::array::from_fn(|_| AdmissionShard(RwLock::new(true))),
                 draining: watch::channel(false).0,
                 requests: Activity::new(),
                 connections: Activity::new(),
@@ -64,14 +76,21 @@ impl ServerTasks {
         self.0.cancelled.has_changed().unwrap_or(true)
     }
 
+    #[inline(always)]
     pub(crate) fn try_admit(&self) -> Option<RwLockReadGuard<'_, bool>> {
-        let admission = self.0.accepting.read().expect("admission lock poisoned");
+        let shard = LOCAL_SHARD.with(|cell| cell.get());
+        let admission = self.0.accepting[shard]
+            .0
+            .read()
+            .expect("admission lock poisoned");
         (*admission && !self.is_cancelled()).then_some(admission)
     }
 
     pub(crate) fn begin_draining(&self) {
-        let mut accepting = self.0.accepting.write().expect("admission lock poisoned");
-        *accepting = false;
+        for shard in &self.0.accepting {
+            let mut accepting = shard.0.write().expect("admission lock poisoned");
+            *accepting = false;
+        }
         self.0.draining.send_replace(true);
     }
 

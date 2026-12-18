@@ -5,14 +5,14 @@ use std::{
     pin::Pin,
     sync::{Arc, mpsc},
     task::{Context, Poll, Waker},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use dashmap::DashMap;
 use tokio::{
     io::{AsyncRead, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{RwLock, Semaphore, oneshot},
+    sync::{Semaphore, oneshot},
     time::timeout,
 };
 
@@ -21,7 +21,10 @@ use crate::{
         server_common::{add_client, read_connection},
         server_tasks::ServerTasks,
     },
-    domain::{routing::router::LynnRouter, state::state_registry::StateRegistry},
+    domain::{
+        model::lynn_user::new_last_active, routing::router::LynnRouter,
+        state::state_registry::StateRegistry,
+    },
     infrastructure::{
         connection::connection_limiter::ConnectionPermits,
         tcp::stream::{BoxedReadHalf, LynnStream},
@@ -181,8 +184,8 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         _ => None,
     };
     let clients = Arc::new(DashMap::new());
-    let identity = Arc::new(RwLock::new(SystemTime::now()));
-    let (read, session) = add_client(
+    let identity = new_last_active();
+    let (read, self_tx, session) = add_client(
         clients.clone(),
         stream,
         addr,
@@ -202,7 +205,6 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
     let (entered, destroying) = oneshot::channel();
     let (release, gate) = mpsc::channel();
     tasks.begin_draining();
-    use crate::application::server::lynn_server::ReactorEventSender;
     let reader = tasks.spawn(read_connection(
         Box::new(GatedReadDrop {
             inner: read,
@@ -215,7 +217,8 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         9177,
         7719,
         Arc::new(LynnRouter::new()),
-        ReactorEventSender::new(),
+        Arc::new(Semaphore::new(1)),
+        self_tx,
         identity,
         Arc::new(StateRegistry::new()),
         session,

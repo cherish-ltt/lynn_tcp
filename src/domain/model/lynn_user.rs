@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, sync::Arc, time::SystemTime};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use dashmap::DashMap;
 
@@ -6,7 +13,6 @@ use bytes::BytesMut;
 use tokio::{
     io::AsyncWriteExt,
     sync::{
-        RwLock,
         mpsc::{Sender, channel},
         watch,
     },
@@ -21,6 +27,21 @@ use crate::{
     const_config::DEFAULT_SYSTEM_CHANNEL_SIZE, infrastructure::tcp::stream::BoxedWriteHalf,
 };
 
+pub(crate) type LastActive = Arc<AtomicU64>;
+
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline(always)]
+pub(crate) fn now_millis() -> u64 {
+    let origin = EPOCH.get_or_init(Instant::now);
+    (origin.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[inline(always)]
+pub(crate) fn new_last_active() -> LastActive {
+    Arc::new(AtomicU64::new(now_millis()))
+}
+
 pub(crate) enum LynnUserSignal {
     SendResponse(BytesMut),
     Shutdown,
@@ -31,8 +52,8 @@ pub(crate) enum LynnUserSignal {
 /// This struct holds information about a user, including their sender channel, user ID,
 /// process permit, last communicate time, and associated thread.
 pub(crate) struct LynnUser {
-    /// The last time the user communicated.
-    last_communicate_time: Arc<RwLock<SystemTime>>,
+    /// The last time the user communicated (monotonic ms since process epoch).
+    last_communicate_time: LastActive,
     sender: Sender<LynnUserSignal>,
 
     close: watch::Sender<bool>,
@@ -54,7 +75,7 @@ impl LynnUser {
     /// The user, its writer task, and the connection-close notification receiver.
     pub(crate) fn new(
         write_half: BoxedWriteHalf,
-        last_communicate_time: Arc<RwLock<SystemTime>>,
+        last_communicate_time: LastActive,
         write_timeout_secs: u64,
         tasks: ServerTasks,
     ) -> (Self, JoinHandle<std::io::Result<()>>, watch::Receiver<bool>) {
@@ -107,7 +128,7 @@ impl LynnUser {
     ///
     /// A clone of the last communicate time.
     #[inline(always)]
-    pub(crate) fn get_last_communicate_time(&self) -> Arc<RwLock<SystemTime>> {
+    pub(crate) fn get_last_communicate_time(&self) -> LastActive {
         self.last_communicate_time.clone()
     }
 
@@ -236,12 +257,7 @@ mod tests {
             operation,
             written: written.clone(),
         };
-        let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
-            Arc::new(RwLock::new(SystemTime::now())),
-            1,
-            tasks,
-        );
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 1, tasks);
         user.send_response(&BytesMut::from(vec![1; response_len].as_slice()))
             .await;
         if matches!(operation, BlockedOperation::Shutdown) {
@@ -283,12 +299,7 @@ mod tests {
     async fn zero_write_timeout_preserves_backpressured_response() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
-            Arc::new(RwLock::new(SystemTime::now())),
-            0,
-            tasks,
-        );
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
         user.send_response(&BytesMut::from(&b"response"[..])).await;
         user.shutdown().await;
         sleep(Duration::from_millis(1300)).await;
@@ -306,12 +317,7 @@ mod tests {
     async fn shutdown_seals_and_drains_messages_already_queued_after_the_marker() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(64);
-        let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
-            Arc::new(RwLock::new(SystemTime::now())),
-            0,
-            tasks,
-        );
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
         user.shutdown().await;
         user.send_response(&BytesMut::from(&b"accepted-before-seal"[..]))
             .await;

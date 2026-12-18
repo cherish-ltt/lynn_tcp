@@ -1,14 +1,11 @@
 use super::*;
 use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE, infrastructure::tcp::session_io::SessionIo,
+    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE, domain::model::lynn_user::new_last_active,
+    infrastructure::tcp::session_io::SessionIo,
 };
-use std::{
-    collections::HashSet,
-    time::{Duration, SystemTime},
-};
+use std::{collections::HashSet, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::RwLock,
     time::timeout,
 };
 
@@ -18,12 +15,8 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (completion, observer) = SessionObserver::new();
     let (transport, _blocked_peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (user, writer, removed) = LynnUser::new(
-        Box::new(write),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks.clone(),
-    );
+    let (user, writer, removed) =
+        LynnUser::new(Box::new(write), new_last_active(), 0, tasks.clone());
     let handle = SessionHandle::new(&user, observer, removed, tasks.clone(), (9177, 7719));
     assert_eq!(
         handle.try_send(1, "blocked".into()).unwrap(),
@@ -45,12 +38,8 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (transport, mut healthy_peer) = tokio::io::duplex(64);
     let (healthy_read, write) =
         tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (healthy, healthy_writer, removed) = LynnUser::new(
-        Box::new(write),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks.clone(),
-    );
+    let (healthy, healthy_writer, removed) =
+        LynnUser::new(Box::new(write), new_last_active(), 0, tasks.clone());
     let healthy_handle =
         SessionHandle::new(&healthy, observer, removed, tasks.clone(), (0xABCD, 0x1234));
     assert_eq!(
@@ -116,12 +105,8 @@ async fn owner_cancellation_rejects_enqueue_before_transport_teardown() {
     let (completion, observer) = SessionObserver::new();
     let (transport, _peer) = tokio::io::duplex(64);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (user, writer, removed) = LynnUser::new(
-        Box::new(write),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks.clone(),
-    );
+    let (user, writer, removed) =
+        LynnUser::new(Box::new(write), new_last_active(), 0, tasks.clone());
     let handle = SessionHandle::new(&user, observer, removed, tasks, (9177, 7719));
     drop(owner);
     assert_eq!(

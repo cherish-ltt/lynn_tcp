@@ -1,13 +1,13 @@
-use std::{net::SocketAddr, sync::Arc, time::SystemTime};
+use std::{net::SocketAddr, sync::Arc};
 
 use tokio::{
-    sync::{RwLock, Semaphore, mpsc::Sender, watch},
+    sync::{Semaphore, mpsc::Sender, watch},
     task::JoinHandle,
 };
 
 use crate::{
     application::server::server_tasks::ServerTasks,
-    domain::model::lynn_user::{ClientsStructType, LynnUserSignal},
+    domain::model::lynn_user::{ClientsStructType, LastActive, LynnUserSignal},
     infrastructure::connection::connection_limiter::ConnectionPermits,
 };
 
@@ -21,7 +21,7 @@ pub(crate) struct ConnectionSession {
     pub(crate) closed: watch::Receiver<bool>,
     pub(crate) clients: ClientsStructType,
     pub(crate) addr: SocketAddr,
-    pub(crate) last_communicate_time: Arc<RwLock<SystemTime>>,
+    pub(crate) last_communicate_time: LastActive,
     pub(crate) permit: ConnectionPermits,
     pub(crate) tasks: ServerTasks,
 }
@@ -108,9 +108,10 @@ impl Drop for ConnectionSession {
 mod tests {
     use super::*;
     use crate::{
-        application::server::{lynn_server::ReactorEventSender, server_common::read_connection},
+        application::server::server_common::read_connection,
         domain::{
-            model::lynn_user::LynnUser, routing::router::LynnRouter,
+            model::lynn_user::{LynnUser, new_last_active},
+            routing::router::LynnRouter,
             state::state_registry::StateRegistry,
         },
         infrastructure::connection::connection_limiter::ConnectionLimiter,
@@ -222,13 +223,14 @@ mod tests {
         let (_owner, tasks) = ServerTasks::new();
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
-        let time = Arc::new(RwLock::new(SystemTime::now()));
+        let time = new_last_active();
         let limiter = Arc::new(ConnectionLimiter::new(0, 1));
         let permit = limiter.acquire(addr.ip()).await;
         let global = Arc::new(AtomicUsize::new(1));
         let (user, writer, closed) =
             LynnUser::new(write_half, time.clone(), write_timeout_secs, tasks.clone());
         let send = user.send_response(&BytesMut::from(&b"response"[..]));
+        let response_tx = user.response_sender();
         clients.insert(addr, user);
         let session = ConnectionSession {
             handle: crate::domain::model::session::SessionHandle::closed_for_test(),
@@ -253,7 +255,8 @@ mod tests {
             9177,
             7719,
             Arc::new(LynnRouter::new()),
-            ReactorEventSender::new(),
+            Arc::new(Semaphore::new(1)),
+            response_tx,
             time,
             Arc::new(StateRegistry::new()),
             session,
@@ -279,7 +282,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
         let limiter = Arc::new(ConnectionLimiter::new(0, 2));
-        let old_time = Arc::new(RwLock::new(SystemTime::now()));
+        let old_time = new_last_active();
         let (old_user, writer, closed) = LynnUser::new(
             Box::new(tokio::io::sink()),
             old_time.clone(),
@@ -302,12 +305,8 @@ mod tests {
             tasks: tasks.clone(),
         };
         let new_permit = limiter.acquire(addr.ip()).await;
-        let (new_user, new_writer, _) = LynnUser::new(
-            Box::new(tokio::io::sink()),
-            Arc::new(RwLock::new(SystemTime::now())),
-            0,
-            tasks,
-        );
+        let (new_user, new_writer, _) =
+            LynnUser::new(Box::new(tokio::io::sink()), new_last_active(), 0, tasks);
         clients.insert(addr, new_user);
         drop(session);
         assert!(clients.contains_key(&addr));
@@ -325,12 +324,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
         let (transport, _peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
-            Arc::new(RwLock::new(SystemTime::now())),
-            0,
-            tasks,
-        );
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
         let response = BytesMut::from(&b"pending"[..]);
         user.send_response(&response).await;
         tokio::task::yield_now().await;

@@ -7,14 +7,18 @@ use crate::{
             middleware::MiddlewareChain,
             request_context::RequestContext,
         },
-        model::{handler_result::HandlerResult, input_buf_vo::InputBufVO, lynn_user::LynnUser},
+        model::{
+            handler_result::HandlerResult,
+            input_buf_vo::InputBufVO,
+            lynn_user::{LynnUser, new_last_active},
+        },
     },
 };
 use bytes::BytesMut;
 use dashmap::DashMap;
 use tokio::{
     io::AsyncReadExt,
-    sync::{RwLock, mpsc},
+    sync::mpsc,
     time::{Duration, timeout},
 };
 
@@ -26,7 +30,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     let (transport, mut peer) = tokio::io::duplex(1);
     let (user, writer, _) = LynnUser::new(
         Box::new(transport),
-        Arc::new(RwLock::new(SystemTime::now())),
+        new_last_active(),
         0,
         manager.tasks.clone(),
     );
@@ -62,7 +66,6 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         9177,
         7719,
         router.clone(),
-        manager.get_global_queue(),
         &1,
         Arc::new(StreamAcceptor::Plain),
         0,
@@ -141,7 +144,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let (old_completion, old_observer) = SessionObserver::new();
     let (old_user, old_writer, old_removed) = LynnUser::new(
         Box::new(tokio::io::sink()),
-        Arc::new(RwLock::new(SystemTime::now())),
+        new_last_active(),
         0,
         tasks.clone(),
     );
@@ -187,12 +190,8 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
 
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
-    let (new_user, new_writer, new_removed) = LynnUser::new(
-        Box::new(transport),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks.clone(),
-    );
+    let (new_user, new_writer, new_removed) =
+        LynnUser::new(Box::new(transport), new_last_active(), 0, tasks.clone());
     let new_handle = SessionHandle::new(&new_user, new_observer, new_removed, tasks, (9177, 7719));
     clients.insert(addr, new_user);
     drop(old_completion);

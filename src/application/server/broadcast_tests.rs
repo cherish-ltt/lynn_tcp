@@ -1,11 +1,14 @@
-use std::{sync::Arc, time::SystemTime};
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use tokio::{io::AsyncReadExt, sync::RwLock};
+use tokio::io::AsyncReadExt;
 
 use super::{broadcast::*, server_tasks::ServerTasks};
-use crate::{const_config::DEFAULT_SYSTEM_CHANNEL_SIZE, domain::model::lynn_user::LynnUser};
+use crate::{
+    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
+    domain::model::lynn_user::{LynnUser, new_last_active},
+};
 
 #[tokio::test]
 async fn full_and_closed_targets_do_not_block_healthy_target() {
@@ -18,12 +21,8 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
         (0x1234, 0x5678),
     );
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
-    let (full, blocked_writer, _) = LynnUser::new(
-        Box::new(blocked),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks.clone(),
-    );
+    let (full, blocked_writer, _) =
+        LynnUser::new(Box::new(blocked), new_last_active(), 0, tasks.clone());
     full.send_response(&BytesMut::from(&b"blocked"[..])).await;
     tokio::task::yield_now().await;
     for _ in 0..DEFAULT_SYSTEM_CHANNEL_SIZE {
@@ -31,19 +30,14 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
     }
     let (closed, closed_writer, _) = LynnUser::new(
         Box::new(tokio::io::sink()),
-        Arc::new(RwLock::new(SystemTime::now())),
+        new_last_active(),
         0,
         tasks.clone(),
     );
     closed_writer.abort();
     assert!(closed_writer.await.unwrap_err().is_cancelled());
     let (healthy, mut peer) = tokio::io::duplex(128);
-    let (good, good_writer, _) = LynnUser::new(
-        Box::new(healthy),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks,
-    );
+    let (good, good_writer, _) = LynnUser::new(Box::new(healthy), new_last_active(), 0, tasks);
     clients.insert("127.0.0.1:1".parse().unwrap(), full);
     clients.insert("127.0.0.1:2".parse().unwrap(), closed);
     clients.insert("127.0.0.1:3".parse().unwrap(), good);
@@ -82,18 +76,14 @@ async fn snapshot_sender_cannot_redirect_to_replacement_at_same_address() {
     let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let (old, old_writer, _) = LynnUser::new(
         Box::new(tokio::io::sink()),
-        Arc::new(RwLock::new(SystemTime::now())),
+        new_last_active(),
         0,
         tasks.clone(),
     );
     clients.insert(addr, old);
     let snapshot = clients.get(&addr).unwrap().response_sender();
-    let (new, new_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
-        Arc::new(RwLock::new(SystemTime::now())),
-        0,
-        tasks,
-    );
+    let (new, new_writer, _) =
+        LynnUser::new(Box::new(tokio::io::sink()), new_last_active(), 0, tasks);
     clients.insert(addr, new);
     old_writer.abort();
     let _ = old_writer.await;

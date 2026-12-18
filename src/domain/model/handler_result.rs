@@ -154,6 +154,10 @@ impl HandlerResult {
         self.addrs.clone()
     }
 
+    pub(crate) fn addrs_slice(&self) -> Option<&[SocketAddr]> {
+        self.addrs.as_deref()
+    }
+
     pub(crate) fn is_with_mark(&self) -> bool {
         self.message_header_mark.is_some() && self.message_tail_mark.is_some()
     }

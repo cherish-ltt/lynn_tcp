@@ -1,30 +1,34 @@
 use std::{
     net::SocketAddr,
-    sync::Arc,
-    time::{Duration, SystemTime},
+    sync::{Arc, atomic::Ordering},
+    task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use bytes::BytesMut;
 use tokio::{
     io::AsyncReadExt,
-    sync::{RwLock, Semaphore},
+    sync::{
+        OwnedSemaphorePermit, Semaphore,
+        mpsc::{Sender, error::TrySendError},
+    },
     time::interval,
 };
 use tracing::{error, info, warn};
 
 use crate::application::server::connection_session::ConnectionSession;
 use crate::application::server::lynn_server::ReactorEventSender;
-use crate::application::server::server_tasks::ServerTasks;
+use crate::application::server::server_tasks::{RequestWork, ServerTasks};
 use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 use crate::domain::handler::handler_system::{ClientsContext, HandlerContext};
 use crate::domain::handler::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::{InputBufVO, InputBufVOTrait};
-use crate::domain::model::lynn_user::LynnUser;
-use crate::domain::model::lynn_user::{ClientsStruct, ClientsStructType};
+use crate::domain::model::lynn_user::{
+    ClientsStruct, ClientsStructType, LastActive, LynnUser, LynnUserSignal, now_millis,
+};
 use crate::domain::model::session::SessionHandle;
-use crate::domain::routing::router::LynnRouter;
-use crate::domain::routing::router::Route;
+use crate::domain::routing::router::{LynnRouter, Route};
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::ConnectionPermits;
 use crate::infrastructure::metrics::metrics::METRICS;
@@ -47,28 +51,20 @@ pub(super) async fn spawn_check_heart(
         server_check_heart_interval, server_check_heart_timeout_time
     );
 
-    let timeout_duration = Duration::from_secs(server_check_heart_timeout_time);
+    let timeout_ms = server_check_heart_timeout_time.saturating_mul(1000);
 
     loop {
         interval.tick().await;
 
-        let mut remove_list = Vec::with_capacity(clients.len() / 10); // Assuming that up to 10% of clients may timeout
-        let current_time = SystemTime::now();
+        let mut remove_list = Vec::with_capacity(clients.len() / 10);
+        let now = now_millis();
 
         for entry in clients.iter() {
-            let addr = *entry.key();
             let last_communicate_time = entry.value().get_last_communicate_time();
-
-            if let Ok(last_time_guard) = last_communicate_time.try_read() {
-                let time_old = *last_time_guard;
-
-                if let Ok(duration) = current_time.duration_since(time_old)
-                    && duration > timeout_duration
-                {
-                    remove_list.push((addr, last_communicate_time.clone()));
-                }
+            let last = last_communicate_time.load(Ordering::Relaxed);
+            if now.saturating_sub(last) > timeout_ms {
+                remove_list.push((*entry.key(), last_communicate_time));
             }
-            // If unable to obtain a read lock, skip the client to avoid blocking
         }
 
         for (addr, identity) in remove_list {
@@ -100,25 +96,21 @@ pub(crate) async fn check_handler_result(
     message_tail_mark: u16,
     tasks: &ServerTasks,
 ) {
-    // If the send flag of the HandlerResult instance is set to true, send the instance through the channel.
     if handler_result.get_is_send() {
-        // Marks must be applied before the frame is encoded, otherwise the
-        // response would fall back to the default marks even on servers
-        // configured with custom header/tail marks.
         if !handler_result.is_with_mark() {
             handler_result.set_marks(message_header_mark, message_tail_mark);
         }
-        let response = handler_result.get_response_data();
-        if let Some(response) = response {
-            if let Some(addrs) = handler_result.get_addrs() {
-                if let Some(delay_socket) = send_response(&response, &addrs, &clients).await {
-                    if !delay_socket.is_empty() {
-                        tasks.record_failure();
-                        delay_socket.iter().for_each(|addr|{
-                            warn!("Failed to find the client correctly, message sending is invalid , target-addr:{}",addr);
-                        });
-                    }
-                }
+        if let Some(response) = handler_result.get_response_data()
+            && let Some(addrs) = handler_result.addrs_slice()
+            && let Some(delay_socket) = send_response(&response, addrs, &clients).await
+            && !delay_socket.is_empty()
+        {
+            tasks.record_failure();
+            for addr in delay_socket {
+                warn!(
+                    "Failed to find the client correctly, message sending is invalid , target-addr:{}",
+                    addr
+                );
             }
         }
     }
@@ -134,7 +126,7 @@ async fn send_response(
         return None;
     }
 
-    let mut delay_socket = Vec::with_capacity(addrs.len());
+    let mut delay_socket = Vec::new();
 
     for socket_addr in addrs {
         let send = clients
@@ -156,6 +148,7 @@ async fn send_response(
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 pub(crate) async fn input_dto_build(
     addr: SocketAddr,
     method_id: u16,
@@ -171,7 +164,6 @@ pub(crate) async fn input_dto_build(
     let Some(_admission) = tasks.try_admit() else {
         return;
     };
-    // Attempt to acquire a permit from the semaphore.
     match process_permit.try_acquire_owned() {
         Ok(permit) => {
             reactor_event_sender.push(ReactorEvent::crate_execute_task_event((
@@ -189,8 +181,248 @@ pub(crate) async fn input_dto_build(
         },
         Err(_) => {
             METRICS.messages.dropped_total.inc();
-            // If the permit cannot be acquired, log a warning.
             warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr)
+        },
+    }
+}
+
+#[inline(always)]
+fn deliver_inline_result(
+    mut result: HandlerResult,
+    self_addr: SocketAddr,
+    self_tx: &Sender<LynnUserSignal>,
+    clients: &ClientsStructType,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    tasks: &ServerTasks,
+    process_permit: OwnedSemaphorePermit,
+    task_permit: OwnedSemaphorePermit,
+) -> Option<(
+    Vec<Sender<LynnUserSignal>>,
+    BytesMut,
+    OwnedSemaphorePermit,
+    OwnedSemaphorePermit,
+)> {
+    if !result.get_is_send() {
+        return None;
+    }
+    if !result.is_with_mark() {
+        result.set_marks(message_header_mark, message_tail_mark);
+    }
+    let response = result.get_response_data()?;
+    let addrs = result.addrs_slice()?;
+    if addrs.is_empty() {
+        return None;
+    }
+    if addrs.len() == 1 && addrs[0] == self_addr {
+        return match self_tx.try_send(LynnUserSignal::SendResponse(response)) {
+            Ok(()) => None,
+            Err(TrySendError::Full(LynnUserSignal::SendResponse(frame))) => {
+                Some((vec![self_tx.clone()], frame, process_permit, task_permit))
+            },
+            Err(TrySendError::Full(LynnUserSignal::Shutdown)) => unreachable!(),
+            Err(TrySendError::Closed(_)) => {
+                METRICS.messages.dropped_total.inc();
+                tasks.record_failure();
+                None
+            },
+        };
+    }
+
+    let mut blocked = Vec::new();
+    for &target in addrs {
+        let sender = if target == self_addr {
+            Some(self_tx.clone())
+        } else {
+            clients.get(&target).map(|u| u.response_sender())
+        };
+        if let Some(sender) = sender {
+            match sender.try_reserve() {
+                Ok(permit) => permit.send(LynnUserSignal::SendResponse(response.clone())),
+                Err(TrySendError::Full(())) => {
+                    blocked.push(sender.clone());
+                },
+                Err(TrySendError::Closed(())) => {
+                    METRICS.messages.dropped_total.inc();
+                    tasks.record_failure();
+                },
+            }
+        } else {
+            METRICS.messages.dropped_total.inc();
+            tasks.record_failure();
+            warn!(
+                "Failed to find the client correctly, message sending is invalid , target-addr:{}",
+                target
+            );
+        }
+    }
+    if blocked.is_empty() {
+        None
+    } else {
+        Some((blocked, response, process_permit, task_permit))
+    }
+}
+
+fn spawn_pending_send(
+    senders: Vec<Sender<LynnUserSignal>>,
+    frame: BytesMut,
+    tasks: &ServerTasks,
+    process_permit: OwnedSemaphorePermit,
+    task_permit: OwnedSemaphorePermit,
+    work: RequestWork,
+) {
+    let request_tasks = tasks.clone();
+    tasks.spawn(async move {
+        for sender in senders {
+            if let Err(e) = sender
+                .send(LynnUserSignal::SendResponse(frame.clone()))
+                .await
+            {
+                METRICS.messages.dropped_total.inc();
+                error!("Send response error:{}", e);
+                request_tasks.record_failure();
+            }
+        }
+        drop(process_permit);
+        drop(task_permit);
+        work.complete();
+    });
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_request(
+    addr: SocketAddr,
+    method_id: u16,
+    input_buf_vo: InputBufVO,
+    process_permit: &Arc<Semaphore>,
+    task_slots: &Arc<Semaphore>,
+    self_tx: &Sender<LynnUserSignal>,
+    clients: &ClientsStructType,
+    handler_method: Arc<Route>,
+    states: &Arc<StateRegistry>,
+    tasks: &ServerTasks,
+    session: &SessionHandle,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+) {
+    let Some(admission) = tasks.try_admit() else {
+        return;
+    };
+    let Ok(process_permit) = process_permit.clone().try_acquire_owned() else {
+        METRICS.messages.dropped_total.inc();
+        warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
+        return;
+    };
+    let context = HandlerContext::new(
+        input_buf_vo,
+        ClientsContext::new(ClientsStruct(clients.clone())),
+        states.clone(),
+        RequestContext::new(method_id, addr, session.clone()),
+    );
+    match task_slots.clone().try_acquire_owned() {
+        Ok(task_permit) => {
+            let mut fut = Box::pin(handler_method.run(context));
+            let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut cx = Context::from_waker(Waker::noop());
+                fut.as_mut().poll(&mut cx)
+            }));
+            match poll_result {
+                Ok(Poll::Ready(Ok(result))) => {
+                    if let Some((blocked, frame, process_permit, task_permit)) =
+                        deliver_inline_result(
+                            result,
+                            addr,
+                            self_tx,
+                            clients,
+                            message_header_mark,
+                            message_tail_mark,
+                            tasks,
+                            process_permit,
+                            task_permit,
+                        )
+                    {
+                        let work = tasks.request();
+                        drop(admission);
+                        spawn_pending_send(
+                            blocked,
+                            frame,
+                            tasks,
+                            process_permit,
+                            task_permit,
+                            work,
+                        );
+                    }
+                },
+                Ok(Poll::Ready(Err(error))) => {
+                    METRICS.messages.dropped_total.inc();
+                    error!("Request middleware failed: {error}");
+                    tasks.record_failure();
+                },
+                Err(_) => {
+                    error!("Handler task panicked on initial poll");
+                    tasks.record_failure();
+                },
+                Ok(Poll::Pending) => {
+                    let work = tasks.request();
+                    drop(admission);
+                    let clients = clients.clone();
+                    let request_tasks = tasks.clone();
+                    tasks.spawn(async move {
+                        let _task_permit = task_permit;
+                        match fut.await {
+                            Ok(result) => {
+                                check_handler_result(
+                                    result,
+                                    clients,
+                                    message_header_mark,
+                                    message_tail_mark,
+                                    &request_tasks,
+                                )
+                                .await;
+                            },
+                            Err(error) => {
+                                METRICS.messages.dropped_total.inc();
+                                error!("Request middleware failed: {error}");
+                                request_tasks.record_failure();
+                            },
+                        }
+                        drop(process_permit);
+                        work.complete();
+                    });
+                },
+            }
+        },
+        Err(_) => {
+            let work = tasks.request();
+            drop(admission);
+            let task_slots = task_slots.clone();
+            let clients = clients.clone();
+            let request_tasks = tasks.clone();
+            tasks.spawn(async move {
+                let Ok(_task_permit) = task_slots.acquire_owned().await else {
+                    return;
+                };
+                match handler_method.run(context).await {
+                    Ok(result) => {
+                        check_handler_result(
+                            result,
+                            clients,
+                            message_header_mark,
+                            message_tail_mark,
+                            &request_tasks,
+                        )
+                        .await;
+                    },
+                    Err(error) => {
+                        METRICS.messages.dropped_total.inc();
+                        error!("Request middleware failed: {error}");
+                        request_tasks.record_failure();
+                    },
+                }
+                drop(process_permit);
+                work.complete();
+            });
         },
     }
 }
@@ -200,12 +432,12 @@ pub(crate) async fn add_client(
     clients: ClientsStructType,
     stream: LynnStream,
     addr: SocketAddr,
-    last_communicate_time: Arc<RwLock<SystemTime>>,
+    last_communicate_time: LastActive,
     mut permit: ConnectionPermits,
     write_timeout_secs: u64,
     tasks: ServerTasks,
     marks: (u16, u16),
-) -> Option<(BoxedReadHalf, ConnectionSession)> {
+) -> Option<(BoxedReadHalf, Sender<LynnUserSignal>, ConnectionSession)> {
     let admission = tasks.try_admit()?;
     if let Some(observation) = &mut permit.observation {
         observation.established = true;
@@ -217,11 +449,13 @@ pub(crate) async fn add_client(
         write_timeout_secs,
         tasks.clone(),
     );
+    let response_tx = lynn_user.response_sender();
     let handle = SessionHandle::new(&lynn_user, observer, closed.clone(), tasks.clone(), marks);
     clients.insert(addr, lynn_user);
     drop(admission);
     Some((
         read_half,
+        response_tx,
         ConnectionSession {
             handle,
             writer,
@@ -244,8 +478,9 @@ pub(crate) async fn read_connection(
     message_header_mark: u16,
     message_tail_mark: u16,
     lynn_router: Arc<LynnRouter>,
-    reactor_event_sender: ReactorEventSender,
-    last_communicate_time: Arc<RwLock<SystemTime>>,
+    task_slots: Arc<Semaphore>,
+    self_tx: Sender<LynnUserSignal>,
+    last_communicate_time: LastActive,
     states: Arc<StateRegistry>,
     mut session: ConnectionSession,
     process_limit: usize,
@@ -287,9 +522,7 @@ pub(crate) async fn read_connection(
                         if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
                             match constructor_id {
                                 2 => {
-                                    if let Ok(mut time_guard) = last_communicate_time.try_write() {
-                                        *time_guard = SystemTime::now();
-                                    }
+                                    last_communicate_time.store(now_millis(), Ordering::Relaxed);
                                     continue;
                                 },
                                 1 => {
@@ -297,19 +530,21 @@ pub(crate) async fn read_connection(
                                         if let Some(handler_method) =
                                             lynn_router.get_handler_by_method_id(&method_id)
                                         {
-                                            input_dto_build(
+                                            dispatch_request(
                                                 addr,
                                                 method_id,
                                                 input_buf_vo,
-                                                process_permit.clone(),
-                                                clients.clone(),
-                                                handler_method.clone(),
-                                                reactor_event_sender.clone(),
-                                                states.clone(),
+                                                &process_permit,
+                                                &task_slots,
+                                                &self_tx,
+                                                &clients,
+                                                handler_method,
+                                                &states,
                                                 &tasks,
-                                                session.handle.clone(),
-                                            )
-                                            .await;
+                                                &session.handle,
+                                                message_header_mark,
+                                                message_tail_mark,
+                                            );
                                         } else {
                                             METRICS.messages.dropped_total.inc();
                                             warn!("router_map_async no method match,{}", method_id);
