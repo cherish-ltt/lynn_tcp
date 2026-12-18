@@ -9,11 +9,11 @@ use std::{
 
 use dashmap::DashMap;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::{
     io::AsyncWriteExt,
     sync::{
-        mpsc::{Sender, channel},
+        mpsc::{Receiver, Sender, channel, error::TryRecvError},
         watch,
     },
     task::JoinHandle,
@@ -45,6 +45,80 @@ pub(crate) fn new_last_active() -> LastActive {
 pub(crate) enum LynnUserSignal {
     SendResponse(Bytes),
     Shutdown,
+}
+
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+
+async fn write_slice(
+    write_half: &mut BoxedWriteHalf,
+    bytes: &[u8],
+    count: u64,
+    write_timeout_secs: u64,
+    writer_tasks: &ServerTasks,
+) -> std::io::Result<()> {
+    let write = async {
+        write_half.write_all(bytes).await?;
+        write_half.flush().await
+    };
+    if let Err(e) = with_io_timeout(write_timeout_secs, write).await {
+        METRICS.messages.dropped_total.inc_by(count as f64);
+        error!("Failed to write to socket: {}", e);
+        writer_tasks.record_failure();
+        return Err(e);
+    }
+    METRICS.messages.sent_total.inc_by(count as f64);
+    Ok(())
+}
+
+fn collect_extra_batch(rx: &mut Receiver<LynnUserSignal>, batch: &mut BytesMut) -> u64 {
+    let mut extra = 0u64;
+    batch.clear();
+    while batch.len() < MAX_BATCH_BYTES {
+        match rx.try_recv() {
+            Ok(LynnUserSignal::SendResponse(next)) => {
+                batch.extend_from_slice(&next);
+                extra += 1;
+            },
+            Ok(LynnUserSignal::Shutdown) => {
+                rx.close();
+                break;
+            },
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+    extra
+}
+
+async fn write_coalesced(
+    write_half: &mut BoxedWriteHalf,
+    first: &[u8],
+    rx: &mut Receiver<LynnUserSignal>,
+    batch: &mut BytesMut,
+    writer_tasks: &ServerTasks,
+) -> std::io::Result<()> {
+    if let Err(e) = write_half.write_all(first).await {
+        METRICS.messages.dropped_total.inc();
+        error!("Failed to write to socket: {}", e);
+        writer_tasks.record_failure();
+        return Err(e);
+    }
+    let extra = collect_extra_batch(rx, batch);
+    let total = 1 + extra;
+    let rest = async {
+        if extra > 0 {
+            write_half.write_all(batch).await?;
+        }
+        write_half.flush().await
+    }
+    .await;
+    if let Err(e) = rest {
+        METRICS.messages.dropped_total.inc_by(total as f64);
+        error!("Failed to write to socket: {}", e);
+        writer_tasks.record_failure();
+        return Err(e);
+    }
+    METRICS.messages.sent_total.inc_by(total as f64);
+    Ok(())
 }
 
 /// Represents a user in the Lynn system.
@@ -84,6 +158,7 @@ impl LynnUser {
         let writer_tasks = tasks.clone();
         let main_join_handle = tasks.track(async move {
             let mut write_half = write_half;
+            let mut batch = BytesMut::new();
 
             while let Some(signal) = rx.recv().await {
                 let LynnUserSignal::SendResponse(response) = signal else {
@@ -91,17 +166,25 @@ impl LynnUser {
                     rx.close();
                     continue;
                 };
-                let write = async {
-                    write_half.write_all(&response).await?;
-                    write_half.flush().await
-                };
-                if let Err(e) = with_io_timeout(write_timeout_secs, write).await {
-                    METRICS.messages.dropped_total.inc();
-                    error!("Failed to write to socket: {}", e);
-                    writer_tasks.record_failure();
-                    return Err(e);
+                if write_timeout_secs > 0 {
+                    write_slice(
+                        &mut write_half,
+                        &response,
+                        1,
+                        write_timeout_secs,
+                        &writer_tasks,
+                    )
+                    .await?;
+                } else {
+                    write_coalesced(
+                        &mut write_half,
+                        &response,
+                        &mut rx,
+                        &mut batch,
+                        &writer_tasks,
+                    )
+                    .await?;
                 }
-                METRICS.messages.sent_total.inc();
             }
             if let Err(e) = with_io_timeout(write_timeout_secs, write_half.shutdown()).await {
                 error!("Failed to shut down socket: {}", e);

@@ -605,64 +605,79 @@ pub(crate) async fn read_connection(
                 with_io_timeout(read_timeout_secs, big_buf.read_from(&mut read_half)).await;
             match result {
                 Ok(0) => break true,
-                Ok(_) => loop {
-                    let payload = match big_buf.next_frame() {
-                        Ok(Some(payload)) => payload,
-                        Ok(None) => break,
-                        Err(error) => {
-                            METRICS.messages.invalid_total.inc();
-                            warn!("Invalid frame from {addr}: {error}");
-                            tasks.record_failure();
-                            break 'read_loop false;
-                        },
-                    };
-                    METRICS.messages.received_total.inc();
-                    METRICS
-                        .messages
-                        .size_bytes
-                        .observe((payload.len() + 12) as f64);
-                    let mut input_buf_vo = InputBufVO::new(payload, addr);
-                    if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
-                        match constructor_id {
-                            2 => {
-                                last_communicate_time.store(now_millis(), Ordering::Relaxed);
-                                continue;
+                Ok(_) => {
+                    let mut received_in_chunk = 0u64;
+                    loop {
+                        let payload = match big_buf.next_frame() {
+                            Ok(Some(payload)) => payload,
+                            Ok(None) => break,
+                            Err(error) => {
+                                if received_in_chunk > 0 {
+                                    METRICS
+                                        .messages
+                                        .received_total
+                                        .inc_by(received_in_chunk as f64);
+                                }
+                                METRICS.messages.invalid_total.inc();
+                                warn!("Invalid frame from {addr}: {error}");
+                                tasks.record_failure();
+                                break 'read_loop false;
                             },
-                            1 => {
-                                if let Some(method_id) = input_buf_vo.get_method_id() {
-                                    if let Some(handler_method) =
-                                        lynn_router.get_handler_by_method_id(&method_id)
-                                    {
-                                        dispatch_request(
-                                            addr,
-                                            method_id,
-                                            input_buf_vo,
-                                            &process_permit,
-                                            &task_slots,
-                                            &self_tx,
-                                            &clients,
-                                            handler_method,
-                                            &states,
-                                            &tasks,
-                                            &session.handle,
-                                            message_header_mark,
-                                            message_tail_mark,
-                                            &mut encode_buf,
-                                        );
+                        };
+                        received_in_chunk += 1;
+                        METRICS
+                            .messages
+                            .size_bytes
+                            .observe((payload.len() + 12) as f64);
+                        let mut input_buf_vo = InputBufVO::new(payload, addr);
+                        if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
+                            match constructor_id {
+                                2 => {
+                                    last_communicate_time.store(now_millis(), Ordering::Relaxed);
+                                    continue;
+                                },
+                                1 => {
+                                    if let Some(method_id) = input_buf_vo.get_method_id() {
+                                        if let Some(handler_method) =
+                                            lynn_router.get_handler_by_method_id(&method_id)
+                                        {
+                                            dispatch_request(
+                                                addr,
+                                                method_id,
+                                                input_buf_vo,
+                                                &process_permit,
+                                                &task_slots,
+                                                &self_tx,
+                                                &clients,
+                                                handler_method,
+                                                &states,
+                                                &tasks,
+                                                &session.handle,
+                                                message_header_mark,
+                                                message_tail_mark,
+                                                &mut encode_buf,
+                                            );
+                                        } else {
+                                            METRICS.messages.dropped_total.inc();
+                                            warn!("router_map_async no method match,{}", method_id);
+                                        }
                                     } else {
                                         METRICS.messages.dropped_total.inc();
-                                        warn!("router_map_async no method match,{}", method_id);
+                                        warn!("router_map_async input_buf_vo no method_id");
                                     }
-                                } else {
+                                },
+                                _ => {
                                     METRICS.messages.dropped_total.inc();
-                                    warn!("router_map_async input_buf_vo no method_id");
-                                }
-                            },
-                            _ => {
-                                METRICS.messages.dropped_total.inc();
-                                warn!("Unknown constructor_id: {}", constructor_id);
-                            },
+                                    warn!("Unknown constructor_id: {}", constructor_id);
+                                },
+                            }
                         }
+                    }
+                    if received_in_chunk > 0 {
+                        METRICS
+                            .messages
+                            .received_total
+                            .inc_by(received_in_chunk as f64);
                     }
                 },
                 Err(e) => {
