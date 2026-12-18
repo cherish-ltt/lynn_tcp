@@ -139,7 +139,9 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(BytesMut::from(&b"queued"[..])))
+                .try_send(LynnUserSignal::SendResponse(bytes::Bytes::from_static(
+                    b"queued",
+                )))
                 .is_ok()
         );
         let mut shutdown = std::pin::pin!(queue_shutdown(sender.clone(), &tasks));
@@ -154,8 +156,8 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(BytesMut::from(
-                    &b"accepted"[..]
+                .try_send(LynnUserSignal::SendResponse(bytes::Bytes::from_static(
+                    b"accepted",
                 )))
                 .is_ok()
         );
@@ -229,7 +231,7 @@ mod tests {
         let global = Arc::new(AtomicUsize::new(1));
         let (user, writer, closed) =
             LynnUser::new(write_half, time.clone(), write_timeout_secs, tasks.clone());
-        let send = user.send_response(&BytesMut::from(&b"response"[..]));
+        let send = user.send_response(&bytes::Bytes::from_static(b"response"));
         let response_tx = user.response_sender();
         clients.insert(addr, user);
         let session = ConnectionSession {
@@ -325,7 +327,7 @@ mod tests {
         let clients = Arc::new(DashMap::new());
         let (transport, _peer) = tokio::io::duplex(1);
         let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
-        let response = BytesMut::from(&b"pending"[..]);
+        let response = bytes::Bytes::from_static(b"pending");
         user.send_response(&response).await;
         tokio::task::yield_now().await;
         for _ in 0..crate::const_config::DEFAULT_SYSTEM_CHANNEL_SIZE {

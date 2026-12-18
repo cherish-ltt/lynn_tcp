@@ -14,7 +14,7 @@ use crate::{
         },
     },
 };
-use bytes::BytesMut;
+use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::{
     io::AsyncReadExt,
@@ -36,7 +36,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     );
     timeout(Duration::from_secs(3), async {
         for _ in 0..=DEFAULT_SYSTEM_CHANNEL_SIZE {
-            user.send_response(&BytesMut::from(&b"xx"[..])).await;
+            user.send_response(&Bytes::from_static(b"xx")).await;
         }
     })
     .await

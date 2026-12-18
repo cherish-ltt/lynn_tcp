@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 use crate::domain::model::message_validation::MAX_MESSAGE_SIZE;
 
@@ -12,8 +12,8 @@ use crate::domain::model::message_validation::MAX_MESSAGE_SIZE;
 #[derive(Clone)]
 #[cfg(any(feature = "server", feature = "client"))]
 pub struct InputBufVO {
-    /// The raw data received from the network as a byte vector.
-    data: BytesMut,
+    /// The raw data received from the network as a zero-copy byte slice.
+    data: Bytes,
     /// The current index in the data vector, used for reading data in chunks.
     index: usize,
     /// The address from which the data was received.
@@ -57,7 +57,7 @@ impl InputBufVO {
     /// # Returns
     ///
     /// A new `InputBufVO` instance.
-    pub(crate) fn new(buf: BytesMut, input_addr: SocketAddr) -> Self {
+    pub(crate) fn new(buf: Bytes, input_addr: SocketAddr) -> Self {
         Self {
             data: buf,
             index: 3,
@@ -67,7 +67,7 @@ impl InputBufVO {
 
     pub(crate) fn new_none() -> Self {
         Self {
-            data: BytesMut::new(),
+            data: Bytes::new(),
             index: 3,
             input_addr: None,
         }
@@ -87,7 +87,7 @@ impl InputBufVO {
     /// # Returns
     ///
     /// A new `InputBufVO` instance.
-    pub(crate) fn new_without_socket_addr(buf: BytesMut) -> Self {
+    pub(crate) fn new_without_socket_addr(buf: Bytes) -> Self {
         Self {
             data: buf,
             index: 3,
@@ -240,13 +240,11 @@ impl InputBufVOTrait for InputBufVO {
     ///
     /// A vector containing all the bytes from the input buffer.
     fn get_all_bytes(&self) -> BytesMut {
-        let mut vec = self.data.clone();
-        if vec.len() > 3 {
-            return vec.split_off(3);
+        if self.data.len() > 3 {
+            BytesMut::from(&self.data[3..])
         } else {
-            vec = BytesMut::new();
+            BytesMut::new()
         }
-        vec
     }
 
     /// Calculates the length of the remaining data in the input buffer.
@@ -276,13 +274,13 @@ mod tests {
     use super::*;
     use crate::domain::model::input_buf_vo::InputBufVOTrait;
 
-    fn sample_body() -> BytesMut {
+    fn sample_body() -> Bytes {
         // constructor_id=1, method_id=42, payload "hey"
         let mut b = BytesMut::new();
         b.extend_from_slice(&[1u8]);
         b.extend_from_slice(&42u16.to_le_bytes());
         b.extend_from_slice(b"hey");
-        b
+        b.freeze()
     }
 
     #[test]
@@ -304,7 +302,7 @@ mod tests {
         body.extend_from_slice(&7u64.to_le_bytes());
         body.extend_from_slice(&[9u8]);
 
-        let mut vo = InputBufVO::new(body, "127.0.0.1:1".parse().unwrap());
+        let mut vo = InputBufVO::new(body.freeze(), "127.0.0.1:1".parse().unwrap());
         assert_eq!(vo.next_u64(), Some(7));
         assert_eq!(vo.next_u8(), Some(9));
         // Buffer exhausted: further reads return None instead of panicking.
@@ -314,7 +312,7 @@ mod tests {
 
     #[test]
     fn short_buffers_return_none() {
-        let mut vo = InputBufVO::new_without_socket_addr(BytesMut::from(&[1u8, 2][..]));
+        let mut vo = InputBufVO::new_without_socket_addr(Bytes::from_static(&[1u8, 2]));
         assert_eq!(vo.get_constructor_id(), Some(1));
         assert_eq!(vo.get_method_id(), None, "method id needs 3 bytes");
         assert_eq!(vo.next_u64(), None);

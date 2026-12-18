@@ -78,7 +78,9 @@ impl BroadcastHandle {
             return Ok(BroadcastReport::default());
         }
         result.set_marks(self.header, self.tail);
-        let frame = result.get_response_data().expect("send result has a frame");
+        let frame = result
+            .get_response_bytes()
+            .expect("send result has a frame");
         let mut report = BroadcastReport::default();
         for sender in targets {
             // Reserve first so a full queue never copies a potentially large frame.

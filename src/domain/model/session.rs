@@ -200,7 +200,9 @@ impl SessionHandle {
                 Ok(permit) => {
                     result.set_marks(self.0.marks.0, self.0.marks.1);
                     permit.send(LynnUserSignal::SendResponse(
-                        result.get_response_data().expect("send result has a frame"),
+                        result
+                            .get_response_bytes()
+                            .expect("send result has a frame"),
                     ));
                     SessionSendOutcome::Enqueued
                 },

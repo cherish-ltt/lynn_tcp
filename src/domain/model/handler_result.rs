@@ -193,6 +193,14 @@ impl HandlerResult {
         true
     }
 
+    /// Gets the encoded response frame as an immutable, O(1)-clonable `Bytes`.
+    pub(crate) fn get_response_bytes(&self) -> Option<Bytes> {
+        let (_, bytes) = self.result_data.as_ref()?;
+        let mut bytes_mut = BytesMut::with_capacity(bytes.len() + 15);
+        self.encode_into(&mut bytes_mut);
+        Some(bytes_mut.freeze())
+    }
+
     /// Gets the response data, converting the u64 number to a big-endian byte slice and inserting it at the beginning of the byte vector.
     ///
     /// # Returns

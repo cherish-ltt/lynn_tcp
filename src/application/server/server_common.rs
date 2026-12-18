@@ -5,9 +5,8 @@ use std::{
     time::Duration,
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::{
-    io::AsyncReadExt,
     sync::{
         OwnedSemaphorePermit, Semaphore,
         mpsc::{Sender, error::TrySendError},
@@ -19,7 +18,6 @@ use tracing::{error, info, warn};
 use crate::application::server::connection_session::ConnectionSession;
 use crate::application::server::lynn_server::ReactorEventSender;
 use crate::application::server::server_tasks::{RequestWork, ServerTasks};
-use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 use crate::domain::handler::handler_system::{ClientsContext, HandlerContext, ParamContext};
 use crate::domain::handler::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
@@ -100,7 +98,7 @@ pub(crate) async fn check_handler_result(
         if !handler_result.is_with_mark() {
             handler_result.set_marks(message_header_mark, message_tail_mark);
         }
-        if let Some(response) = handler_result.get_response_data()
+        if let Some(response) = handler_result.get_response_bytes()
             && let Some(addrs) = handler_result.addrs_slice()
             && let Some(delay_socket) = send_response(&response, addrs, &clients).await
             && !delay_socket.is_empty()
@@ -118,7 +116,7 @@ pub(crate) async fn check_handler_result(
 
 #[inline(always)]
 async fn send_response(
-    response: &BytesMut,
+    response: &Bytes,
     addrs: &[SocketAddr],
     clients: &ClientsStructType,
 ) -> Option<Vec<SocketAddr>> {
@@ -126,7 +124,7 @@ async fn send_response(
         return None;
     }
 
-    let mut delay_socket = Vec::new();
+    let mut delay_socket: Option<Vec<SocketAddr>> = None;
 
     for socket_addr in addrs {
         let send = clients
@@ -136,15 +134,11 @@ async fn send_response(
             send.await;
         } else {
             METRICS.messages.dropped_total.inc();
-            delay_socket.push(*socket_addr);
+            delay_socket.get_or_insert_with(Vec::new).push(*socket_addr);
         }
     }
 
-    if delay_socket.is_empty() {
-        None
-    } else {
-        Some(delay_socket)
-    }
+    delay_socket
 }
 
 #[inline(always)]
@@ -195,18 +189,27 @@ fn deliver_inline_result(
     message_header_mark: u16,
     message_tail_mark: u16,
     tasks: &ServerTasks,
-) -> Option<(Vec<Sender<LynnUserSignal>>, BytesMut)> {
+    encode_buf: &mut BytesMut,
+) -> Option<(Vec<Sender<LynnUserSignal>>, Bytes)> {
     if !result.get_is_send() {
         return None;
     }
     if !result.is_with_mark() {
         result.set_marks(message_header_mark, message_tail_mark);
     }
-    let response = result.get_response_data()?;
-    let addrs = result.addrs_slice()?;
-    if addrs.is_empty() {
+    let addrs_len = result.addrs_slice().map_or(0, <[SocketAddr]>::len);
+    if addrs_len == 0 {
         return None;
     }
+    if encode_buf.capacity() < 256 {
+        encode_buf.reserve(8192);
+    }
+    encode_buf.clear();
+    if !result.encode_into(encode_buf) {
+        return None;
+    }
+    let response = encode_buf.split().freeze();
+    let addrs = result.addrs_slice()?;
     if addrs.len() == 1 && addrs[0] == self_addr {
         return match self_tx.try_send(LynnUserSignal::SendResponse(response)) {
             Ok(()) => None,
@@ -258,7 +261,7 @@ fn deliver_inline_result(
 
 fn spawn_pending_send(
     senders: Vec<Sender<LynnUserSignal>>,
-    frame: BytesMut,
+    frame: Bytes,
     tasks: &ServerTasks,
     process_permit: OwnedSemaphorePermit,
     work: RequestWork,
@@ -296,6 +299,7 @@ fn dispatch_request(
     session: &SessionHandle,
     message_header_mark: u16,
     message_tail_mark: u16,
+    encode_buf: &mut BytesMut,
 ) {
     let Some(admission) = tasks.try_admit() else {
         return;
@@ -339,6 +343,7 @@ fn dispatch_request(
                         message_header_mark,
                         message_tail_mark,
                         tasks,
+                        encode_buf,
                     ) {
                         drop(proc_guard);
                         let owned_proc = process_permit
@@ -451,6 +456,7 @@ fn dispatch_request(
                         message_header_mark,
                         message_tail_mark,
                         tasks,
+                        encode_buf,
                     ) {
                         let work = tasks.request();
                         drop(admission);
@@ -591,77 +597,71 @@ pub(crate) async fn read_connection(
 ) {
     let tasks = session.tasks.clone();
     let read = async {
-        let mut buf = [0; DEFAULT_MAX_RECEIVE_BYTES_SIZE];
         let mut big_buf = BigBufReader::new(message_header_mark, message_tail_mark);
+        let mut encode_buf = BytesMut::with_capacity(8192);
 
         'read_loop: loop {
-            let result = with_io_timeout(read_timeout_secs, read_half.read(&mut buf)).await;
+            let result =
+                with_io_timeout(read_timeout_secs, big_buf.read_from(&mut read_half)).await;
             match result {
                 Ok(0) => break true,
-                Ok(n) => {
-                    if let Err(error) = big_buf.extend_from_slice(&buf[..n]) {
-                        METRICS.messages.invalid_total.inc();
-                        warn!("Invalid frame from {addr}: {error}");
-                        tasks.record_failure();
-                        break false;
-                    }
-                    loop {
-                        let payload = match big_buf.next_frame() {
-                            Ok(Some(payload)) => payload,
-                            Ok(None) => break,
-                            Err(error) => {
-                                METRICS.messages.invalid_total.inc();
-                                warn!("Invalid frame from {addr}: {error}");
-                                tasks.record_failure();
-                                break 'read_loop false;
+                Ok(_) => loop {
+                    let payload = match big_buf.next_frame() {
+                        Ok(Some(payload)) => payload,
+                        Ok(None) => break,
+                        Err(error) => {
+                            METRICS.messages.invalid_total.inc();
+                            warn!("Invalid frame from {addr}: {error}");
+                            tasks.record_failure();
+                            break 'read_loop false;
+                        },
+                    };
+                    METRICS.messages.received_total.inc();
+                    METRICS
+                        .messages
+                        .size_bytes
+                        .observe((payload.len() + 12) as f64);
+                    let mut input_buf_vo = InputBufVO::new(payload, addr);
+                    if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
+                        match constructor_id {
+                            2 => {
+                                last_communicate_time.store(now_millis(), Ordering::Relaxed);
+                                continue;
                             },
-                        };
-                        METRICS.messages.received_total.inc();
-                        METRICS
-                            .messages
-                            .size_bytes
-                            .observe((payload.len() + 12) as f64);
-                        let mut input_buf_vo = InputBufVO::new(payload, addr);
-                        if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
-                            match constructor_id {
-                                2 => {
-                                    last_communicate_time.store(now_millis(), Ordering::Relaxed);
-                                    continue;
-                                },
-                                1 => {
-                                    if let Some(method_id) = input_buf_vo.get_method_id() {
-                                        if let Some(handler_method) =
-                                            lynn_router.get_handler_by_method_id(&method_id)
-                                        {
-                                            dispatch_request(
-                                                addr,
-                                                method_id,
-                                                input_buf_vo,
-                                                &process_permit,
-                                                &task_slots,
-                                                &self_tx,
-                                                &clients,
-                                                handler_method,
-                                                &states,
-                                                &tasks,
-                                                &session.handle,
-                                                message_header_mark,
-                                                message_tail_mark,
-                                            );
-                                        } else {
-                                            METRICS.messages.dropped_total.inc();
-                                            warn!("router_map_async no method match,{}", method_id);
-                                        }
+                            1 => {
+                                if let Some(method_id) = input_buf_vo.get_method_id() {
+                                    if let Some(handler_method) =
+                                        lynn_router.get_handler_by_method_id(&method_id)
+                                    {
+                                        dispatch_request(
+                                            addr,
+                                            method_id,
+                                            input_buf_vo,
+                                            &process_permit,
+                                            &task_slots,
+                                            &self_tx,
+                                            &clients,
+                                            handler_method,
+                                            &states,
+                                            &tasks,
+                                            &session.handle,
+                                            message_header_mark,
+                                            message_tail_mark,
+                                            &mut encode_buf,
+                                        );
                                     } else {
                                         METRICS.messages.dropped_total.inc();
-                                        warn!("router_map_async input_buf_vo no method_id");
+                                        warn!("router_map_async no method match,{}", method_id);
                                     }
-                                },
-                                _ => {
+                                } else {
                                     METRICS.messages.dropped_total.inc();
-                                    warn!("Unknown constructor_id: {}", constructor_id);
-                                },
-                            }
+                                    warn!("router_map_async input_buf_vo no method_id");
+                                }
+                            },
+                            _ => {
+                                METRICS.messages.dropped_total.inc();
+                                warn!("Unknown constructor_id: {}", constructor_id);
+                            },
                         }
                     }
                 },

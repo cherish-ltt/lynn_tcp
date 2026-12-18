@@ -9,7 +9,7 @@ use std::{
 
 use dashmap::DashMap;
 
-use bytes::BytesMut;
+use bytes::Bytes;
 use tokio::{
     io::AsyncWriteExt,
     sync::{
@@ -43,7 +43,7 @@ pub(crate) fn new_last_active() -> LastActive {
 }
 
 pub(crate) enum LynnUserSignal {
-    SendResponse(BytesMut),
+    SendResponse(Bytes),
     Shutdown,
 }
 
@@ -139,7 +139,7 @@ impl LynnUser {
     #[inline(always)]
     pub(crate) fn send_response(
         &self,
-        response: &BytesMut,
+        response: &Bytes,
     ) -> impl Future<Output = ()> + Send + use<> {
         let sender = self.sender.clone();
         let response = response.clone();
@@ -258,13 +258,12 @@ mod tests {
             written: written.clone(),
         };
         let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 1, tasks);
-        user.send_response(&BytesMut::from(vec![1; response_len].as_slice()))
+        user.send_response(&Bytes::from(vec![1; response_len]))
             .await;
         if matches!(operation, BlockedOperation::Shutdown) {
             user.shutdown().await;
         } else {
-            user.send_response(&BytesMut::from(&b"never sent"[..]))
-                .await;
+            user.send_response(&Bytes::from_static(b"never sent")).await;
         }
         let error = timeout(Duration::from_secs(2), writer)
             .await
@@ -300,7 +299,7 @@ mod tests {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(1);
         let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
-        user.send_response(&BytesMut::from(&b"response"[..])).await;
+        user.send_response(&Bytes::from_static(b"response")).await;
         user.shutdown().await;
         sleep(Duration::from_millis(1300)).await;
         assert!(!writer.is_finished());
@@ -319,7 +318,7 @@ mod tests {
         let (transport, mut peer) = tokio::io::duplex(64);
         let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
         user.shutdown().await;
-        user.send_response(&BytesMut::from(&b"accepted-before-seal"[..]))
+        user.send_response(&Bytes::from_static(b"accepted-before-seal"))
             .await;
         let mut received = Vec::new();
         timeout(Duration::from_secs(1), peer.read_to_end(&mut received))

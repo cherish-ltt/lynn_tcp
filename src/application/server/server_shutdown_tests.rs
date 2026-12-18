@@ -115,14 +115,14 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             tasks.clone(),
             (9177, 7719),
         );
-        user.send_response(&bytes::BytesMut::from(&b"response"[..]))
+        user.send_response(&bytes::Bytes::from_static(b"response"))
             .await;
         if matches!(block, Block::Write | Block::Flush) {
             timeout(Duration::from_secs(2), blocked.notified())
                 .await
                 .unwrap();
             for _ in 0..crate::const_config::DEFAULT_SYSTEM_CHANNEL_SIZE {
-                user.send_response(&bytes::BytesMut::from(&b"never-retried"[..]))
+                user.send_response(&bytes::Bytes::from_static(b"never-retried"))
                     .await;
             }
         }

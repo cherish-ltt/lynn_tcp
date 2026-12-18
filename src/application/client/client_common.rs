@@ -2,14 +2,13 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     sync::mpsc::{self, Sender},
     task::JoinHandle,
     time::interval,
 };
 use tracing::{error, info, warn};
 
-use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::InputBufVO;
 use crate::infrastructure::protocol::big_buf_reader::BigBufReader;
@@ -53,32 +52,25 @@ async fn read_pump<R: tokio::io::AsyncRead + Unpin>(
     message_tail_mark: u16,
     tx_read: Sender<InputBufVO>,
 ) {
-    let mut buf = [0; DEFAULT_MAX_RECEIVE_BYTES_SIZE];
     let mut big_buf = BigBufReader::new(message_header_mark, message_tail_mark);
     'read_loop: loop {
-        match read_half.read(&mut buf).await {
+        match big_buf.read_from(&mut read_half).await {
             Ok(0) => {
                 break;
             },
-            Ok(n) => {
-                if let Err(error) = big_buf.extend_from_slice(&buf[..n]) {
-                    warn!("Invalid server frame: {error}");
-                    break;
-                }
-                loop {
-                    let payload = match big_buf.next_frame() {
-                        Ok(Some(payload)) => payload,
-                        Ok(None) => break,
-                        Err(error) => {
-                            warn!("Invalid server frame: {error}");
-                            break 'read_loop;
-                        },
-                    };
-                    let input_buf_vo = InputBufVO::new_without_socket_addr(payload);
-                    if tx_read.send(input_buf_vo).await.is_err() {
-                        // Receiver dropped: stop feeding the connection.
+            Ok(_) => loop {
+                let payload = match big_buf.next_frame() {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!("Invalid server frame: {error}");
                         break 'read_loop;
-                    }
+                    },
+                };
+                let input_buf_vo = InputBufVO::new_without_socket_addr(payload);
+                if tx_read.send(input_buf_vo).await.is_err() {
+                    // Receiver dropped: stop feeding the connection.
+                    break 'read_loop;
                 }
             },
             Err(e) => {

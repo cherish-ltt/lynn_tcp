@@ -1,4 +1,5 @@
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 use crate::domain::model::message_validation::{MAX_MESSAGE_SIZE, validate_message_length};
@@ -31,6 +32,35 @@ impl BigBufReader {
         error
     }
 
+    /// Reads socket bytes directly into the internal buffer (up to `MAX_BUFFER_SIZE`).
+    #[cfg(any(feature = "server", feature = "client"))]
+    pub(crate) async fn read_from<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> std::io::Result<usize> {
+        if self.failed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receive parser is closed",
+            ));
+        }
+        let remaining = MAX_BUFFER_SIZE.saturating_sub(self.data.len());
+        if remaining == 0 {
+            let _ = self.reject(LynnError::protocol("receive buffer limit exceeded"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receive buffer limit exceeded",
+            ));
+        }
+        let read_cap = remaining.min(DEFAULT_MAX_RECEIVE_BYTES_SIZE);
+        if self.data.capacity() - self.data.len() < 2048.min(read_cap) {
+            self.data.reserve(read_cap);
+        }
+        let mut limited = (&mut self.data).limit(read_cap);
+        reader.read_buf(&mut limited).await
+    }
+
+    #[cfg(test)]
     pub(crate) fn extend_from_slice(&mut self, buf: &[u8]) -> Result<()> {
         if self.failed {
             return Err(LynnError::protocol("receive parser is closed"));
@@ -42,8 +72,8 @@ impl BigBufReader {
         Ok(())
     }
 
-    /// Returns a payload, an incomplete frame, or a terminal protocol error.
-    pub(crate) fn next_frame(&mut self) -> Result<Option<BytesMut>> {
+    /// Returns a zero-copy payload `Bytes`, an incomplete frame, or a terminal protocol error.
+    pub(crate) fn next_frame(&mut self) -> Result<Option<Bytes>> {
         if self.failed {
             return Err(LynnError::protocol("receive parser is closed"));
         }
@@ -72,8 +102,20 @@ impl BigBufReader {
         {
             return Err(self.reject(LynnError::protocol("invalid frame trailer")));
         }
-        let payload = BytesMut::from(&self.data[10..frame_len - 2]);
-        self.data.advance(frame_len);
+        let payload_len = frame_len - 12;
+        let payload = if self.data.capacity() > 64 * 1024 && payload_len < 4096 {
+            let small = Bytes::copy_from_slice(&self.data[10..frame_len - 2]);
+            self.data.advance(frame_len);
+            if self.data.is_empty() {
+                self.data = BytesMut::with_capacity(DEFAULT_MAX_RECEIVE_BYTES_SIZE);
+            }
+            small
+        } else {
+            self.data.advance(10);
+            let payload = self.data.split_to(payload_len).freeze();
+            self.data.advance(2);
+            payload
+        };
         Ok(Some(payload))
     }
 }
@@ -113,8 +155,8 @@ mod tests {
             assert_eq!(
                 received,
                 [
-                    BytesMut::from(&b"\x01\x09\x00hello"[..]),
-                    BytesMut::from(&b"\x02\x00\x00"[..])
+                    Bytes::from_static(b"\x01\x09\x00hello"),
+                    Bytes::from_static(b"\x02\x00\x00")
                 ]
             );
             assert!(reader.data.is_empty());
@@ -165,7 +207,7 @@ mod tests {
         drop(reader.next_frame().unwrap().unwrap());
         let small = reader.next_frame().unwrap().unwrap();
         assert_eq!(small.len(), 3);
-        assert_eq!(small.capacity(), 3);
+        assert!(reader.data.capacity() <= DEFAULT_MAX_RECEIVE_BYTES_SIZE);
     }
 
     #[test]

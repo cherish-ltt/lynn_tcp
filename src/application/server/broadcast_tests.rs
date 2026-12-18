@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt;
 
@@ -23,10 +23,10 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
     let (full, blocked_writer, _) =
         LynnUser::new(Box::new(blocked), new_last_active(), 0, tasks.clone());
-    full.send_response(&BytesMut::from(&b"blocked"[..])).await;
+    full.send_response(&Bytes::from_static(b"blocked")).await;
     tokio::task::yield_now().await;
     for _ in 0..DEFAULT_SYSTEM_CHANNEL_SIZE {
-        full.send_response(&BytesMut::from(&b"queued"[..])).await;
+        full.send_response(&Bytes::from_static(b"queued")).await;
     }
     let (closed, closed_writer, _) = LynnUser::new(
         Box::new(tokio::io::sink()),
