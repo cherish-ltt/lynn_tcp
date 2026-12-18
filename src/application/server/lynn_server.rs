@@ -326,8 +326,8 @@ impl<'a> LynnServer<'a> {
             self.started.clone(),
             self.tasks.clone(),
             (
-                *self.lynn_config.get_message_header_mark(),
-                *self.lynn_config.get_message_tail_mark(),
+                *self.lynn_config.message_header_mark,
+                *self.lynn_config.message_tail_mark,
             ),
         )
     }
@@ -414,9 +414,8 @@ impl<'a> LynnServer<'a> {
     /// Checks the heartbeat of connected clients and removes those that have not sent messages for a long time.
     async fn check_heart(&self) {
         let clients = self.clients.0.clone();
-        let server_check_heart_interval = *self.lynn_config.get_server_check_heart_interval();
-        let server_check_heart_timeout_time =
-            *self.lynn_config.get_server_check_heart_timeout_time();
+        let server_check_heart_interval = *self.lynn_config.server_check_heart_interval;
+        let server_check_heart_timeout_time = *self.lynn_config.server_check_heart_timeout_time;
         self.tasks.spawn(spawn_check_heart(
             server_check_heart_interval,
             server_check_heart_timeout_time,
@@ -507,7 +506,7 @@ impl<'a> LynnServer<'a> {
     ///
     /// Returns `Ok(())` if the server starts successfully, otherwise returns an error.
     async fn run(&self) -> crate::Result<()> {
-        if *self.lynn_config.get_server_max_reactor_taskpool_size() == 0 {
+        if *self.lynn_config.server_max_reactor_taskpool_size == 0 {
             return Err(crate::LynnError::config(
                 "server taskpool size must be greater than zero",
             ));
@@ -519,8 +518,8 @@ impl<'a> LynnServer<'a> {
         let local_addr = listener.local_addr()?;
 
         // Create connection limiter if rate limiting or per-IP limiting is enabled
-        let rate_limit = *self.lynn_config.get_server_connection_rate_limit();
-        let max_connections_per_ip = *self.lynn_config.get_server_max_connections_per_ip();
+        let rate_limit = *self.lynn_config.server_connection_rate_limit;
+        let max_connections_per_ip = *self.lynn_config.server_max_connections_per_ip;
         let connection_limiter = if rate_limit > 0 || max_connections_per_ip > 0 {
             Some(Arc::new(ConnectionLimiter::new(
                 rate_limit,
@@ -532,19 +531,19 @@ impl<'a> LynnServer<'a> {
 
         // Create TCP socket configuration
         let tcp_config = TcpSocketConfig {
-            nodelay: *self.lynn_config.get_tcp_nodelay(),
-            keepalive_enabled: *self.lynn_config.get_tcp_keepalive_enabled(),
-            keepalive_time_secs: *self.lynn_config.get_tcp_keepalive_time_secs(),
-            recv_buffer_size: *self.lynn_config.get_recv_buffer_size(),
-            send_buffer_size: *self.lynn_config.get_send_buffer_size(),
-            read_timeout_secs: *self.lynn_config.get_read_timeout_secs(),
-            write_timeout_secs: *self.lynn_config.get_write_timeout_secs(),
+            nodelay: *self.lynn_config.tcp_nodelay,
+            keepalive_enabled: *self.lynn_config.tcp_keepalive_enabled,
+            keepalive_time_secs: *self.lynn_config.tcp_keepalive_time_secs,
+            recv_buffer_size: *self.lynn_config.recv_buffer_size,
+            send_buffer_size: *self.lynn_config.send_buffer_size,
+            read_timeout_secs: *self.lynn_config.read_timeout_secs,
+            write_timeout_secs: *self.lynn_config.write_timeout_secs,
         };
 
         // Build the transport acceptor: plain TCP, or TLS 1.3 when configured
         // (requires the `tls` feature and a valid certificate/key pair).
         #[cfg(feature = "tls")]
-        let stream_acceptor = match self.lynn_config.get_tls() {
+        let stream_acceptor = match self.lynn_config.tls.as_ref() {
             Some(tls_config) => {
                 #[cfg(not(feature = "kcp-tls"))]
                 let secure_kcp = false;
@@ -574,17 +573,17 @@ impl<'a> LynnServer<'a> {
         self.reactor
             .start(
                 self.clients.0.clone(),
-                self.lynn_config.get_server_single_process_permit(),
-                *self.lynn_config.get_message_header_mark(),
-                *self.lynn_config.get_message_tail_mark(),
+                self.lynn_config.server_single_process_permit,
+                *self.lynn_config.message_header_mark,
+                *self.lynn_config.message_tail_mark,
                 self.lynn_router.clone(),
                 listener,
-                self.lynn_config.get_server_max_connections(),
-                self.lynn_config.get_server_max_reactor_taskpool_size(),
+                self.lynn_config.server_max_connections,
+                self.lynn_config.server_max_reactor_taskpool_size,
                 connection_limiter.as_ref().map(|limiter| {
                     (
-                        self.lynn_config.get_server_connection_rate_limit(),
-                        self.lynn_config.get_server_max_connections_per_ip(),
+                        self.lynn_config.server_connection_rate_limit,
+                        self.lynn_config.server_max_connections_per_ip,
                         limiter.clone(),
                     )
                 }),
@@ -625,7 +624,7 @@ impl<'a> LynnServer<'a> {
 /// Human-readable note about the TLS state for the startup log line.
 #[cfg(feature = "tls")]
 fn tls_state_note(config: &LynnServerConfig<'_>) -> String {
-    if config.get_tls().is_some() {
+    if config.tls.is_some() {
         " [tls:TLS1.3 enabled]".to_string()
     } else {
         " [tls:disabled]".to_string()
@@ -644,20 +643,20 @@ mod tests {
     #[tokio::test]
     async fn new_with_addr_resolves_the_address() {
         let app = LynnServer::new_with_addr("127.0.0.1:9199").await;
-        assert_eq!(app.lynn_config.get_server_addr(), "127.0.0.1:9199");
+        assert_eq!(app.lynn_config.server_addr.to_string(), "127.0.0.1:9199");
     }
 
     #[tokio::test]
     async fn default_server_uses_the_default_address() {
         let app = LynnServer::new().await;
-        assert_eq!(app.lynn_config.get_server_addr(), "0.0.0.0:9177");
+        assert_eq!(app.lynn_config.server_addr.to_string(), "0.0.0.0:9177");
     }
 
     #[tokio::test]
     #[allow(deprecated)]
     async fn new_with_ipv4_still_resolves() {
         let app = LynnServer::new_with_ipv4("127.0.0.1:9198").await;
-        assert_eq!(app.lynn_config.get_server_addr(), "127.0.0.1:9198");
+        assert_eq!(app.lynn_config.server_addr.to_string(), "127.0.0.1:9198");
     }
 
     #[test]

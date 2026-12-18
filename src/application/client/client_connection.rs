@@ -58,7 +58,7 @@ impl ConnectionParams {
                 return Err(LynnError::config("Spate cannot be combined with KCP"));
             }
             #[cfg(feature = "tls")]
-            if config.get_tls().is_some() {
+            if config.tls.is_some() {
                 return Err(LynnError::config("Spate cannot be combined with TLS"));
             }
         }
@@ -66,28 +66,28 @@ impl ConnectionParams {
         if let Some(kcp) = &config.kcp {
             kcp.validate()?;
             #[cfg(all(feature = "tls", not(feature = "kcp-tls")))]
-            if config.get_tls().is_some() {
+            if config.tls.is_some() {
                 return Err(LynnError::config("TLS over KCP is not supported"));
             }
         }
-        let addr = config.get_server_ipv4();
+        let addr = config.server_addr.to_string();
         Ok(Self {
             addr,
             #[cfg(feature = "kcp")]
             kcp: config.kcp.clone(),
             #[cfg(feature = "spate")]
             spate: config.spate.clone(),
-            connect_timeout_secs: (*config.get_connect_timeout_secs()).max(1),
-            reconnect_max_attempts: (*config.get_reconnect_max_attempts()).max(1),
-            reconnect_interval_secs: *config.get_reconnect_interval_secs(),
-            message_header_mark: *config.get_message_header_mark(),
-            message_tail_mark: *config.get_message_tail_mark(),
+            connect_timeout_secs: (*config.connect_timeout_secs).max(1),
+            reconnect_max_attempts: (*config.reconnect_max_attempts).max(1),
+            reconnect_interval_secs: *config.reconnect_interval_secs,
+            message_header_mark: *config.message_header_mark,
+            message_tail_mark: *config.message_tail_mark,
             #[cfg(feature = "tls")]
-            tls: match config.get_tls() {
+            tls: match config.tls.as_ref() {
                 Some(tls_config) => Some(
                     crate::infrastructure::tls::tls_provider::build_client_tls_mode(
                         tls_config,
-                        &config.get_server_ipv4(),
+                        &config.server_addr.to_string(),
                         {
                             #[cfg(feature = "kcp-tls")]
                             {

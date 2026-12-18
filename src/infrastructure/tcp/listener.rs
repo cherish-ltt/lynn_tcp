@@ -30,16 +30,16 @@ impl TransportListener {
                 ));
             }
             #[cfg(feature = "tls")]
-            if config.get_tls().is_some() {
+            if config.tls.is_some() {
                 return Err(crate::LynnError::config(
                     "Spate cannot be combined with TLS",
                 ));
             }
             return Ok(Self::Spate(
                 crate::infrastructure::spate::listener::SpateListener::bind(
-                    &config.get_server_addr(),
+                    &config.server_addr.to_string(),
                     spate.clone(),
-                    config.get_server_max_connections().copied(),
+                    config.server_max_connections.copied(),
                 )
                 .await?,
             ));
@@ -48,19 +48,19 @@ impl TransportListener {
         if let Some(kcp) = &config.kcp {
             kcp.validate()?;
             #[cfg(all(feature = "tls", not(feature = "kcp-tls")))]
-            if config.get_tls().is_some() {
+            if config.tls.is_some() {
                 return Err(crate::LynnError::config("TLS over KCP is not supported"));
             }
             let mode = crate::infrastructure::kcp::Mode::Plain;
             #[cfg(feature = "kcp-tls")]
-            let mode = if config.get_tls().is_some() {
+            let mode = if config.tls.is_some() {
                 crate::infrastructure::kcp::Mode::Tls
             } else {
                 mode
             };
             return Ok(Self::Kcp(
                 crate::infrastructure::kcp::listener::KcpListener::bind(
-                    &config.get_server_addr(),
+                    &config.server_addr.to_string(),
                     kcp.clone(),
                     mode,
                 )
@@ -68,7 +68,7 @@ impl TransportListener {
             ));
         }
         Ok(Self::Tcp(
-            tokio::net::TcpListener::bind(config.get_server_addr()).await?,
+            tokio::net::TcpListener::bind(config.server_addr).await?,
         ))
     }
 }

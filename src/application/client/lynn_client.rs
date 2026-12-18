@@ -201,7 +201,7 @@ impl<'a> LynnClient<'a> {
         self.tx_write = None;
         self.rx_read = None;
         self.connection_state = None;
-        let channel_size = *self.lynn_client_config.get_client_single_channel_size();
+        let channel_size = *self.lynn_client_config.client_single_channel_size;
         let (tx_read, rx_read) = mpsc::channel::<InputBufVO>(channel_size);
         let (tx_write, rx_write) = mpsc::channel::<HandlerResult>(channel_size);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Reconnecting { generation: 0 });
@@ -304,7 +304,7 @@ impl<'a> LynnClient<'a> {
 
     /// Checks the heart.
     pub(crate) async fn check_heart(&mut self) {
-        let interval_time = *self.lynn_client_config.get_server_check_heart_interval();
+        let interval_time = *self.lynn_client_config.client_check_heart_interval;
         if let Some(sender) = self.get_sender().await {
             self.heartbeat_join_handle = Some(spawn_check_heart(interval_time, sender));
         } else {
@@ -352,7 +352,7 @@ mod tests {
     async fn new_with_addr_resolves_the_address() {
         let client = LynnClient::new_with_addr("127.0.0.1:9197").await;
         assert_eq!(
-            client.lynn_client_config.get_server_ipv4(),
+            client.lynn_client_config.server_addr.to_string(),
             "127.0.0.1:9197"
         );
         assert!(!client.is_connected(), "unstarted client is not connected");
@@ -363,7 +363,7 @@ mod tests {
     async fn new_with_ipv4_still_resolves() {
         let client = LynnClient::new_with_ipv4("127.0.0.1:9196").await;
         assert_eq!(
-            client.lynn_client_config.get_server_ipv4(),
+            client.lynn_client_config.server_addr.to_string(),
             "127.0.0.1:9196"
         );
     }

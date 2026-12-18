@@ -46,23 +46,29 @@ pub(crate) enum LynnStream {
     Tls(Box<tokio_rustls::TlsStream<TcpStream>>),
 }
 
+macro_rules! delegate_stream {
+    ($self:expr, $method:ident($($arg:expr),*)) => {
+        match $self.get_mut() {
+            Self::Plain(s) => Pin::new(s).$method($($arg),*),
+            #[cfg(feature = "kcp")]
+            Self::Kcp(s) => Pin::new(s).$method($($arg),*),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => Pin::new(s.as_mut()).$method($($arg),*),
+            #[cfg(feature = "kcp-tls")]
+            Self::KcpTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
+            #[cfg(feature = "spate")]
+            Self::Spate(s) => Pin::new(s).$method($($arg),*),
+        }
+    };
+}
+
 impl AsyncRead for LynnStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            #[cfg(feature = "kcp")]
-            Self::Kcp(stream) => Pin::new(stream).poll_read(cx, buf),
-            #[cfg(feature = "tls")]
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
-            #[cfg(feature = "kcp-tls")]
-            Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
-            #[cfg(feature = "spate")]
-            Self::Spate(stream) => Pin::new(stream).poll_read(cx, buf),
-        }
+        delegate_stream!(self, poll_read(cx, buf))
     }
 }
 
@@ -72,45 +78,15 @@ impl AsyncWrite for LynnStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            #[cfg(feature = "kcp")]
-            Self::Kcp(stream) => Pin::new(stream).poll_write(cx, buf),
-            #[cfg(feature = "tls")]
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
-            #[cfg(feature = "kcp-tls")]
-            Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
-            #[cfg(feature = "spate")]
-            Self::Spate(stream) => Pin::new(stream).poll_write(cx, buf),
-        }
+        delegate_stream!(self, poll_write(cx, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            #[cfg(feature = "kcp")]
-            Self::Kcp(stream) => Pin::new(stream).poll_flush(cx),
-            #[cfg(feature = "tls")]
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
-            #[cfg(feature = "kcp-tls")]
-            Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
-            #[cfg(feature = "spate")]
-            Self::Spate(stream) => Pin::new(stream).poll_flush(cx),
-        }
+        delegate_stream!(self, poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            #[cfg(feature = "kcp")]
-            Self::Kcp(stream) => Pin::new(stream).poll_shutdown(cx),
-            #[cfg(feature = "tls")]
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-            #[cfg(feature = "kcp-tls")]
-            Self::KcpTls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-            #[cfg(feature = "spate")]
-            Self::Spate(stream) => Pin::new(stream).poll_shutdown(cx),
-        }
+        delegate_stream!(self, poll_shutdown(cx))
     }
 }
 
