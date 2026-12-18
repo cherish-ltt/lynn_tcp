@@ -30,39 +30,47 @@ use crate::infrastructure::tcp::tcp_socket_config::TcpSocketConfig;
 #[path = "reactor_middleware_tests.rs"]
 mod middleware_tests;
 
-/// Reactor event type
 enum EventType {
-    NewSocket((LynnStream, core::net::SocketAddr, ConnectionPermits)),
+    NewSocket((LynnStream, SocketAddr, ConnectionPermits)),
     ExecuteTask(TaskBodyOutChannel),
 }
 
-/// Event for the reactor system
 pub(crate) struct ReactorEvent {
     event_type: EventType,
 }
 
 impl ReactorEvent {
     #[inline(always)]
-    fn new_with_event_type(event_type: EventType) -> Self {
-        Self { event_type }
-    }
-
-    #[inline(always)]
     pub(crate) fn crate_new_socket_event(
         socket: LynnStream,
-        addr: core::net::SocketAddr,
+        addr: SocketAddr,
         permit: ConnectionPermits,
     ) -> Self {
-        ReactorEvent::new_with_event_type(EventType::NewSocket((socket, addr, permit)))
+        Self {
+            event_type: EventType::NewSocket((socket, addr, permit)),
+        }
     }
 
     #[inline(always)]
     pub(crate) fn crate_execute_task_event(task_body: TaskBodyOutChannel) -> Self {
-        ReactorEvent::new_with_event_type(EventType::ExecuteTask(task_body))
+        Self {
+            event_type: EventType::ExecuteTask(task_body),
+        }
     }
 }
 
-/// Event manager - event-driven dispatcher for accepted sockets and queued handler tasks
+pub(crate) struct ReactorParams {
+    pub(crate) clients: ClientsStructType,
+    pub(crate) process_limit: usize,
+    pub(crate) marks: (u16, u16),
+    pub(crate) router: Arc<LynnRouter>,
+    pub(crate) taskpool_size: usize,
+    pub(crate) acceptor: Arc<StreamAcceptor>,
+    pub(crate) read_timeout_secs: u64,
+    pub(crate) write_timeout_secs: u64,
+}
+
+/// Event-driven dispatcher for accepted sockets and queued handler tasks.
 pub(crate) struct EventManager {
     global_queue: ReactorEventSender,
     states: Arc<StateRegistry>,
@@ -71,41 +79,33 @@ pub(crate) struct EventManager {
 
 impl EventManager {
     pub(crate) fn new(states: Arc<StateRegistry>, tasks: ServerTasks) -> Self {
-        EventManager {
+        Self {
             global_queue: ReactorEventSender::new(),
             states,
             tasks,
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Transport orchestration passes independent connection resources explicitly"
-    )]
-    pub(crate) fn run(
-        &self,
-        clients: ClientsStructType,
-        server_single_process_permit: &usize,
-        message_header_mark: u16,
-        message_tail_mark: u16,
-        lynn_router: Arc<LynnRouter>,
-        server_max_reactor_taskpool_size: &usize,
-        stream_acceptor: Arc<StreamAcceptor>,
-        read_timeout_secs: u64,
-        write_timeout_secs: u64,
-    ) {
-        let taskpool_size = *server_max_reactor_taskpool_size;
+    pub(crate) fn run(&self, params: ReactorParams) {
+        let ReactorParams {
+            clients,
+            process_limit,
+            marks: (message_header_mark, message_tail_mark),
+            router: lynn_router,
+            taskpool_size,
+            acceptor: stream_acceptor,
+            read_timeout_secs,
+            write_timeout_secs,
+        } = params;
         let setup_slots = Arc::new(Semaphore::new(taskpool_size));
         let exec_slots = Arc::new(Semaphore::new(taskpool_size));
-        let server_single_process_permit = *server_single_process_permit;
         let global_queue = self.global_queue.clone();
         let states = self.states.clone();
         let tasks = self.tasks.clone();
 
         self.tasks.spawn(async move {
             loop {
-                let event = global_queue.pop().await;
-                match event.event_type {
+                match global_queue.pop().await.event_type {
                     EventType::NewSocket((socket, addr, permit)) => {
                         if tasks.is_draining() {
                             continue;
@@ -117,7 +117,7 @@ impl EventManager {
                         let isolate_handshake = false;
                         let setup_permit = if isolate_handshake {
                             match setup_slots.clone().try_acquire_owned() {
-                                Ok(permit) => Some(permit),
+                                Ok(p) => Some(p),
                                 Err(_) => {
                                     warn!("TLS handshake capacity reached, rejecting {addr}");
                                     continue;
@@ -126,28 +126,28 @@ impl EventManager {
                         } else {
                             None
                         };
-                        let stream_acceptor = stream_acceptor.clone();
-                        let clients = clients.clone();
-                        let lynn_router = lynn_router.clone();
-                        let task_slots = exec_slots.clone();
-                        let states = states.clone();
-                        let setup_tasks = tasks.clone();
+                        let (acceptor, clients, router, task_slots, states, setup_tasks) = (
+                            stream_acceptor.clone(),
+                            clients.clone(),
+                            lynn_router.clone(),
+                            exec_slots.clone(),
+                            states.clone(),
+                            tasks.clone(),
+                        );
                         let setup = async move {
                             let _setup_permit = setup_permit;
                             let stream = tokio::select! {
                                 biased;
                                 _ = setup_tasks.draining() => return,
-                                stream = stream_acceptor.accept(socket, addr) => stream,
+                                s = acceptor.accept(socket, addr) => s,
                             };
-                            let Some(stream) = stream else {
-                                return;
-                            };
-                            let last_communicate_time = new_last_active();
+                            let Some(stream) = stream else { return };
+                            let last_active = new_last_active();
                             let Some((read_half, self_tx, session)) = add_client(
                                 clients.clone(),
                                 stream,
                                 addr,
-                                last_communicate_time.clone(),
+                                last_active.clone(),
                                 permit,
                                 write_timeout_secs,
                                 setup_tasks.clone(),
@@ -157,22 +157,20 @@ impl EventManager {
                             else {
                                 return;
                             };
-                            let process_permit =
-                                Arc::new(Semaphore::new(server_single_process_permit));
                             setup_tasks.spawn(read_connection(
                                 read_half,
-                                process_permit,
+                                Arc::new(Semaphore::new(process_limit)),
                                 addr,
                                 clients,
                                 message_header_mark,
                                 message_tail_mark,
-                                lynn_router,
+                                router,
                                 task_slots,
                                 self_tx,
-                                last_communicate_time,
+                                last_active,
                                 states,
                                 session,
-                                server_single_process_permit,
+                                process_limit,
                                 read_timeout_secs,
                             ));
                         };
@@ -182,21 +180,19 @@ impl EventManager {
                             setup.await;
                         }
                     },
-                    EventType::ExecuteTask(task_body) => {
-                        let (task, context, clients, permit, work) = task_body;
-                        let request_tasks = tasks.clone();
-                        let exec_slots = exec_slots.clone();
+                    EventType::ExecuteTask((task, context, clients, permit, work)) => {
+                        let (request_tasks, exec_slots) = (tasks.clone(), exec_slots.clone());
                         tasks.spawn(async move {
                             let Ok(_exec_permit) = exec_slots.acquire_owned().await else {
                                 return;
                             };
                             let inner_tasks = request_tasks.clone();
-                            match request_tasks
+                            if let Err(e) = request_tasks
                                 .spawn(async move {
                                     match task.run(context).await {
-                                        Ok(result) => {
+                                        Ok(res) => {
                                             check_handler_result(
-                                                result,
+                                                res,
                                                 clients,
                                                 message_header_mark,
                                                 message_tail_mark,
@@ -204,9 +200,9 @@ impl EventManager {
                                             )
                                             .await;
                                         },
-                                        Err(error) => {
+                                        Err(e) => {
                                             METRICS.messages.dropped_total.inc();
-                                            error!("Request middleware failed: {error}");
+                                            error!("Request middleware failed: {e}");
                                             inner_tasks.record_failure();
                                         },
                                     }
@@ -215,13 +211,7 @@ impl EventManager {
                                 })
                                 .await
                             {
-                                Ok(()) => {},
-                                Err(join_error) => {
-                                    error!(
-                                        "Handler task panicked or was cancelled: {}",
-                                        join_error
-                                    );
-                                },
+                                error!("Handler task panicked or was cancelled: {e}");
                             }
                         });
                     },
@@ -235,128 +225,92 @@ impl EventManager {
     }
 }
 
-/// Core reactor - handles TCP connections
+fn configure_accepted_socket(socket: &TcpStream, addr: SocketAddr, cfg: &TcpSocketConfig) {
+    if let Err(e) = socket.set_nodelay(cfg.nodelay) {
+        warn!("Failed to set TCP_NODELAY for {addr}: {e}, using default");
+    }
+    if !(cfg.keepalive_enabled || cfg.recv_buffer_size > 0 || cfg.send_buffer_size > 0) {
+        return;
+    }
+    let sock_ref = socket2::SockRef::from(socket);
+    if cfg.keepalive_enabled {
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(std::time::Duration::from_secs(cfg.keepalive_time_secs));
+        if let Err(e) = sock_ref.set_tcp_keepalive(&ka) {
+            warn!("Failed to set keep-alive for {addr}: {e}, using default");
+        }
+    }
+    if cfg.recv_buffer_size > 0
+        && let Err(e) = sock_ref.set_recv_buffer_size(cfg.recv_buffer_size)
+    {
+        warn!("Failed to set recv buffer size for {addr}: {e}, using default");
+    }
+    if cfg.send_buffer_size > 0
+        && let Err(e) = sock_ref.set_send_buffer_size(cfg.send_buffer_size)
+    {
+        warn!("Failed to set send buffer size for {addr}: {e}, using default");
+    }
+}
+
 pub(crate) struct CoreReactor {
     tasks: ServerTasks,
 }
 
 impl CoreReactor {
-    pub(crate) fn new(tasks: ServerTasks) -> Self {
-        Self { tasks }
-    }
-
     pub(crate) async fn run(
         &self,
         tcp_listener: TcpListener,
         allow_max_connections: Option<&usize>,
         global_queue: ReactorEventSender,
-        connection_limiter: Option<(
-            &u64,   // rate_limit
-            &usize, // max_connections_per_ip
-            Arc<ConnectionLimiter>,
-        )>,
+        connection_limiter: Option<(&u64, &usize, Arc<ConnectionLimiter>)>,
         tcp_config: TcpSocketConfig,
     ) {
         let connection_count = Arc::new(AtomicUsize::new(0));
         loop {
-            let client_result = tcp_listener.accept().await;
-            if let Ok((mut socket, addr)) = client_result {
-                let mut socket_permit = true;
-                let mut permit = ConnectionPermits {
-                    observation: Some(ConnectionObservation::accepted()),
-                    global: None,
-                    per_ip: None,
-                };
-
-                if let Some(max_connections) = allow_max_connections {
-                    if connection_count
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                            (count < *max_connections).then(|| count + 1)
-                        })
-                        .is_err()
-                    {
-                        warn!("Global connection limit reached, rejecting {addr}");
-                        continue;
+            match tcp_listener.accept().await {
+                Ok((mut socket, addr)) => {
+                    let mut permit = ConnectionPermits {
+                        observation: Some(ConnectionObservation::accepted()),
+                        global: None,
+                        per_ip: None,
+                    };
+                    if let Some(max) = allow_max_connections {
+                        if connection_count
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                (c < *max).then(|| c + 1)
+                            })
+                            .is_err()
+                        {
+                            warn!("Global connection limit reached, rejecting {addr}");
+                            continue;
+                        }
+                        permit.global = Some(connection_count.clone());
                     }
-                    permit.global = Some(connection_count.clone());
-                }
-
-                if let Err(e) = socket.set_nodelay(tcp_config.nodelay) {
-                    warn!(
-                        "Failed to set TCP_NODELAY for {}: {}, using default",
-                        addr, e
-                    );
-                }
-
-                if tcp_config.keepalive_enabled
-                    || tcp_config.recv_buffer_size > 0
-                    || tcp_config.send_buffer_size > 0
-                {
-                    let sock_ref = socket2::SockRef::from(&socket);
-                    if tcp_config.keepalive_enabled {
-                        let ka = socket2::TcpKeepalive::new().with_time(
-                            std::time::Duration::from_secs(tcp_config.keepalive_time_secs),
-                        );
-                        if let Err(e) = sock_ref.set_tcp_keepalive(&ka) {
-                            warn!(
-                                "Failed to set keep-alive for {}: {}, using default",
-                                addr, e
-                            );
+                    configure_accepted_socket(&socket, addr, &tcp_config);
+                    if let Some((_, _, limiter)) = &connection_limiter {
+                        permit.per_ip = limiter.acquire(addr.ip()).await;
+                        if permit.per_ip.is_none() {
+                            warn!("Connection from {addr} rejected by connection limiter");
+                            let _ = socket.shutdown().await;
+                            continue;
                         }
                     }
-                    if tcp_config.recv_buffer_size > 0
-                        && let Err(e) = sock_ref.set_recv_buffer_size(tcp_config.recv_buffer_size)
-                    {
-                        warn!(
-                            "Failed to set recv buffer size for {}: {}, using default",
-                            addr, e
-                        );
-                    }
-                    if tcp_config.send_buffer_size > 0
-                        && let Err(e) = sock_ref.set_send_buffer_size(tcp_config.send_buffer_size)
-                    {
-                        warn!(
-                            "Failed to set send buffer size for {}: {}, using default",
-                            addr, e
-                        );
-                    }
-                }
-
-                if let Some((_, _, limiter)) = &connection_limiter {
-                    permit.per_ip = limiter.acquire(addr.ip()).await;
-                    if permit.per_ip.is_none() {
-                        socket_permit = false;
-                        warn!(
-                            "Connection from {} rejected by connection limiter (rate limit or per-IP limit exceeded)",
-                            addr
-                        );
-                    }
-                }
-
-                if socket_permit {
-                    let Some(_admission) = self.tasks.try_admit() else {
+                    if self.tasks.try_admit().is_none() {
                         continue;
-                    };
-                    info!("Accepted connection from: {}", addr);
+                    }
+                    info!("Accepted connection from: {addr}");
                     global_queue.push(ReactorEvent::crate_new_socket_event(
                         LynnStream::Plain(socket),
                         addr,
                         permit,
                     ));
-                } else {
-                    let _ = socket.shutdown().await;
-                }
-            } else if let Err(e) = client_result {
-                warn!(
-                    "Failed to accept connection, server run next, e :{}",
-                    e.to_string()
-                );
+                },
+                Err(e) => warn!("Failed to accept connection, server run next, e :{e}"),
             }
         }
     }
 }
 
-/// TcpReactor - the main reactor struct
 pub(crate) struct TcpReactor {
     core_reactor: CoreReactor,
     event_manager: EventManager,
@@ -365,53 +319,33 @@ pub(crate) struct TcpReactor {
 impl TcpReactor {
     pub(crate) fn new(states: Arc<StateRegistry>, tasks: ServerTasks) -> Self {
         Self {
-            core_reactor: CoreReactor::new(tasks.clone()),
+            core_reactor: CoreReactor {
+                tasks: tasks.clone(),
+            },
             event_manager: EventManager::new(states, tasks),
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Transport orchestration passes independent connection resources explicitly"
-    )]
     pub(crate) async fn start(
         &self,
-        clients: ClientsStructType,
-        server_single_process_permit: &usize,
-        message_header_mark: u16,
-        message_tail_mark: u16,
-        lynn_router: Arc<LynnRouter>,
+        params: ReactorParams,
         listener: crate::infrastructure::tcp::listener::TransportListener,
         allow_max_connections: Option<&usize>,
-        server_max_reactor_taskpool_size: &usize,
-        connection_limiter: Option<(
-            &u64,   // rate_limit
-            &usize, // max_connections_per_ip
-            Arc<ConnectionLimiter>,
-        )>,
+        connection_limiter: Option<(&u64, &usize, Arc<ConnectionLimiter>)>,
         tcp_config: TcpSocketConfig,
-        stream_acceptor: Arc<StreamAcceptor>,
         on_ready: impl FnOnce(),
     ) {
-        self.event_manager.run(
-            clients.clone(),
-            server_single_process_permit,
-            message_header_mark,
-            message_tail_mark,
-            lynn_router,
-            server_max_reactor_taskpool_size,
-            stream_acceptor.clone(),
-            tcp_config.read_timeout_secs,
-            tcp_config.write_timeout_secs,
-        );
+        #[cfg(feature = "kcp-tls")]
+        let stream_acceptor = params.acceptor.clone();
+        #[cfg(any(feature = "kcp", feature = "spate"))]
+        let taskpool_size = params.taskpool_size;
+        self.event_manager.run(params);
 
-        // Spawn cleanup task for connection limiter if rate limiting is enabled
-        if let Some((rate_limit, _, limiter)) = &connection_limiter {
-            if **rate_limit > 0 {
-                self.event_manager.tasks.spawn(limiter.clone().cleanup());
-            }
+        if let Some((rate_limit, _, limiter)) = &connection_limiter
+            && **rate_limit > 0
+        {
+            self.event_manager.tasks.spawn(limiter.clone().cleanup());
         }
-
         on_ready();
 
         #[cfg(not(any(feature = "kcp", feature = "spate")))]
@@ -427,13 +361,13 @@ impl TcpReactor {
                 listener
                     .run(
                         allow_max_connections.copied(),
-                        connection_limiter.map(|(_, _, limiter)| limiter),
+                        connection_limiter.map(|(_, _, l)| l),
                         self.event_manager.get_global_queue(),
                         #[cfg(feature = "kcp-tls")]
                         stream_acceptor,
                         self.event_manager.tasks.clone(),
                         #[cfg(feature = "kcp-tls")]
-                        *server_max_reactor_taskpool_size,
+                        taskpool_size,
                     )
                     .await;
                 return;
@@ -443,10 +377,10 @@ impl TcpReactor {
                 listener
                     .run(
                         allow_max_connections.copied(),
-                        connection_limiter.map(|(_, _, limiter)| limiter),
+                        connection_limiter.map(|(_, _, l)| l),
                         self.event_manager.get_global_queue(),
                         self.event_manager.tasks.clone(),
-                        *server_max_reactor_taskpool_size,
+                        taskpool_size,
                     )
                     .await;
                 return;

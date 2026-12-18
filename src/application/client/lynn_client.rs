@@ -64,15 +64,7 @@ pub struct LynnClient<'a> {
 }
 
 impl<'a> LynnClient<'a> {
-    /// Creates a new `LynnClient` instance with the given configuration.
-    ///
-    /// # Parameters
-    ///
-    /// - `lynn_client_config`: The configuration for the client.
-    ///
-    /// # Returns
-    ///
-    /// A new `LynnClient` instance.
+    /// Creates a new `LynnClient` with the given configuration.
     pub async fn new_with_config(lynn_client_config: LynnClientConfig<'a>) -> Self {
         Self {
             lynn_client_config,
@@ -84,80 +76,26 @@ impl<'a> LynnClient<'a> {
         }
     }
 
-    /// Creates a new `LynnClient` instance with the given IPv4 address.
-    ///
-    /// # Parameters
-    ///
-    /// - `server_ipv4`: The IPv4 address of the server.
-    ///
-    /// # Returns
-    ///
-    /// A new `LynnClient` instance.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the address is invalid.
     #[deprecated(since = "1.1.7", note = "use `new_with_addr` instead")]
     pub async fn new_with_ipv4(server_ipv4: &'a str) -> Self {
-        let config = LynnClientConfigBuilder::new()
-            .with_server_addr(server_ipv4)
-            .expect("Invalid server address")
-            .build();
-        Self {
-            lynn_client_config: config,
-            supervisor_join_handle: None,
-            heartbeat_join_handle: None,
-            tx_write: None,
-            rx_read: None,
-            connection_state: None,
-        }
+        Self::new_with_addr(server_ipv4).await
     }
 
-    /// Creates a new `LynnClient` instance with the given address.
-    ///
-    /// # Parameters
-    ///
-    /// - `server_addr`: The address of the server (IPV4,IPV6).
-    ///
-    /// # Returns
-    ///
-    /// A new `LynnClient` instance.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the address is invalid.
-    pub async fn new_with_addr<T>(server_addr: T) -> Self
-    where
-        T: ToSocketAddrs,
-    {
+    /// Creates a new `LynnClient` targeting `server_addr`. Panics on invalid address.
+    pub async fn new_with_addr<T: ToSocketAddrs>(server_addr: T) -> Self {
         let config = LynnClientConfigBuilder::new()
             .with_server_addr(server_addr)
             .expect("Invalid server address")
             .build();
-        Self {
-            lynn_client_config: config,
-            supervisor_join_handle: None,
-            heartbeat_join_handle: None,
-            tx_write: None,
-            rx_read: None,
-            connection_state: None,
-        }
+        Self::new_with_config(config).await
     }
 
-    /// Starts the client and returns the instance.
-    ///
-    /// Waits for the initial connection session to finish: on success the
-    /// client is usable; on failure the error is logged and the client stays
-    /// disconnected.
-    ///
-    /// # Returns
-    ///
-    /// The `LynnClient` instance.
+    /// Starts the client and returns it once initial connect attempts resolve.
     pub async fn start(mut self) -> Self {
         match self.run().await {
             Ok(_) => self,
             Err(e) => {
-                error!("{}", e);
+                error!("{e}");
                 self
             },
         }
@@ -165,27 +103,13 @@ impl<'a> LynnClient<'a> {
 
     /// Returns whether the client currently holds a live connection.
     pub fn is_connected(&self) -> bool {
-        self.connection_state
-            .as_ref()
-            .map(|state| {
-                state.has_changed().is_ok()
-                    && matches!(*state.borrow(), ConnectionState::Connected { .. })
-            })
-            .unwrap_or(false)
+        self.connection_state.as_ref().is_some_and(|state| {
+            state.has_changed().is_ok()
+                && matches!(*state.borrow(), ConnectionState::Connected { .. })
+        })
     }
 
-    /// Subscribes to the latest state of this supervisor lifecycle.
-    ///
-    /// Returns `None` before startup or after initial connection failure. Read
-    /// the current snapshot before awaiting `changed()` and copy values out of
-    /// the borrow guard before awaiting other work. Slow readers may miss
-    /// intermediate states; generation changes identify replacement connections.
-    ///
-    /// The receiver does not keep the client alive. Channel closure is the
-    /// authoritative end signal even if the cached snapshot is `Connected`.
-    /// Starting again closes old subscriptions; subscribe again afterwards.
-    /// Generations are only comparable within one supervisor lifecycle, and
-    /// are not attached to received frames or ordered with the data channel.
+    /// Subscribes to supervisor connection state transitions.
     pub fn subscribe_connection_state(&self) -> Option<watch::Receiver<ConnectionState>> {
         self.connection_state.clone()
     }
@@ -231,33 +155,19 @@ impl<'a> LynnClient<'a> {
         }
     }
 
-    /// Logs the server information.
-    /// since v1.1.8 Users need to manually activate it
+    /// Manually initializes tracing subscriber at INFO level.
     #[cfg(feature = "client")]
     pub fn log_server(&self) {
         let subscriber = fmt::Subscriber::builder()
             .with_max_level(Level::INFO)
             .finish();
         match tracing::subscriber::set_global_default(subscriber) {
-            Ok(_) => {
-                info!("Client - [log server] start success!!!")
-            },
-            Err(e) => {
-                warn!("set_global_default failed - e: {:?}", e.to_string())
-            },
+            Ok(_) => info!("Client - [log server] start success!!!"),
+            Err(e) => warn!("set_global_default failed - e: {:?}", e.to_string()),
         }
     }
 
-    /// Gets the received data from the server.
-    ///
-    /// Waits across temporary disconnections. Returns `None` before successful
-    /// startup, or after the receive channel closes and buffered messages drain.
-    /// Use [`Self::subscribe_connection_state`] to observe connection changes
-    /// independently; buffered messages can come from an older connection.
-    ///
-    /// # Returns
-    ///
-    /// An `Option` containing the received data, or `None` when reception ends.
+    /// Receives the next frame from the server (survives temporary reconnects).
     pub async fn get_receive_data(&mut self) -> Option<InputBufVO> {
         match self.rx_read.as_mut() {
             Some(rx) => rx.recv().await,
@@ -268,36 +178,21 @@ impl<'a> LynnClient<'a> {
         }
     }
 
-    /// Gets the sender for the write channel.
-    ///
-    /// The sender stays valid across automatic reconnections, but does not
-    /// keep the connection alive after the client owner is dropped.
-    ///
-    /// # Returns
-    ///
-    /// An `Option` containing the sender.
+    /// Returns a clone of the write channel sender.
     pub async fn get_sender(&mut self) -> Option<mpsc::Sender<HandlerResult>> {
         self.tx_write.clone()
     }
 
-    /// Sends data to the server.
-    ///
-    /// While the connection is down and reconnecting, messages are queued in
-    /// the (bounded) write channel and flushed on reconnect; stale frames are
-    /// dropped by the supervisor when the disconnect is detected.
+    /// Queues a frame to be sent to the server.
     pub async fn send_data(
         &mut self,
         handler_result: HandlerResult,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match &self.tx_write {
-            Some(sender) => {
-                if let Err(e) = sender.send(handler_result).await {
-                    error!("send to server failed - e: {:?}", e);
-                    Err(e.into())
-                } else {
-                    Ok(())
-                }
-            },
+            Some(sender) => sender.send(handler_result).await.map_err(|e| {
+                error!("send to server failed - e: {e:?}");
+                e.into()
+            }),
             None => Err("tx_write is None , No linked server".into()),
         }
     }

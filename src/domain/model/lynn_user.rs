@@ -49,6 +49,13 @@ pub(crate) enum LynnUserSignal {
 
 const MAX_BATCH_BYTES: usize = 64 * 1024;
 
+fn fail_write(e: std::io::Error, count: u64, writer_tasks: &ServerTasks) -> std::io::Error {
+    METRICS.messages.dropped_total.inc_by(count as f64);
+    error!("Failed to write to socket: {e}");
+    writer_tasks.record_failure();
+    e
+}
+
 async fn write_slice(
     write_half: &mut BoxedWriteHalf,
     bytes: &[u8],
@@ -60,12 +67,9 @@ async fn write_slice(
         write_half.write_all(bytes).await?;
         write_half.flush().await
     };
-    if let Err(e) = with_io_timeout(write_timeout_secs, write).await {
-        METRICS.messages.dropped_total.inc_by(count as f64);
-        error!("Failed to write to socket: {}", e);
-        writer_tasks.record_failure();
-        return Err(e);
-    }
+    with_io_timeout(write_timeout_secs, write)
+        .await
+        .map_err(|e| fail_write(e, count, writer_tasks))?;
     METRICS.messages.sent_total.inc_by(count as f64);
     Ok(())
 }
@@ -96,12 +100,10 @@ async fn write_coalesced(
     batch: &mut BytesMut,
     writer_tasks: &ServerTasks,
 ) -> std::io::Result<()> {
-    if let Err(e) = write_half.write_all(first).await {
-        METRICS.messages.dropped_total.inc();
-        error!("Failed to write to socket: {}", e);
-        writer_tasks.record_failure();
-        return Err(e);
-    }
+    write_half
+        .write_all(first)
+        .await
+        .map_err(|e| fail_write(e, 1, writer_tasks))?;
     let extra = collect_extra_batch(rx, batch);
     let total = 1 + extra;
     let rest = async {
@@ -111,42 +113,20 @@ async fn write_coalesced(
         write_half.flush().await
     }
     .await;
-    if let Err(e) = rest {
-        METRICS.messages.dropped_total.inc_by(total as f64);
-        error!("Failed to write to socket: {}", e);
-        writer_tasks.record_failure();
-        return Err(e);
-    }
+    rest.map_err(|e| fail_write(e, total, writer_tasks))?;
     METRICS.messages.sent_total.inc_by(total as f64);
     Ok(())
 }
 
-/// Represents a user in the Lynn system.
-///
-/// This struct holds information about a user, including their sender channel, user ID,
-/// process permit, last communicate time, and associated thread.
+/// Connected client session writer and response channel handle.
 pub(crate) struct LynnUser {
-    /// The last time the user communicated (monotonic ms since process epoch).
     last_communicate_time: LastActive,
     sender: Sender<LynnUserSignal>,
-
     close: watch::Sender<bool>,
     tasks: ServerTasks,
 }
 
-/// Implementation of methods for the LynnUser struct.
 impl LynnUser {
-    /// Creates a new instance of LynnUser with the specified sender channel.
-    ///
-    /// # Parameters
-    ///
-    /// * `write_half` - The boxed write half of the connection transport.
-    /// * `last_communicate_time` - The last time the user communicated.
-    /// * `write_timeout_secs` - The response-write and shutdown timeout; zero disables it.
-    ///
-    /// # Returns
-    ///
-    /// The user, its writer task, and the connection-close notification receiver.
     pub(crate) fn new(
         write_half: BoxedWriteHalf,
         last_communicate_time: LastActive,
@@ -205,11 +185,6 @@ impl LynnUser {
         )
     }
 
-    /// Gets a clone of the last communicate time.
-    ///
-    /// # Returns
-    ///
-    /// A clone of the last communicate time.
     #[inline(always)]
     pub(crate) fn get_last_communicate_time(&self) -> LastActive {
         self.last_communicate_time.clone()

@@ -11,12 +11,12 @@ use std::{
 use crossbeam_deque::{Injector, Steal};
 use dashmap::DashMap;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
-use tracing::{Level, error, info, warn};
+use tracing::{Level, info, warn};
 use tracing_subscriber::fmt;
 
 use crate::application::server::broadcast::BroadcastHandle;
 use crate::application::server::server_common::spawn_check_heart;
-use crate::application::server::server_config::LynnServerConfig;
+use crate::application::server::server_config::{LynnServerConfig, resolve_socket_addr};
 use crate::application::server::server_ready::{ServerReady, ServerStartupError, StartupResult};
 use crate::application::server::server_shutdown::ShutdownOutcome;
 use crate::application::server::server_tasks::{RequestWork, ServerTasks};
@@ -28,7 +28,7 @@ use crate::domain::model::lynn_user::{ClientsStruct, ClientsStructType, LynnUser
 use crate::domain::routing::router::{LynnRouter, Route};
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::ConnectionLimiter;
-use crate::infrastructure::tcp::reactor::{ReactorEvent, TcpReactor};
+use crate::infrastructure::tcp::reactor::{ReactorEvent, ReactorParams, TcpReactor};
 use crate::infrastructure::tcp::stream::StreamAcceptor;
 use crate::infrastructure::tcp::tcp_socket_config::TcpSocketConfig;
 
@@ -205,13 +205,25 @@ pub struct LynnServer<'a> {
 
 /// Implementation of methods for the LynnServer struct.
 impl<'a> LynnServer<'a> {
-    /// Creates a new instance of `LynnServer` with default configuration.
-    ///
-    /// # Returns
-    ///
-    /// A new instance of `LynnServer`.
+    /// Creates a new `LynnServer` with default configuration.
     pub async fn new() -> Self {
-        let lynn_config = LynnServerConfig::default();
+        Self::new_with_config(LynnServerConfig::default()).await
+    }
+
+    #[deprecated(note = "use `new_with_addr`", since = "1.1.7")]
+    pub async fn new_with_ipv4(ipv4: &'a str) -> Self {
+        Self::new_with_addr(ipv4).await
+    }
+
+    /// Creates a `LynnServer` bound to the given address.
+    pub async fn new_with_addr<T: ToSocketAddrs>(addr: T) -> Self {
+        let mut config = LynnServerConfig::default();
+        config.server_addr = resolve_socket_addr(addr).unwrap_or_else(|e| panic!("{e}"));
+        Self::new_with_config(config).await
+    }
+
+    /// Creates a `LynnServer` with the specified configuration.
+    pub async fn new_with_config(lynn_config: LynnServerConfig<'a>) -> Self {
         let state_registry = Arc::new(StateRegistry::new());
         let (task_owner, tasks) = ServerTasks::new();
         Self {
@@ -228,91 +240,7 @@ impl<'a> LynnServer<'a> {
         }
     }
 
-    /// Creates a new instance of `LynnServer` with a specified IPv4 address.
-    ///
-    /// # Parameters
-    ///
-    /// * `ipv4` - The IPv4 address to bind the server to.
-    ///
-    /// # Returns
-    ///
-    /// A new instance of `LynnServer`.
-    #[deprecated(note = "use `new_with_addr`", since = "1.1.7")]
-    pub async fn new_with_ipv4(ipv4: &'a str) -> Self {
-        let mut app = Self::new().await;
-        match ipv4.to_socket_addrs() {
-            Ok(mut addrs) => {
-                if let Some(addr) = addrs.next() {
-                    app.lynn_config.server_addr = addr;
-                } else {
-                    error!("Invalid IPv4 address: {}", ipv4);
-                    panic!("Invalid IPv4 address: {}", ipv4);
-                }
-            },
-            Err(e) => {
-                error!("Failed to parse IPv4 address '{}': {}", ipv4, e);
-                panic!("Failed to parse IPv4 address '{}': {}", ipv4, e);
-            },
-        }
-        app
-    }
-
-    /// Creates a new instance of `LynnServer` with a specified address.
-    ///
-    /// # Parameters
-    ///
-    /// * `addr` - The address to bind the server to(IPV4,IPV6).
-    ///
-    /// # Returns
-    ///
-    /// A new instance of `LynnServer`.
-    pub async fn new_with_addr<T>(addr: T) -> Self
-    where
-        T: ToSocketAddrs,
-    {
-        let mut app = Self::new().await;
-        match addr.to_socket_addrs() {
-            Ok(mut addrs) => {
-                if let Some(socket_addr) = addrs.next() {
-                    app.lynn_config.server_addr = socket_addr;
-                } else {
-                    error!("No valid addresses found");
-                    panic!("No valid addresses found");
-                }
-            },
-            Err(e) => {
-                error!("Failed to parse address: {}", e);
-                panic!("Failed to parse address: {}", e);
-            },
-        }
-        app
-    }
-
-    /// Creates a new instance of `LynnServer` with a specified configuration.
-    ///
-    /// # Parameters
-    ///
-    /// * `lynn_config` - The configuration for the server.
-    ///
-    /// # Returns
-    ///
-    /// A new instance of `LynnServer`.
-    pub async fn new_with_config(lynn_config: LynnServerConfig<'a>) -> Self {
-        let mut app = Self::new().await;
-        app.lynn_config = lynn_config;
-        app
-    }
-
-    /// Adds a route to the server.
-    ///
-    /// # Parameters
-    ///
-    /// * `method_id` - The ID of the method to route.
-    /// * `handler` - The service handler for the method.
-    ///
-    /// # Returns
-    ///
-    /// The modified `LynnServer` instance.
+    /// Registers a service handler for `method_id`.
     pub fn add_router<Param>(mut self, method_id: u16, handler: impl IntoSystem<Param>) -> Self {
         self.lynn_router.add_router(method_id, handler);
         self
@@ -359,67 +287,29 @@ impl<'a> LynnServer<'a> {
         self
     }
 
-    /// Registers a shared state value that handlers can extract through
-    /// `AppState<T>` parameters (like axum's `State<T>`).
-    ///
-    /// One value per type: registering the same type again replaces the
-    /// previous value. Multiple different types can coexist. Registration
-    /// order relative to `add_router` does not matter — the value is read
-    /// when a request is handled, so it only needs to be registered before
-    /// `start()`.
-    ///
-    /// # Parameters
-    ///
-    /// * `state` - The state value to share with all handlers.
-    ///
-    /// # Returns
-    ///
-    /// The modified `LynnServer` instance.
+    /// Registers shared server state extractable via `AppState<T>`.
     pub fn with_state<T: Send + Sync + 'static>(self, state: T) -> Self {
         self.state_registry.set(state);
         self
     }
 
     /// Registers an already shared `Arc<T>` as server state.
-    ///
-    /// # Parameters
-    ///
-    /// * `state` - The shared state value.
-    ///
-    /// # Returns
-    ///
-    /// The modified `LynnServer` instance.
     pub fn with_state_arc<T: Send + Sync + 'static>(self, state: Arc<T>) -> Self {
         self.state_registry.set_arc(state);
         self
     }
 
-    /// Registers a SeaORM database connection as the `AppState<DatabaseConnection>`
-    /// state, so handlers can take a `lynn_seaorm::DbConn` parameter directly.
-    ///
-    /// Requires the optional `seaorm` feature.
-    ///
-    /// # Parameters
-    ///
-    /// * `db` - A connected SeaORM `DatabaseConnection`.
-    ///
-    /// # Returns
-    ///
-    /// The modified `LynnServer` instance.
+    /// Registers a SeaORM connection (`lynn_seaorm::DbConn`).
     #[cfg(feature = "seaorm")]
     pub fn with_db(self, db: sea_orm::DatabaseConnection) -> Self {
         self.with_state(db)
     }
 
-    /// Checks the heartbeat of connected clients and removes those that have not sent messages for a long time.
     async fn check_heart(&self) {
-        let clients = self.clients.0.clone();
-        let server_check_heart_interval = *self.lynn_config.server_check_heart_interval;
-        let server_check_heart_timeout_time = *self.lynn_config.server_check_heart_timeout_time;
         self.tasks.spawn(spawn_check_heart(
-            server_check_heart_interval,
-            server_check_heart_timeout_time,
-            clients,
+            *self.lynn_config.server_check_heart_interval,
+            *self.lynn_config.server_check_heart_timeout_time,
+            self.clients.0.clone(),
         ));
     }
 
@@ -572,14 +462,21 @@ impl<'a> LynnServer<'a> {
 
         self.reactor
             .start(
-                self.clients.0.clone(),
-                self.lynn_config.server_single_process_permit,
-                *self.lynn_config.message_header_mark,
-                *self.lynn_config.message_tail_mark,
-                self.lynn_router.clone(),
+                ReactorParams {
+                    clients: self.clients.0.clone(),
+                    process_limit: *self.lynn_config.server_single_process_permit,
+                    marks: (
+                        *self.lynn_config.message_header_mark,
+                        *self.lynn_config.message_tail_mark,
+                    ),
+                    router: self.lynn_router.clone(),
+                    taskpool_size: *self.lynn_config.server_max_reactor_taskpool_size,
+                    acceptor: stream_acceptor,
+                    read_timeout_secs: tcp_config.read_timeout_secs,
+                    write_timeout_secs: tcp_config.write_timeout_secs,
+                },
                 listener,
                 self.lynn_config.server_max_connections,
-                self.lynn_config.server_max_reactor_taskpool_size,
                 connection_limiter.as_ref().map(|limiter| {
                     (
                         self.lynn_config.server_connection_rate_limit,
@@ -588,7 +485,6 @@ impl<'a> LynnServer<'a> {
                     )
                 }),
                 tcp_config,
-                stream_acceptor,
                 || {
                     self.started.store(true, Ordering::Release);
                     self.startup.send_replace(Some(Ok(local_addr)));

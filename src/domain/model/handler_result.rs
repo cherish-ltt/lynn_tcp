@@ -6,29 +6,19 @@ use crate::Result;
 use crate::const_config::{DEFAULT_MESSAGE_HEADER_MARK, DEFAULT_MESSAGE_TAIL_MARK};
 use crate::domain::model::message_validation::validate_message_length;
 
-/// A struct representing the result of a handler.
-///
-/// This struct contains a boolean indicating whether data should be sent, optional result data, and optional addresses.
+/// Result of a request handler (optional response payload + target addresses).
 #[cfg(any(feature = "server", feature = "client"))]
 #[derive(Clone)]
 pub struct HandlerResult {
-    /// A boolean indicating whether data should be sent.
     is_send: bool,
-    /// A boolean indicating whether the message is a heartbeat message.
     is_heart: bool,
-    // Optional result data, containing a u64 number and a byte vector.
     result_data: Option<(u16, Bytes)>,
-    // Optional vector of socket addresses.
     addrs: Option<Vec<SocketAddr>>,
-    /// Optional message header mark, used to identify the start of a message.
-    /// The default value is `DEFAULT_MESSAGE_HEADER_MARK`(9177).
     message_header_mark: Option<u16>,
-    /// Optional message tail mark, used to identify the end of a message.
-    /// The default value is `DEFAULT_MESSAGE_TAIL_MARK`(7719).
     message_tail_mark: Option<u16>,
 }
 
-/// A read-only business response before encoding or enqueueing.
+/// Borrowed view of a targeted business response before encoding.
 #[cfg(feature = "server")]
 pub struct ResponseView<'a> {
     method_id: u16,
@@ -63,20 +53,7 @@ impl HandlerResult {
         })
     }
 
-    /// Creates a new HandlerResult instance with send flag set to true, containing result data and addresses.
-    ///
-    /// # Parameters
-    ///
-    /// * `result_data`: The result data as a tuple of a u64 number and a byte vector.
-    /// * `addrs`: The vector of socket addresses.
-    ///
-    /// # Returns
-    ///
-    /// A new HandlerResult instance.
-    ///
-    /// # Errors
-    ///
-    /// Returns a protocol error if the payload plus 5 bytes of metadata/trailer exceeds 10 MiB.
+    /// Creates a targeted response; returns protocol error if payload + 5 bytes exceeds 10 MiB.
     #[cfg(feature = "server")]
     pub fn new_with_send(
         method_id: u16,
@@ -94,11 +71,7 @@ impl HandlerResult {
         })
     }
 
-    /// Creates a client request, rejecting payloads larger than 10 MiB minus 5 bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a protocol error before the message can be queued or encoded.
+    /// Creates a client request; rejects payloads exceeding 10 MiB minus 5 bytes.
     #[cfg(feature = "client")]
     pub fn new_with_send_to_server(method_id: u16, response_data: Bytes) -> Result<Self> {
         validate_message_length(response_data.len() as u64 + 5)?;
@@ -124,11 +97,7 @@ impl HandlerResult {
         }
     }
 
-    /// Creates a new HandlerResult instance with send flag set to false, without result data and addresses.
-    ///
-    /// # Returns
-    ///
-    /// A new HandlerResult instance.
+    /// Creates a no-op result that does not send any response.
     #[cfg(any(feature = "server", feature = "client"))]
     pub fn new_without_send() -> Self {
         Self {
@@ -141,17 +110,8 @@ impl HandlerResult {
         }
     }
 
-    /// Gets the value of the send flag.
-    ///
-    /// # Returns
-    ///
-    /// The value of the send flag.
     pub(crate) fn get_is_send(&self) -> bool {
         self.is_send
-    }
-
-    pub(crate) fn get_addrs(&self) -> Option<Vec<SocketAddr>> {
-        self.addrs.clone()
     }
 
     pub(crate) fn addrs_slice(&self) -> Option<&[SocketAddr]> {
@@ -253,7 +213,7 @@ mod tests {
         let r = HandlerResult::new_without_send();
         assert!(!r.get_is_send());
         assert!(r.get_response_data().is_none());
-        assert!(r.get_addrs().is_none());
+        assert!(r.addrs_slice().is_none());
         assert!(!r.is_with_mark());
     }
 
@@ -267,7 +227,10 @@ mod tests {
         )
         .expect("payload fits the protocol limit");
         assert!(r.get_is_send());
-        assert_eq!(r.get_addrs(), Some(vec!["127.0.0.1:9177".parse().unwrap()]));
+        assert_eq!(
+            r.addrs_slice(),
+            Some(&["127.0.0.1:9177".parse().unwrap()][..])
+        );
         assert!(!r.is_with_mark());
 
         r.set_marks(0x1111, 0x2222);
@@ -318,7 +281,7 @@ mod tests {
         let r = HandlerResult::new_with_send_to_server(3, Bytes::from_static(b"xy"))
             .expect("payload fits the protocol limit");
         assert!(r.get_is_send());
-        assert!(r.get_addrs().is_none());
+        assert!(r.addrs_slice().is_none());
         let frame = r.get_response_data().unwrap();
         assert_eq!(frame[11..13].to_vec(), le(3));
     }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     net::IpAddr,
     sync::{
         Arc,
@@ -9,63 +9,37 @@ use std::{
 };
 
 use dashmap::{DashMap, mapref::entry::Entry};
-use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
-/// A rate limiter using a sliding window algorithm.
+/// Sliding-window connection rate limiter backed by per-IP `DashMap` queues.
 #[derive(Clone)]
 pub struct RateLimiter {
     max_tokens: u64,
     window_duration: Duration,
-    tokens: Arc<RwLock<HashMap<IpAddr, Vec<Instant>>>>,
+    tokens: Arc<DashMap<IpAddr, VecDeque<Instant>>>,
 }
 
 impl RateLimiter {
-    /// Creates a new rate limiter.
-    ///
-    /// # Parameters
-    ///
-    /// * `max_tokens` - Maximum number of tokens (connections) allowed per window.
-    /// * `window_duration_secs` - Window duration in seconds.
-    ///
-    /// # Returns
-    ///
-    /// A new RateLimiter instance.
     pub fn new(max_tokens: u64, window_duration_secs: u64) -> Self {
         Self {
             max_tokens,
             window_duration: Duration::from_secs(window_duration_secs),
-            tokens: Arc::new(RwLock::new(HashMap::new())),
+            tokens: Arc::new(DashMap::new()),
         }
     }
 
-    /// Checks if a connection from the given IP is allowed.
-    ///
-    /// # Parameters
-    ///
-    /// * `ip` - The IP address to check.
-    ///
-    /// # Returns
-    ///
-    /// `true` if the connection is allowed, `false` otherwise.
     pub async fn check_rate_limit(&self, ip: IpAddr) -> bool {
         if self.max_tokens == 0 {
-            return true; // No rate limiting
+            return true;
         }
-
-        let mut tokens = self.tokens.write().await;
         let now = Instant::now();
         let window_start = now - self.window_duration;
-
-        // Get or create the timestamp vector for this IP
-        let timestamps = tokens.entry(ip).or_insert_with(Vec::new);
-
-        // Remove timestamps outside the window
-        timestamps.retain(|&ts| ts > window_start);
-
-        // Check if we can add a new connection
+        let mut timestamps = self.tokens.entry(ip).or_default();
+        while timestamps.front().is_some_and(|&ts| ts <= window_start) {
+            timestamps.pop_front();
+        }
         if timestamps.len() < self.max_tokens as usize {
-            timestamps.push(now);
+            timestamps.push_back(now);
             debug!(
                 "Rate limit check passed for IP: {}, count: {}/{}",
                 ip,
@@ -84,28 +58,22 @@ impl RateLimiter {
         }
     }
 
-    /// Removes all timestamps for a given IP (called when connection closes).
     pub async fn cleanup_ip(&self, ip: IpAddr) {
-        let mut tokens = self.tokens.write().await;
-        tokens.remove(&ip);
+        self.tokens.remove(&ip);
     }
 
-    /// Periodically cleanup old timestamps to prevent memory leaks.
     pub async fn periodic_cleanup(&self) {
-        let mut tokens = self.tokens.write().await;
-        let now = Instant::now();
-        let window_start = now - self.window_duration;
-
-        for timestamps in tokens.values_mut() {
-            timestamps.retain(|&ts| ts > window_start);
-        }
-
-        // Remove empty entries
-        tokens.retain(|_, timestamps| !timestamps.is_empty());
+        let window_start = Instant::now() - self.window_duration;
+        self.tokens.retain(|_, ts| {
+            while ts.front().is_some_and(|&t| t <= window_start) {
+                ts.pop_front();
+            }
+            !ts.is_empty()
+        });
     }
 }
 
-/// Limits the number of connections per IP address.
+/// Limits concurrent connections per IP address.
 #[derive(Clone)]
 pub struct IpConnectionLimiter {
     max_connections_per_ip: usize,
@@ -113,15 +81,6 @@ pub struct IpConnectionLimiter {
 }
 
 impl IpConnectionLimiter {
-    /// Creates a new IP connection limiter.
-    ///
-    /// # Parameters
-    ///
-    /// * `max_connections_per_ip` - Maximum number of connections per IP.
-    ///
-    /// # Returns
-    ///
-    /// A new IpConnectionLimiter instance.
     pub fn new(max_connections_per_ip: usize) -> Self {
         Self {
             max_connections_per_ip,
@@ -129,15 +88,6 @@ impl IpConnectionLimiter {
         }
     }
 
-    /// Checks if a connection from the given IP is allowed.
-    ///
-    /// # Parameters
-    ///
-    /// * `ip` - The IP address to check.
-    ///
-    /// # Returns
-    ///
-    /// `true` if the connection is allowed, `false` otherwise.
     pub fn check_connection_limit(&self, ip: IpAddr) -> bool {
         let mut count = self.ip_connections.entry(ip).or_insert(0);
         if *count < self.max_connections_per_ip {
@@ -156,7 +106,6 @@ impl IpConnectionLimiter {
         }
     }
 
-    /// Records that a connection from the given IP has closed.
     pub fn release_connection(&self, ip: IpAddr) {
         if let Entry::Occupied(mut entry) = self.ip_connections.entry(ip) {
             let remaining = entry.get().saturating_sub(1);
@@ -172,13 +121,12 @@ impl IpConnectionLimiter {
         }
     }
 
-    /// Gets the current number of connections for a given IP.
     pub fn get_connection_count(&self, ip: IpAddr) -> usize {
         self.ip_connections.get(&ip).map(|v| *v).unwrap_or(0)
     }
 }
 
-/// A combined limiter that manages both rate limiting and per-IP connection limits.
+/// Combined rate limiter and per-IP concurrent connection limiter.
 pub struct ConnectionLimiter {
     rate_limiter: Option<RateLimiter>,
     ip_limiter: Option<IpConnectionLimiter>,
@@ -219,76 +167,40 @@ impl ConnectionLimiter {
         })
     }
 
-    /// Creates a new connection limiter.
-    ///
-    /// # Parameters
-    ///
-    /// * `rate_limit` - Maximum connections per second (0 to disable).
-    /// * `max_connections_per_ip` - Maximum connections per IP (0 to disable).
-    ///
-    /// # Returns
-    ///
-    /// A new ConnectionLimiter instance.
     pub fn new(rate_limit: u64, max_connections_per_ip: usize) -> Self {
-        let rate_limiter = if rate_limit > 0 {
-            Some(RateLimiter::new(rate_limit, 1))
-        } else {
-            None
-        };
-
-        let ip_limiter = if max_connections_per_ip > 0 {
-            Some(IpConnectionLimiter::new(max_connections_per_ip))
-        } else {
-            None
-        };
-
         Self {
-            rate_limiter,
-            ip_limiter,
+            rate_limiter: (rate_limit > 0).then(|| RateLimiter::new(rate_limit, 1)),
+            ip_limiter: (max_connections_per_ip > 0)
+                .then(|| IpConnectionLimiter::new(max_connections_per_ip)),
         }
     }
 
-    /// Checks if a connection from the given address is allowed.
-    ///
-    /// # Parameters
-    ///
-    /// * `ip` - The IP address to check.
-    ///
-    /// # Returns
-    ///
-    /// `true` if the connection is allowed, `false` otherwise.
     pub async fn check_connection(&self, ip: IpAddr) -> bool {
-        // Check rate limit first
-        if let Some(rate_limiter) = &self.rate_limiter {
-            if !rate_limiter.check_rate_limit(ip).await {
-                return false;
-            }
+        if let Some(rl) = &self.rate_limiter
+            && !rl.check_rate_limit(ip).await
+        {
+            return false;
         }
-
-        // Check per-IP connection limit
-        if let Some(ip_limiter) = &self.ip_limiter {
-            if !ip_limiter.check_connection_limit(ip) {
-                return false;
-            }
+        if let Some(ipl) = &self.ip_limiter
+            && !ipl.check_connection_limit(ip)
+        {
+            return false;
         }
-
         true
     }
 
-    /// Records that a connection from the given IP has closed.
     pub fn release_connection(&self, ip: IpAddr) {
-        if let Some(ip_limiter) = &self.ip_limiter {
-            ip_limiter.release_connection(ip);
+        if let Some(ipl) = &self.ip_limiter {
+            ipl.release_connection(ip);
         }
     }
 
-    /// Starts the periodic cleanup task for the rate limiter.
     pub async fn cleanup(self: Arc<Self>) {
-        if let Some(rate_limiter) = &self.rate_limiter {
+        if let Some(rl) = &self.rate_limiter {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                rate_limiter.periodic_cleanup().await;
+                rl.periodic_cleanup().await;
             }
         }
     }

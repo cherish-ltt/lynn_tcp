@@ -1,11 +1,4 @@
-//! Client connection lifecycle: connect attempts, automatic reconnection
-//! after disconnects, and connection state tracking.
-//!
-//! The supervisor owns the reconnect policy: after a connection drops (or the
-//! initial connect fails) it retries up to `reconnect_max_attempts` times
-//! (default 3, one attempt per `reconnect_interval_secs`), then gives up.
-//! User-facing channels are created once in `LynnClient::run` and shared with
-//! every pump, so they stay valid across reconnections.
+//! Client connection lifecycle: connect attempts, automatic reconnection, and state tracking.
 
 use std::time::Duration;
 
@@ -25,23 +18,17 @@ use crate::{
     infrastructure::tcp::stream::LynnStream,
 };
 
-/// Everything the supervisor needs for one connection session.
 pub(super) struct ConnectionParams {
-    /// The server address ("ip:port").
     addr: String,
     #[cfg(feature = "kcp")]
     kcp: Option<crate::infrastructure::kcp::KcpConfig>,
     #[cfg(feature = "spate")]
     spate: Option<crate::infrastructure::spate::SpateConfig>,
-    /// Per-attempt connect (and TLS handshake) timeout in seconds.
     connect_timeout_secs: u64,
-    /// Connect attempts per session (initial connect or after a disconnect).
     reconnect_max_attempts: usize,
-    /// Delay in seconds between two attempts.
     reconnect_interval_secs: u64,
     message_header_mark: u16,
     message_tail_mark: u16,
-    /// Optional TLS endpoint (connector + resolved server name).
     #[cfg(feature = "tls")]
     tls: Option<crate::infrastructure::tls::tls_provider::ClientTls>,
 }

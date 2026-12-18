@@ -49,23 +49,7 @@
     reason = "Platform-dependent socket and benchmark types use explicit conversions"
 )]
 //! # Lynn_tcp
-//! `Lynn_tcp` is a lightweight TCP server framework
-//! ## Keywords
-//! **Lightweight**: concise code that is easier to learn and use
-//!
-//! **Concurrent and Performance**: Based on Tokio's excellent asynchronous performance, it is easy to achieve concurrent processing capabilities for multi-user links
-//!
-//! **Lower latency**: Design with read and write separation to achieve lower latency
-//!
-//! **Security**: Code written with strong typing and memory safety in Rust
-//! ## Features
-//! - **server**: Provide customizable TCP services that can easily achieve multi-user long connections and concurrent processing capabilities, with services for different routes
-//! - **client**: Provides a custom TCP client that sends and receives messages to and from a TCP server
-//! ## Server
-//! Represents a server for the Lynn application.
-//!
-//! The `LynnServer` struct holds information about the server, including its configuration,
-//! client list, router map, and thread pool.
+//! Lightweight async TCP server and client framework built on Tokio.
 //!
 //! ### Example
 //! Use default config
@@ -144,13 +128,8 @@
 //! # }
 //! ```
 //! ## Client
-//! A client for communicating with a server over TCP.
-//!
-//! The `LynnClient` struct represents a client that can connect to a server, send data, and receive data.
-//! It uses a configuration object to specify the server's IP address and other settings.
-//! The client runs in a separate task and uses channels to communicate with the main task.
 //! ### Example
-//! Use default config (If you want to use custom configuration, please use `LynnClientConfigBuilder`)
+//! Use default config
 //! ```rust,no_run
 //! # #[cfg(feature = "client")]
 //! # mod example {

@@ -60,17 +60,16 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         }),
     );
     let permits = Arc::new(Semaphore::new(1));
-    manager.run(
-        clients.clone(),
-        &1,
-        9177,
-        7719,
-        router.clone(),
-        &1,
-        Arc::new(StreamAcceptor::Plain),
-        0,
-        0,
-    );
+    manager.run(ReactorParams {
+        clients: clients.clone(),
+        process_limit: 1,
+        marks: (9177, 7719),
+        router: router.clone(),
+        taskpool_size: 1,
+        acceptor: Arc::new(StreamAcceptor::Plain),
+        read_timeout_secs: 0,
+        write_timeout_secs: 0,
+    });
     manager
         .get_global_queue()
         .push(ReactorEvent::crate_execute_task_event((
@@ -134,9 +133,9 @@ async fn owner_cancels_middleware_result_blocked_on_full_response_queue() {
 #[tokio::test]
 async fn delayed_request_keeps_original_session_after_same_address_replacement()
 -> Result<(), &'static str> {
-    use crate::{
-        application::server::server_common::input_dto_build,
-        domain::model::session::{SessionHandle, SessionObserver, SessionSendOutcome},
+    use crate::domain::model::{
+        lynn_user::ClientsStruct,
+        session::{SessionHandle, SessionObserver, SessionSendOutcome},
     };
     let (_owner, tasks) = ServerTasks::new();
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
@@ -174,19 +173,22 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         }),
     );
     let queue = ReactorEventSender::new();
-    input_dto_build(
-        addr,
-        1,
-        InputBufVO::new([1, 1, 0].as_slice().into(), addr),
-        Arc::new(Semaphore::new(1)),
-        clients.clone(),
-        router.get_handler_by_method_id(&1).unwrap(),
-        queue.clone(),
-        Arc::new(StateRegistry::new()),
-        &tasks,
-        old_handle.clone(),
-    )
-    .await;
+    let process_permit = Arc::new(Semaphore::new(1));
+    {
+        let _admission = tasks.try_admit().unwrap();
+        queue.push(ReactorEvent::crate_execute_task_event((
+            router.get_handler_by_method_id(&1).unwrap(),
+            HandlerContext::new(
+                InputBufVO::new([1, 1, 0].as_slice().into(), addr),
+                ClientsContext::new(ClientsStruct(clients.clone())),
+                Arc::new(StateRegistry::new()),
+                RequestContext::new(1, addr, old_handle.clone()),
+            ),
+            clients.clone(),
+            process_permit.try_acquire_owned().unwrap(),
+            tasks.request(),
+        )));
+    }
 
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);

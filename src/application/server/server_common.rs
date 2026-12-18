@@ -16,7 +16,6 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::application::server::connection_session::ConnectionSession;
-use crate::application::server::lynn_server::ReactorEventSender;
 use crate::application::server::server_tasks::{RequestWork, ServerTasks};
 use crate::domain::handler::handler_system::{ClientsContext, HandlerContext, ParamContext};
 use crate::domain::handler::request_context::RequestContext;
@@ -32,7 +31,6 @@ use crate::infrastructure::connection::connection_limiter::ConnectionPermits;
 use crate::infrastructure::metrics::metrics::METRICS;
 use crate::infrastructure::protocol::big_buf_reader::BigBufReader;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
-use crate::infrastructure::tcp::reactor::ReactorEvent;
 use crate::infrastructure::tcp::stream::{BoxedReadHalf, LynnStream, split_transport};
 
 #[inline(always)]
@@ -83,9 +81,6 @@ pub(super) async fn spawn_check_heart(
     }
 }
 
-/// A function for checking and sending a HandlerResult instance.
-///
-/// This function checks the HandlerResult instance and sends it through a channel if the send flag is set to true.
 #[inline(always)]
 pub(crate) async fn check_handler_result(
     mut handler_result: HandlerResult,
@@ -94,22 +89,24 @@ pub(crate) async fn check_handler_result(
     message_tail_mark: u16,
     tasks: &ServerTasks,
 ) {
-    if handler_result.get_is_send() {
-        if !handler_result.is_with_mark() {
-            handler_result.set_marks(message_header_mark, message_tail_mark);
-        }
-        if let Some(response) = handler_result.get_response_bytes()
-            && let Some(addrs) = handler_result.addrs_slice()
-            && let Some(delay_socket) = send_response(&response, addrs, &clients).await
-            && !delay_socket.is_empty()
-        {
-            tasks.record_failure();
-            for addr in delay_socket {
-                warn!(
-                    "Failed to find the client correctly, message sending is invalid , target-addr:{}",
-                    addr
-                );
-            }
+    if !handler_result.get_is_send() {
+        return;
+    }
+    if !handler_result.is_with_mark() {
+        handler_result.set_marks(message_header_mark, message_tail_mark);
+    }
+    let Some(response) = handler_result.get_response_bytes() else {
+        return;
+    };
+    let Some(addrs) = handler_result.addrs_slice() else {
+        return;
+    };
+    if let Some(delay_socket) = send_response(&response, addrs, &clients).await {
+        tasks.record_failure();
+        for addr in delay_socket {
+            warn!(
+                "Failed to find the client correctly, message sending is invalid , target-addr:{addr}"
+            );
         }
     }
 }
@@ -120,64 +117,16 @@ async fn send_response(
     addrs: &[SocketAddr],
     clients: &ClientsStructType,
 ) -> Option<Vec<SocketAddr>> {
-    if addrs.is_empty() {
-        return None;
-    }
-
     let mut delay_socket: Option<Vec<SocketAddr>> = None;
-
     for socket_addr in addrs {
-        let send = clients
-            .get(socket_addr)
-            .map(|user| user.send_response(response));
-        if let Some(send) = send {
-            send.await;
+        if let Some(user) = clients.get(socket_addr) {
+            user.send_response(response).await;
         } else {
             METRICS.messages.dropped_total.inc();
             delay_socket.get_or_insert_with(Vec::new).push(*socket_addr);
         }
     }
-
     delay_socket
-}
-
-#[inline(always)]
-#[allow(dead_code)]
-pub(crate) async fn input_dto_build(
-    addr: SocketAddr,
-    method_id: u16,
-    input_buf_vo: InputBufVO,
-    process_permit: Arc<Semaphore>,
-    clients: ClientsStructType,
-    handler_method: Arc<Route>,
-    reactor_event_sender: ReactorEventSender,
-    states: Arc<StateRegistry>,
-    tasks: &ServerTasks,
-    session: SessionHandle,
-) {
-    let Some(_admission) = tasks.try_admit() else {
-        return;
-    };
-    match process_permit.try_acquire_owned() {
-        Ok(permit) => {
-            reactor_event_sender.push(ReactorEvent::crate_execute_task_event((
-                handler_method,
-                HandlerContext::new(
-                    input_buf_vo,
-                    ClientsContext::new(ClientsStruct(clients.clone())),
-                    states,
-                    RequestContext::new(method_id, addr, session),
-                ),
-                clients,
-                permit,
-                tasks.request(),
-            )));
-        },
-        Err(_) => {
-            METRICS.messages.dropped_total.inc();
-            warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr)
-        },
-    }
 }
 
 #[inline(always)]
@@ -283,6 +232,38 @@ fn spawn_pending_send(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_deferred_result<F>(
+    fut: F,
+    task_slots: &Arc<Semaphore>,
+    clients: &ClientsStructType,
+    marks: (u16, u16),
+    tasks: &ServerTasks,
+    owned_proc: OwnedSemaphorePermit,
+    work: RequestWork,
+) where
+    F: std::future::Future<Output = crate::Result<HandlerResult>> + Send + 'static,
+{
+    let (task_slots, clients, request_tasks) = (task_slots.clone(), clients.clone(), tasks.clone());
+    tasks.spawn(async move {
+        let Ok(_task_permit) = task_slots.acquire_owned().await else {
+            return;
+        };
+        match fut.await {
+            Ok(result) => {
+                check_handler_result(result, clients, marks.0, marks.1, &request_tasks).await;
+            },
+            Err(error) => {
+                METRICS.messages.dropped_total.inc();
+                error!("Request middleware failed: {error}");
+                request_tasks.record_failure();
+            },
+        }
+        drop(owned_proc);
+        work.complete();
+    });
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
@@ -308,6 +289,13 @@ fn dispatch_request(
         METRICS.messages.dropped_total.inc();
         warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
         return;
+    };
+
+    let acquire_owned_proc = || {
+        process_permit
+            .clone()
+            .try_acquire_owned()
+            .expect("reader owns process_permit")
     };
 
     if !handler_method.has_middleware() {
@@ -346,44 +334,29 @@ fn dispatch_request(
                         encode_buf,
                     ) {
                         drop(proc_guard);
-                        let owned_proc = process_permit
-                            .clone()
-                            .try_acquire_owned()
-                            .expect("reader owns process_permit");
                         let work = tasks.request();
                         drop(admission);
-                        spawn_pending_send(blocked, frame, tasks, owned_proc, work);
+                        spawn_pending_send(blocked, frame, tasks, acquire_owned_proc(), work);
                     }
                 },
                 Ok(Err((guard, fut))) => {
                     drop(proc_guard);
                     drop(task_guard);
-                    let owned_proc = process_permit
-                        .clone()
-                        .try_acquire_owned()
-                        .expect("reader owns process_permit");
                     let work = tasks.request();
                     drop(admission);
-                    let task_slots = task_slots.clone();
-                    let clients = clients.clone();
-                    let request_tasks = tasks.clone();
-                    tasks.spawn(async move {
-                        let Ok(_task_permit) = task_slots.acquire_owned().await else {
-                            return;
-                        };
-                        let result = fut.await;
-                        drop(guard);
-                        check_handler_result(
-                            result,
-                            clients,
-                            message_header_mark,
-                            message_tail_mark,
-                            &request_tasks,
-                        )
-                        .await;
-                        drop(owned_proc);
-                        work.complete();
-                    });
+                    spawn_deferred_result(
+                        async move {
+                            let res = fut.await;
+                            drop(guard);
+                            Ok(res)
+                        },
+                        task_slots,
+                        clients,
+                        (message_header_mark, message_tail_mark),
+                        tasks,
+                        acquire_owned_proc(),
+                        work,
+                    );
                 },
                 Err(_) => {
                     error!("Handler task panicked on initial poll");
@@ -393,10 +366,7 @@ fn dispatch_request(
             return;
         }
         drop(proc_guard);
-        let owned_proc = process_permit
-            .clone()
-            .try_acquire_owned()
-            .expect("reader owns process_permit");
+        let owned_proc = acquire_owned_proc();
         let work = tasks.request();
         drop(admission);
         let context = HandlerContext::new(
@@ -405,33 +375,20 @@ fn dispatch_request(
             states.clone(),
             RequestContext::new(method_id, addr, session.clone()),
         );
-        let task_slots = task_slots.clone();
-        let clients = clients.clone();
-        let request_tasks = tasks.clone();
-        tasks.spawn(async move {
-            let Ok(_task_permit) = task_slots.acquire_owned().await else {
-                return;
-            };
-            let result = handler_method.run_handler(context).await;
-            check_handler_result(
-                result,
-                clients,
-                message_header_mark,
-                message_tail_mark,
-                &request_tasks,
-            )
-            .await;
-            drop(owned_proc);
-            work.complete();
-        });
+        spawn_deferred_result(
+            async move { Ok(handler_method.run_handler(context).await) },
+            task_slots,
+            clients,
+            (message_header_mark, message_tail_mark),
+            tasks,
+            owned_proc,
+            work,
+        );
         return;
     }
 
     drop(proc_guard);
-    let owned_proc = process_permit
-        .clone()
-        .try_acquire_owned()
-        .expect("reader owns process_permit");
+    let owned_proc = acquire_owned_proc();
     let context = HandlerContext::new(
         input_buf_vo,
         ClientsContext::new(ClientsStruct(clients.clone())),
@@ -475,8 +432,7 @@ fn dispatch_request(
                 Ok(Poll::Pending) => {
                     let work = tasks.request();
                     drop(admission);
-                    let clients = clients.clone();
-                    let request_tasks = tasks.clone();
+                    let (clients, request_tasks) = (clients.clone(), tasks.clone());
                     tasks.spawn(async move {
                         let _task_permit = task_permit;
                         match fut.await {
@@ -505,33 +461,15 @@ fn dispatch_request(
         Err(_) => {
             let work = tasks.request();
             drop(admission);
-            let task_slots = task_slots.clone();
-            let clients = clients.clone();
-            let request_tasks = tasks.clone();
-            tasks.spawn(async move {
-                let Ok(_task_permit) = task_slots.acquire_owned().await else {
-                    return;
-                };
-                match handler_method.run(context).await {
-                    Ok(result) => {
-                        check_handler_result(
-                            result,
-                            clients,
-                            message_header_mark,
-                            message_tail_mark,
-                            &request_tasks,
-                        )
-                        .await;
-                    },
-                    Err(error) => {
-                        METRICS.messages.dropped_total.inc();
-                        error!("Request middleware failed: {error}");
-                        request_tasks.record_failure();
-                    },
-                }
-                drop(owned_proc);
-                work.complete();
-            });
+            spawn_deferred_result(
+                async move { handler_method.run(context).await },
+                task_slots,
+                clients,
+                (message_header_mark, message_tail_mark),
+                tasks,
+                owned_proc,
+                work,
+            );
         },
     }
 }
