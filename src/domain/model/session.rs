@@ -143,7 +143,9 @@ pub enum SessionSendOutcome {
 /// this capability is an application authorization decision; pushes bypass inbound
 /// middleware. Use [`Self::observer`] to grant observation without sending capability.
 #[derive(Clone)]
-pub struct SessionHandle {
+pub struct SessionHandle(Arc<SessionHandleInner>);
+
+struct SessionHandleInner {
     observer: SessionObserver,
     sender: WeakSender<LynnUserSignal>,
     removed: watch::Receiver<bool>,
@@ -159,21 +161,21 @@ impl SessionHandle {
         tasks: ServerTasks,
         marks: (u16, u16),
     ) -> Self {
-        Self {
+        Self(Arc::new(SessionHandleInner {
             observer,
             sender: user.response_sender().downgrade(),
             removed,
             tasks,
             marks,
-        }
+        }))
     }
 
     pub fn id(&self) -> &SessionId {
-        self.observer.id()
+        self.0.observer.id()
     }
 
     pub fn observer(&self) -> SessionObserver {
-        self.observer.clone()
+        self.0.observer.clone()
     }
 
     /// Attempts one bounded enqueue without waiting for capacity.
@@ -186,17 +188,17 @@ impl SessionHandle {
     /// Returns `LynnError::Protocol` for payloads exceeding 10 MiB minus 5 bytes.
     pub fn try_send(&self, method_id: u16, payload: Bytes) -> Result<SessionSendOutcome> {
         let mut result = HandlerResult::new_with_send(method_id, payload, vec![])?;
-        let admission = self.tasks.try_admit();
+        let admission = self.0.tasks.try_admit();
         let outcome = if admission.is_none()
-            || self.observer.is_closed()
-            || *self.removed.borrow()
-            || self.removed.has_changed().is_err()
+            || self.0.observer.is_closed()
+            || *self.0.removed.borrow()
+            || self.0.removed.has_changed().is_err()
         {
             SessionSendOutcome::Closed
-        } else if let Some(sender) = self.sender.upgrade() {
+        } else if let Some(sender) = self.0.sender.upgrade() {
             match sender.try_reserve() {
                 Ok(permit) => {
-                    result.set_marks(self.marks.0, self.marks.1);
+                    result.set_marks(self.0.marks.0, self.0.marks.1);
                     permit.send(LynnUserSignal::SendResponse(
                         result.get_response_data().expect("send result has a frame"),
                     ));
@@ -221,13 +223,13 @@ impl SessionHandle {
         let (_, removed) = watch::channel(false);
         let (_, tasks) = ServerTasks::new();
         let (sender, _) = tokio::sync::mpsc::channel(1);
-        Self {
+        Self(Arc::new(SessionHandleInner {
             observer,
             sender: sender.downgrade(),
             removed,
             tasks,
             marks: (9177, 7719),
-        }
+        }))
     }
 }
 

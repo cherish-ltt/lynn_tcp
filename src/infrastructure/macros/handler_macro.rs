@@ -1,7 +1,7 @@
 use std::{future::Future, pin::Pin};
 
 use crate::domain::handler::handler_system::{
-    HandlerContext, SystemParam, SystemParamFunction, SystemParamState,
+    ParamContext, SystemParam, SystemParamFunction, SystemParamState,
 };
 use crate::domain::model::handler_result::HandlerResult;
 
@@ -66,7 +66,7 @@ macro_rules! impl_system_param_state {
 
             fn get_param(
                 state: &Self,
-                context: &HandlerContext
+                context: &ParamContext<'_>
             ) -> Self::Item{
                 let ($($param,)*) = state;
                 ($($param::get_param($param,context),)*)

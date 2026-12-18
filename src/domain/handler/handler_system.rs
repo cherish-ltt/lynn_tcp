@@ -3,8 +3,19 @@ use std::{future::Future, marker::PhantomData, net::SocketAddr, pin::Pin, sync::
 use super::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::InputBufVO;
-use crate::domain::model::lynn_user::ClientsStruct;
+use crate::domain::model::lynn_user::{ClientsStruct, ClientsStructType};
+use crate::domain::model::session::SessionHandle;
 use crate::domain::state::state_registry::StateRegistry;
+
+pub(crate) struct ParamContext<'a> {
+    pub(crate) input_buf_vo: &'a InputBufVO,
+    pub(crate) clients: Option<&'a ClientsStructType>,
+    pub(crate) states: &'a Arc<StateRegistry>,
+    pub(crate) method_id: u16,
+    pub(crate) peer_addr: SocketAddr,
+    pub(crate) session: &'a SessionHandle,
+    pub(crate) request_context: Option<&'a RequestContext>,
+}
 
 #[derive(Clone)]
 pub(crate) struct HandlerContext {
@@ -26,6 +37,18 @@ impl HandlerContext {
             clients_context,
             states,
             request_context,
+        }
+    }
+
+    pub(crate) fn as_param_context(&self) -> ParamContext<'_> {
+        ParamContext {
+            input_buf_vo: &self.input_buf_vo,
+            clients: self.clients_context.clients.as_ref().map(|c| &c.0),
+            states: &self.states,
+            method_id: self.request_context.method_id(),
+            peer_addr: self.request_context.peer_addr(),
+            session: self.request_context.session(),
+            request_context: Some(&self.request_context),
         }
     }
 }
@@ -63,18 +86,16 @@ impl ClientsContext {
 pub(crate) trait IHandler: Send + Sync + 'static {
     fn handler(
         &self,
-        context: HandlerContext,
+        context: &ParamContext<'_>,
     ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>;
 }
-
-pub(crate) type AsyncFunc = Box<dyn IHandler>;
 
 impl<Param: SystemParam, F: SystemParamFunction<Param>> IHandler for FunctionSystem<F, Param> {
     fn handler(
         &self,
-        context: HandlerContext,
+        context: &ParamContext<'_>,
     ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>> {
-        let param = Param::State::get_param(&self.1, &context);
+        let param = Param::State::get_param(&self.1, context);
         self.0.run(param)
     }
 }
@@ -88,7 +109,7 @@ pub(crate) trait SystemParamState: Send + Sync + 'static {
 
     fn init() -> Self;
 
-    fn get_param(state: &Self, context: &HandlerContext) -> Self::Item;
+    fn get_param(state: &Self, context: &ParamContext<'_>) -> Self::Item;
 }
 
 #[derive(Clone)]

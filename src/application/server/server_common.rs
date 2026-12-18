@@ -20,7 +20,7 @@ use crate::application::server::connection_session::ConnectionSession;
 use crate::application::server::lynn_server::ReactorEventSender;
 use crate::application::server::server_tasks::{RequestWork, ServerTasks};
 use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
-use crate::domain::handler::handler_system::{ClientsContext, HandlerContext};
+use crate::domain::handler::handler_system::{ClientsContext, HandlerContext, ParamContext};
 use crate::domain::handler::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::{InputBufVO, InputBufVOTrait};
@@ -195,14 +195,7 @@ fn deliver_inline_result(
     message_header_mark: u16,
     message_tail_mark: u16,
     tasks: &ServerTasks,
-    process_permit: OwnedSemaphorePermit,
-    task_permit: OwnedSemaphorePermit,
-) -> Option<(
-    Vec<Sender<LynnUserSignal>>,
-    BytesMut,
-    OwnedSemaphorePermit,
-    OwnedSemaphorePermit,
-)> {
+) -> Option<(Vec<Sender<LynnUserSignal>>, BytesMut)> {
     if !result.get_is_send() {
         return None;
     }
@@ -218,7 +211,7 @@ fn deliver_inline_result(
         return match self_tx.try_send(LynnUserSignal::SendResponse(response)) {
             Ok(()) => None,
             Err(TrySendError::Full(LynnUserSignal::SendResponse(frame))) => {
-                Some((vec![self_tx.clone()], frame, process_permit, task_permit))
+                Some((vec![self_tx.clone()], frame))
             },
             Err(TrySendError::Full(LynnUserSignal::Shutdown)) => unreachable!(),
             Err(TrySendError::Closed(_)) => {
@@ -259,7 +252,7 @@ fn deliver_inline_result(
     if blocked.is_empty() {
         None
     } else {
-        Some((blocked, response, process_permit, task_permit))
+        Some((blocked, response))
     }
 }
 
@@ -268,7 +261,6 @@ fn spawn_pending_send(
     frame: BytesMut,
     tasks: &ServerTasks,
     process_permit: OwnedSemaphorePermit,
-    task_permit: OwnedSemaphorePermit,
     work: RequestWork,
 ) {
     let request_tasks = tasks.clone();
@@ -284,7 +276,6 @@ fn spawn_pending_send(
             }
         }
         drop(process_permit);
-        drop(task_permit);
         work.complete();
     });
 }
@@ -309,11 +300,133 @@ fn dispatch_request(
     let Some(admission) = tasks.try_admit() else {
         return;
     };
-    let Ok(process_permit) = process_permit.clone().try_acquire_owned() else {
+    let Ok(proc_guard) = process_permit.try_acquire() else {
         METRICS.messages.dropped_total.inc();
         warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
         return;
     };
+
+    if !handler_method.has_middleware() {
+        if let Ok(task_guard) = task_slots.try_acquire() {
+            let param_ctx = ParamContext {
+                input_buf_vo: &input_buf_vo,
+                clients: Some(clients),
+                states,
+                method_id,
+                peer_addr: addr,
+                session,
+                request_context: None,
+            };
+            let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (guard, mut fut) = handler_method.start_handler(&param_ctx);
+                let mut cx = Context::from_waker(Waker::noop());
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(result) => {
+                        drop(guard);
+                        Ok(result)
+                    },
+                    Poll::Pending => Err((guard, fut)),
+                }
+            }));
+            match poll_result {
+                Ok(Ok(result)) => {
+                    drop(task_guard);
+                    if let Some((blocked, frame)) = deliver_inline_result(
+                        result,
+                        addr,
+                        self_tx,
+                        clients,
+                        message_header_mark,
+                        message_tail_mark,
+                        tasks,
+                    ) {
+                        drop(proc_guard);
+                        let owned_proc = process_permit
+                            .clone()
+                            .try_acquire_owned()
+                            .expect("reader owns process_permit");
+                        let work = tasks.request();
+                        drop(admission);
+                        spawn_pending_send(blocked, frame, tasks, owned_proc, work);
+                    }
+                },
+                Ok(Err((guard, fut))) => {
+                    drop(proc_guard);
+                    drop(task_guard);
+                    let owned_proc = process_permit
+                        .clone()
+                        .try_acquire_owned()
+                        .expect("reader owns process_permit");
+                    let work = tasks.request();
+                    drop(admission);
+                    let task_slots = task_slots.clone();
+                    let clients = clients.clone();
+                    let request_tasks = tasks.clone();
+                    tasks.spawn(async move {
+                        let Ok(_task_permit) = task_slots.acquire_owned().await else {
+                            return;
+                        };
+                        let result = fut.await;
+                        drop(guard);
+                        check_handler_result(
+                            result,
+                            clients,
+                            message_header_mark,
+                            message_tail_mark,
+                            &request_tasks,
+                        )
+                        .await;
+                        drop(owned_proc);
+                        work.complete();
+                    });
+                },
+                Err(_) => {
+                    error!("Handler task panicked on initial poll");
+                    tasks.record_failure();
+                },
+            }
+            return;
+        }
+        drop(proc_guard);
+        let owned_proc = process_permit
+            .clone()
+            .try_acquire_owned()
+            .expect("reader owns process_permit");
+        let work = tasks.request();
+        drop(admission);
+        let context = HandlerContext::new(
+            input_buf_vo,
+            ClientsContext::new(ClientsStruct(clients.clone())),
+            states.clone(),
+            RequestContext::new(method_id, addr, session.clone()),
+        );
+        let task_slots = task_slots.clone();
+        let clients = clients.clone();
+        let request_tasks = tasks.clone();
+        tasks.spawn(async move {
+            let Ok(_task_permit) = task_slots.acquire_owned().await else {
+                return;
+            };
+            let result = handler_method.run_handler(context).await;
+            check_handler_result(
+                result,
+                clients,
+                message_header_mark,
+                message_tail_mark,
+                &request_tasks,
+            )
+            .await;
+            drop(owned_proc);
+            work.complete();
+        });
+        return;
+    }
+
+    drop(proc_guard);
+    let owned_proc = process_permit
+        .clone()
+        .try_acquire_owned()
+        .expect("reader owns process_permit");
     let context = HandlerContext::new(
         input_buf_vo,
         ClientsContext::new(ClientsStruct(clients.clone())),
@@ -329,29 +442,19 @@ fn dispatch_request(
             }));
             match poll_result {
                 Ok(Poll::Ready(Ok(result))) => {
-                    if let Some((blocked, frame, process_permit, task_permit)) =
-                        deliver_inline_result(
-                            result,
-                            addr,
-                            self_tx,
-                            clients,
-                            message_header_mark,
-                            message_tail_mark,
-                            tasks,
-                            process_permit,
-                            task_permit,
-                        )
-                    {
+                    drop(task_permit);
+                    if let Some((blocked, frame)) = deliver_inline_result(
+                        result,
+                        addr,
+                        self_tx,
+                        clients,
+                        message_header_mark,
+                        message_tail_mark,
+                        tasks,
+                    ) {
                         let work = tasks.request();
                         drop(admission);
-                        spawn_pending_send(
-                            blocked,
-                            frame,
-                            tasks,
-                            process_permit,
-                            task_permit,
-                            work,
-                        );
+                        spawn_pending_send(blocked, frame, tasks, owned_proc, work);
                     }
                 },
                 Ok(Poll::Ready(Err(error))) => {
@@ -387,7 +490,7 @@ fn dispatch_request(
                                 request_tasks.record_failure();
                             },
                         }
-                        drop(process_permit);
+                        drop(owned_proc);
                         work.complete();
                     });
                 },
@@ -420,7 +523,7 @@ fn dispatch_request(
                         request_tasks.record_failure();
                     },
                 }
-                drop(process_permit);
+                drop(owned_proc);
                 work.complete();
             });
         },

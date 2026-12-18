@@ -1,20 +1,65 @@
 use crate::domain::handler::{
-    handler_system::{AsyncFunc, HandlerContext, IntoSystem},
+    handler_system::{HandlerContext, IHandler, IntoSystem, ParamContext},
     middleware::{Middleware, MiddlewareChain, Next},
     request_context::MiddlewareRequest,
 };
 use crate::domain::model::handler_result::HandlerResult;
 use crate::infrastructure::metrics::metrics::METRICS;
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use tracing::warn;
 
+const FAST_ROUTE_TABLE_LEN: usize = 256;
+
+pub(crate) struct DurationGuard(Instant);
+
+impl DurationGuard {
+    #[inline(always)]
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Drop for DurationGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        METRICS
+            .messages
+            .processing_duration_seconds
+            .observe(self.0.elapsed().as_secs_f64());
+    }
+}
+
 pub(crate) struct Route {
-    handler: Arc<AsyncFunc>,
+    handler: Arc<dyn IHandler>,
     pub(crate) middleware: Option<Box<[Arc<dyn Middleware>]>>,
 }
 
 impl Route {
+    #[inline(always)]
+    pub(crate) fn has_middleware(&self) -> bool {
+        self.middleware.is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn start_handler(
+        &self,
+        context: &ParamContext<'_>,
+    ) -> (
+        DurationGuard,
+        Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>,
+    ) {
+        let guard = DurationGuard::start();
+        let fut = self.handler.handler(context);
+        (guard, fut)
+    }
+
     pub(crate) async fn run(
         self: Arc<Self>,
         context: HandlerContext,
@@ -31,18 +76,27 @@ impl Route {
     }
 
     pub(crate) async fn run_handler(&self, context: HandlerContext) -> HandlerResult {
-        let timer = METRICS.messages.processing_duration_seconds.start_timer();
-        let result = self.handler.handler(context).await;
-        timer.observe_duration();
-        result
+        let _guard = DurationGuard::start();
+        self.handler.handler(&context.as_param_context()).await
     }
 }
 
-pub(crate) struct LynnRouter(DashMap<u16, Arc<Route>>);
+struct FrozenRoutes {
+    fast: Box<[Option<Arc<Route>>]>,
+    slow: HashMap<u16, Arc<Route>>,
+}
+
+pub(crate) struct LynnRouter {
+    routes: DashMap<u16, Arc<Route>>,
+    frozen: OnceLock<FrozenRoutes>,
+}
 
 impl LynnRouter {
     pub(crate) fn new() -> Self {
-        LynnRouter(DashMap::new())
+        Self {
+            routes: DashMap::new(),
+            frozen: OnceLock::new(),
+        }
     }
 
     pub(crate) fn add_router<Param>(&self, method_id: u16, handler: impl IntoSystem<Param>) {
@@ -55,39 +109,62 @@ impl LynnRouter {
         handler: impl IntoSystem<Param>,
         chain: MiddlewareChain,
     ) {
-        if self.0.contains_key(&method_id) {
+        if self.routes.contains_key(&method_id) {
             warn!(
                 "Router - Duplicate method_id {} detected, existing handler will be overwritten",
                 method_id
             );
         }
-        self.0.insert(
+        self.routes.insert(
             method_id,
             Arc::new(Route {
-                handler: Arc::new(Box::new(handler.to_system())),
+                handler: Arc::new(handler.to_system()),
                 middleware: (!chain.entries.is_empty()).then(|| chain.entries.into_boxed_slice()),
             }),
         );
     }
 
     pub(crate) fn freeze(&self, global: MiddlewareChain) {
-        if global.entries.is_empty() {
-            return;
-        }
-        for mut route in self.0.iter_mut() {
-            let mut entries = global.entries.clone();
-            if let Some(local) = &route.middleware {
-                entries.extend(local.iter().cloned());
+        if !global.entries.is_empty() {
+            for mut route in self.routes.iter_mut() {
+                let mut entries = global.entries.clone();
+                if let Some(local) = &route.middleware {
+                    entries.extend(local.iter().cloned());
+                }
+                *route = Arc::new(Route {
+                    handler: route.handler.clone(),
+                    middleware: Some(entries.into_boxed_slice()),
+                });
             }
-            *route = Arc::new(Route {
-                handler: route.handler.clone(),
-                middleware: Some(entries.into_boxed_slice()),
-            });
         }
+        let mut fast: Vec<Option<Arc<Route>>> = vec![None; FAST_ROUTE_TABLE_LEN];
+        let mut slow = HashMap::new();
+        for entry in self.routes.iter() {
+            let id = *entry.key();
+            let route = entry.value().clone();
+            if (id as usize) < FAST_ROUTE_TABLE_LEN {
+                fast[id as usize] = Some(route);
+            } else {
+                slow.insert(id, route);
+            }
+        }
+        let _ = self.frozen.set(FrozenRoutes {
+            fast: fast.into_boxed_slice(),
+            slow,
+        });
     }
 
+    #[inline(always)]
     pub(crate) fn get_handler_by_method_id(&self, method_id: &u16) -> Option<Arc<Route>> {
-        self.0.get(method_id).map(|ref_| ref_.clone())
+        let id = *method_id;
+        if let Some(frozen) = self.frozen.get() {
+            return if (id as usize) < FAST_ROUTE_TABLE_LEN {
+                frozen.fast[id as usize].clone()
+            } else {
+                frozen.slow.get(&id).cloned()
+            };
+        }
+        self.routes.get(method_id).map(|ref_| ref_.clone())
     }
 }
 

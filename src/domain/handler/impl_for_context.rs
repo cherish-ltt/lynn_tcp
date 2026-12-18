@@ -1,9 +1,9 @@
-use std::{any::type_name, marker::PhantomData, sync::Arc};
+use std::{any::type_name, marker::PhantomData};
 
-use crate::domain::model::input_buf_vo::InputBufVO;
+use crate::domain::model::{input_buf_vo::InputBufVO, lynn_user::ClientsStruct};
 use crate::domain::state::app_state::AppState;
 
-use super::handler_system::{ClientsContext, HandlerContext, SystemParam, SystemParamState};
+use super::handler_system::{ClientsContext, ParamContext, SystemParam, SystemParamState};
 use super::request_context::RequestContext;
 
 impl SystemParam for RequestContext {
@@ -19,8 +19,15 @@ impl SystemParamState for RequestContextParamState {
         Self
     }
 
-    fn get_param(_state: &Self, context: &HandlerContext) -> Self::Item {
-        context.request_context.clone()
+    fn get_param(_state: &Self, context: &ParamContext<'_>) -> Self::Item {
+        match context.request_context {
+            Some(ctx) => ctx.clone(),
+            None => RequestContext::new(
+                context.method_id,
+                context.peer_addr,
+                context.session.clone(),
+            ),
+        }
     }
 }
 
@@ -35,7 +42,7 @@ impl SystemParamState for InputBufVO {
         InputBufVO::new_none()
     }
 
-    fn get_param(_state: &Self, context: &HandlerContext) -> Self::Item {
+    fn get_param(_state: &Self, context: &ParamContext<'_>) -> Self::Item {
         context.input_buf_vo.clone()
     }
 }
@@ -51,8 +58,11 @@ impl SystemParamState for ClientsContext {
         ClientsContext::new_none()
     }
 
-    fn get_param(_state: &Self, context: &HandlerContext) -> Self::Item {
-        context.clients_context.clone()
+    fn get_param(_state: &Self, context: &ParamContext<'_>) -> Self::Item {
+        match context.clients {
+            Some(clients) => ClientsContext::new(ClientsStruct(clients.clone())),
+            None => ClientsContext::new_none(),
+        }
     }
 }
 
@@ -72,7 +82,7 @@ impl<T: Send + Sync + 'static> SystemParamState for AppStateParamState<T> {
         Self(PhantomData)
     }
 
-    fn get_param(_state: &Self, context: &HandlerContext) -> Self::Item {
+    fn get_param(_state: &Self, context: &ParamContext<'_>) -> Self::Item {
         // ast-grep-ignore: rust-no-panicking-match-arm
         // Startup configuration is fail-fast; the reactor isolates handler panics.
         match context.states.get::<T>() {
@@ -90,7 +100,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::domain::state::state_registry::StateRegistry;
+    use crate::domain::{
+        handler::handler_system::HandlerContext, state::state_registry::StateRegistry,
+    };
 
     #[derive(Debug, PartialEq)]
     struct Repo {
@@ -118,7 +130,7 @@ mod tests {
 
     fn extract(context: &HandlerContext) -> AppState<Repo> {
         let param_state = RepoParamState::init();
-        SystemParamState::get_param(&param_state, context)
+        SystemParamState::get_param(&param_state, &context.as_param_context())
     }
 
     #[test]
