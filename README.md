@@ -26,13 +26,14 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-### v2.7.2 - kcp-ovo 0.11.0 and spate-udp 0.1.2026121818 Upgrade
+### v2.8.0 - Event-Driven Reactor, Zero-Copy I/O & Code Slimming
 
-- Upgrades the optional `kcp-ovo` dependency from `=0.8.0` to `=0.11.0` (public API, trait implementations and the 28-byte KCP wire format remain 100% compatible; no new external dependencies) and the optional `spate-udp` dependency from `=0.1.2026121723` to `=0.1.2026121818` (fixes the bidirectional-FIN stream-quota leak and silent ACK for over-limit inbound streams, and validates `Connection::close` reasons against the new `MAX_CLOSE_REASON_LEN = 9195`). Rust **1.100.1**, `tokio = "=1.54.1"`, `bytes = "=1.12.2"`, default TCP/TLS behavior and the KCP/Spate adapter contracts are unchanged.
-- **Upstream changes**: kcp-ovo 0.9–0.11 add high-level diagnostics, sender handles and `close_session` (not adopted by this low-level adapter), optimize the core path and fix four end-of-batch boundary drops in 0.11.0. spate-udp 0.1.2026121809/1818 adjust internal write/in-flight quotas (512 KiB in-flight byte cap, 8-slot × 256 KiB write blocks, 1 MiB demux slab, 2-ACK DPLPMTUD warmup) and consolidate invalid `EndpointConfig::validate()` messages to `invalid endpoint configuration limit` (contract-test expectations updated). Native Spate limits are unchanged: plaintext/unauthenticated, no in-order receive flow control, unvalidated migration, non-disableable DPLPMTUD, approximate `SessionObserver`.
-- **Pre-release verification & Debian 13 `tc netem` re-validation**: OrbStack Debian 13 passed `fmt`, strict default/all-feature `clippy`, strict `rustdoc`, `cargo test --locked` (232 passed) and `cargo test --locked --all-features` (358 passed). The paired 132-run `tc netem` comparison (sampled at `29a4e28` + upgrade patch with `crate_version=2.7.1`; 17 incomplete `receive_timeout` runs retained) is archived in [v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json](docs/benchmark/v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json), [docs/kcp-v0.11.0-validation.md](docs/kcp-v0.11.0-validation.md) and [docs/spate-v0.1.2026121818-validation.md](docs/spate-v0.1.2026121818-validation.md): 115 valid / 17 invalid with 59 missing replies; Spate `loss30` 32-client 2,094.7 → 4,731.7 RPS (+125.9%, Spate/KCP 2.71× → 5.96×), `loss20` 32-client +36.9%, while the 1-client `weaknet_reorder_dup_loss5` point regressed (29.3 → 18.2 RPS, large round-to-round variance). The 21-combination feature matrix was not re-run for 0.1.2026121818.
+- **Event-Driven Reactor & Lock-Free Dispatch**: Replaces the 512-worker sleep-backoff polling pool with the event-driven `EventManager` dispatcher; converts `Activity` and `LastActive` heartbeats to lock-free atomics (`AtomicUsize` / `AtomicU64`), `ServerTasks` shutdown admission to 16 cache-line-aligned shards, and `RateLimiter` to lock-free `DashMap<IpAddr, VecDeque<Instant>>`. Adds an O(1) frozen flat route table (`0..256`), borrowed `ParamContext<'_>` with inline first-poll synchronous fast path, single-`Arc` `SessionHandle`, and in-place `socket2::SockRef` socket tuning.
+- **Full-Duplex `into_split` & Zero-Copy `Bytes` Pipeline**: Splits plain TCP streams via `TcpStream::into_split()` to remove `tokio::io::split`'s shared mutex; upgrades default receive reads to 16 KiB direct `BigBufReader::read_from` producing zero-copy `Bytes` slices throughout `InputBufVO` and `LynnUserSignal::SendResponse`; adds 8 KiB server response slab encoding and `write_coalesced` (64 KiB batch flushing when `write_timeout_secs == 0`) with batched Prometheus increments.
+- **Code Slimming & Compatibility**: Removes dead `validation/`, stub `message_codec.rs`, unused `ToLynnError`, production `input_dto_build`, and unused `anyhow`, and consolidates config builders / `LynnStream` / `METRICS` via macros (-14.6% default-feature production LOC). Retains **100% public API compatibility**, all doc-tests, Rust **1.100.1**, `tokio = "=1.54.1"`, `bytes = "=1.12.2"`, optional `kcp-ovo = "=0.11.0"`, and optional `spate-udp = "=0.1.2026121818"`.
+- **v2.8.0 Benchmark Highlights (Apple M1 Pro, macOS loopback, 2026-12-19)**: Model 2 (pipelined) reaches **719k / 719k / 962k / 371k resp/s** at 64–4096 clients (**3.76×–11.60×** over the archived `v2.0.0-rc.3` baseline on the same machine, with every 4096-client cell completing cleanly); Model 1 p99 tail latency drops to `3.968 ms` @256c and `14.766 ms` @1024c. See [docs/benchmark/v2.8.0-apple-m1-pro.json](docs/benchmark/v2.8.0-apple-m1-pro.json).
 
-Previous release notes: [v2.7.1 changelog](docs/update_logs/v2.7.1.md), [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
+Previous release notes: [v2.7.2 changelog](docs/update_logs/v2.7.2.md), [v2.7.1 changelog](docs/update_logs/v2.7.1.md), [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
 
 This release pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.11.0** and optional spate-udp **0.1.2026121818**.
 TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)). Existing
@@ -74,7 +75,7 @@ Lynn_tcp v2.0 is organized into three clean layers following the Onion Architect
 │   (Router / Handler / Model)        │
 ├─────────────────────────────────────┤
 │       Infrastructure Layer          │  ← Concrete implementations
-│   (TCP / Metrics / Validation)      │
+│   (TCP / Metrics / Limiter)         │
 └─────────────────────────────────────┘
 ```
 
@@ -128,7 +129,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.7.2"
+lynn_tcp = "=2.8.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -137,7 +138,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.2", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.8.0", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -146,7 +147,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.2", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.8.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -573,7 +574,7 @@ TLS is **disabled by default**. Enable the `tls` feature and attach certificates
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.2", features = ["tls"] }
+lynn_tcp = { version = "=2.8.0", features = ["tls"] }
 ```
 
 ```rust
@@ -853,8 +854,25 @@ git pull && cargo bench --bench benchmark -- --json docs/benchmark/v<version>-<m
 
 Before running, make sure the file-descriptor limit allows the highest concurrency level (`ulimit -n 65535`; the harness also auto-raises it up to the hard limit). Archive the JSON under `docs/benchmark/` named `v<version>-<machine>.json`, then update the results table in **both** READMEs in the same commit (see [AGENTS.md](AGENTS.md) §10.3).
 
+**Results — v2.8.0 — Apple M1 Pro (8 logical cores: 6 performance + 2 efficiency, 16 GB, macOS, loopback) — 2026.12.19**
+
+[raw JSON](docs/benchmark/v2.8.0-apple-m1-pro.json)
+
+| Model | Clients | Payload (B) | Throughput (resp/s) | Avg RTT (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
+|:------|--------:|------------:|--------------------:|-------------:|---------:|---------:|---------:|
+| 1 (ping-pong) | 64   | 128 | **87,438**  | 0.732  | 0.727  | 0.899  | 1.057   |
+| 1 (ping-pong) | 256  | 128 | **86,734**  | 2.952  | 2.928  | 3.323  | 3.968   |
+| 1 (ping-pong) | 1024 | 128 | **82,744**  | 12.375 | 12.247 | 13.634 | 14.766  |
+| 1 (ping-pong) | 4096 | 128 | **72,386**  | 56.654 | 51.254 | 73.634 | 276.204 |
+| 2 (pipelined) | 64   | 128 | **719,284** | —      | —      | —      | —       |
+| 2 (pipelined) | 256  | 128 | **719,478** | —      | —      | —      | —       |
+| 2 (pipelined) | 1024 | 128 | **961,845** | —      | —      | —      | —       |
+| 2 (pipelined) | 4096 | 128 | **370,679** | —      | —      | —      | —       |
+
+> 📊 Loopback single-machine measurements on the same Apple M1 Pro host as v2.0.0-rc.3 (3 s warmup + 10 s measured per cell). Model-2 reaches **961,845 resp/s** at 1024 clients (**6.70×** over v2.0.0-rc.3) and completes 4096 clients cleanly at **370,679 resp/s** (**11.60×** over v2.0.0-rc.3), while Model-1 p99 improves at 256 (`3.968 ms`) and 1024 (`14.766 ms`) clients.
+
 <details>
-<summary>Results — Apple M1 Pro (8 logical cores: 6 performance + 2 efficiency, 16 GB, macOS, loopback) — 2026.09.05</summary>
+<summary>Results — v2.0.0-rc.3 — Apple M1 Pro (8 logical cores: 6 performance + 2 efficiency, 16 GB, macOS, loopback) — 2026.09.05</summary>
 
 [raw JSON](docs/benchmark/v2.0.0-rc.3-apple-m1-pro.json)
 
@@ -874,7 +892,7 @@ Before running, make sure the file-descriptor limit allows the highest concurren
 </details>
 
 <details>
-<summary>Results — Debian 13, arm64 (2 cores / 2 GB, loopback) — 2026.09.05</summary>
+<summary>Results — v2.0.0-rc.3 — Debian 13, arm64 (2 cores / 2 GB, loopback) — 2026.09.05</summary>
 
 [raw JSON](docs/benchmark/v2.0.0-rc.3-arm64-2c2g-debian13.json)
 

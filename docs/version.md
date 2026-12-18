@@ -1,5 +1,32 @@
 # Version Note
 
+### v2.8.0
+
+#### v2.8.0
+
+Release notes dated 2026-12-19. This minor release delivers a full-stack performance overhaul and structural code slimming across event dispatch, lock-free TCP I/O, and zero-copy framing while keeping 100% public API compatibility, all doc-tests, and Rust **1.100.1** (`tokio =1.54.1`, `bytes =1.12.2`, `kcp-ovo =0.11.0`, `spate-udp =0.1.2026121818`) unchanged. See the [full changelog](update_logs/v2.8.0.md) and archived benchmark [v2.8.0-apple-m1-pro.json](benchmark/v2.8.0-apple-m1-pro.json).
+
+1.perf — event-driven reactor, sharded admission, and O(1) routing
+
+- Replace the 512-worker sleep-backoff polling pool and secondary `mpsc` relay with an event-driven `EventManager` dispatcher; configure accepted TCP sockets in place via `socket2::SockRef`.
+- Replace `Activity(watch::Sender<usize>)` and `accepting: RwLock<bool>` with lock-free `AtomicUsize + Notify` and 16 cache-line-aligned `AdmissionShard` slots; replace `last_communicate_time` `RwLock<SystemTime>` with `LastActive` (`Arc<AtomicU64>` monotonic ms) and `RateLimiter` `RwLock<HashMap>` with lock-free `DashMap<IpAddr, VecDeque<Instant>>`.
+- Add O(1) frozen flat route table (`0..256` boxed slice + fallback map), borrowed `ParamContext<'_>` with `Waker::noop()` inline initial poll and direct `self_tx.try_send` fast path for middleware-free routes, stack `DurationGuard(Instant)`, and single-`Arc` `SessionHandle`.
+
+2.perf — lock-free duplex TCP `into_split`, zero-copy `Bytes`, and writer batching
+
+- Split plain TCP streams via `TcpStream::into_split()` (`PlainReadHalf` / `PlainWriteHalf` on server, direct `into_split()` in client pumps) to remove `tokio::io::split`'s shared mutex while preserving socket-before-observer drop ordering.
+- Increase `DEFAULT_MAX_RECEIVE_BYTES_SIZE` to `16384` and switch both ends to `BigBufReader::read_from` direct `read_buf` with zero-copy `Bytes` (`split_to().freeze()` and large-buffer unpinning), passing `Bytes` through `InputBufVO` and `LynnUserSignal::SendResponse`; add `HandlerResult::encode_into` with 8 KiB server slab reuse and client scratch reuse.
+- Coalesce queued replies up to 64 KiB in `LynnUser` (`write_coalesced`) after writing the first frame synchronously when `write_timeout_secs == 0` (preserving `write_timeout_secs > 0` single-frame timeouts and backpressure channel semantics) and batch Prometheus counters per chunk/batch.
+
+3.refactor / fix — dead code removal, macro consolidation, and TLS test fix
+
+- Remove unused `src/infrastructure/validation/`, stub `src/infrastructure/protocol/message_codec.rs`, private `ToLynnError`, unused `anyhow` dependency, and production `input_dto_build`; macro-consolidate `LynnServerConfigBuilder`, `LynnClientConfigBuilder`, `LynnStream`, `LynnError` ctors, and `METRICS` registration, reducing default-feature non-test production code by 14.6% (`7,518 -> 6,421` lines).
+- Add missing `#[cfg(feature = "tls")] use tokio::io::AsyncReadExt;` in `src/application/client/client_write_tests.rs` so `--all-features --all-targets` lints and docs pass cleanly.
+
+4.benchmark — Apple M1 Pro loopback archive (2026-12-19)
+
+- Archived in [v2.8.0-apple-m1-pro.json](benchmark/v2.8.0-apple-m1-pro.json) (`64/256/1024/4096` clients, 128 B payload, 3 s warmup + 10 s window): Model 1 sustains `87,438 / 86,734 / 82,744 / 72,386 resp/s` (p99 `1.057 / 3.968 / 14.766 / 276.204 ms`); Model 2 reaches `719,284 / 719,478 / 961,845 / 370,679 resp/s` (`3.76×–11.60×` vs the archived `v2.0.0-rc.3` baseline on the same machine, with all 4096-client runs completing cleanly).
+
 ### v2.7.2
 
 #### v2.7.2

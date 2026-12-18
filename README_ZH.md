@@ -26,13 +26,14 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-### v2.7.2 - kcp-ovo 0.11.0 与 spate-udp 0.1.2026121818 升级
+### v2.8.0 - 事件驱动反应堆、全链路零拷贝 I/O 与代码精简
 
-- 将默认关闭的可选 `kcp-ovo` 依赖由 `=0.8.0` 升级至 `=0.11.0`（公开 API、Trait 实现与 28 字节 KCP 线格式 100% 兼容，无新增外部依赖），并将可选 `spate-udp` 由 `=0.1.2026121723` 升级至 `=0.1.2026121818`（修复双向 FIN 的流配额泄漏、超限入站流静默 ACK，并为 `Connection::close` 增加 `MAX_CLOSE_REASON_LEN = 9195` 的长度校验与发送结果反馈）。Rust **1.100.1**、`tokio = "=1.54.1"`、`bytes = "=1.12.2"`、默认 TCP/TLS 行为及 KCP/Spate 适配契约不变。
-- **上游变更**：kcp-ovo 0.9–0.11 新增高层诊断、发送句柄与 `close_session`（本项目底层适配不接入），优化核心路径并在 0.11.0 修复 4 处批处理末位边界丢弃。spate-udp 0.1.2026121809/1818 调整内部写入/在途配额（512 KiB 在途字节上限、8 槽 × 256 KiB 写块、1 MiB demux slab、2 ACK DPLPMTUD 预热），并把非法 `EndpointConfig::validate()` 文案合并为 `invalid endpoint configuration limit`（契约测试期望已同步）。Spate 原生边界不变：明文无认证、无按序接收流控、迁移无路径校验、DPLPMTUD 不可关闭、`SessionObserver` 仅近似观察。
-- **发布前验证与 Debian 13 `tc netem` 复测**：OrbStack Debian 13 通过 `fmt`、默认/全特性严格 `clippy`、严格 `rustdoc`、`cargo test --locked`（232 passed）与 `cargo test --locked --all-features`（358 passed）。132 轮配对 `tc netem` 复测（采样于 `29a4e28` + 升级补丁；`crate_version=2.7.1`，保留 17 轮 `receive_timeout` 不完整记录）存档于 [v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json](docs/benchmark/v2.7.1-arm64-tcp-kcp-spate-0.1.2026121818-study.json)、[docs/kcp-v0.11.0-validation.md](docs/kcp-v0.11.0-validation.md) 与 [docs/spate-v0.1.2026121818-validation.md](docs/spate-v0.1.2026121818-validation.md)：115 valid / 17 invalid，缺失 59；Spate `loss30` 32 并发 2,094.7 → 4,731.7 RPS（+125.9%，Spate/KCP 2.71× → 5.96×），`loss20` 32 并发 +36.9%，而 1 并发 `weaknet_reorder_dup_loss5` 点退化（29.3 → 18.2 RPS，轮间波动大）。0.1.2026121818 未重跑 21 个 feature 组合矩阵。
+- **事件驱动反应堆与无锁分发**：将 512 worker 退避轮询池替换为单一事件驱动 `EventManager` 调度；将 `Activity` 与会话心跳 `LastActive` 改造为无锁原子量（`AtomicUsize` / `AtomicU64`），`ServerTasks` 停机准入拆分为 16 分片 64 字节对齐槽位，`RateLimiter` 改造为分片无锁 `DashMap<IpAddr, VecDeque<Instant>>`。新增冻结后 O(1) 扁平路由表（`0..256`）、基于借用 `ParamContext<'_>` 的首轮同步快路径、单 `Arc` `SessionHandle` 与原位 `socket2::SockRef` 参数设置。
+- **全双工 `into_split` 与零拷贝 `Bytes` 管线**：明文 TCP 读写路径启用 `TcpStream::into_split()` 消除 `tokio::io::split` 共享互斥锁；默认单次接收上限提升至 16 KiB 并使用 `BigBufReader::read_from` 原位 `read_buf` 与零拷贝 `Bytes` 切片贯穿 `InputBufVO` 与 `SendResponse`；新增 8 KiB 服务端 slab 编码复用与零写超时 `write_coalesced` 64 KiB 批量写入合并及按批 Prometheus 累加。
+- **代码精简与兼容性**：移除未使用的 `validation/`、`message_codec.rs`、`ToLynnError`、`input_dto_build` 及无用依赖 `anyhow`，并用宏折叠配置构建器、`LynnStream` 与 `METRICS` 样板（默认 feature 非测试生产代码精简 **14.6%**）。保持 **100% 公开 API 兼容**、全部文档测试、Rust **1.100.1**、`tokio = "=1.54.1"`、`bytes = "=1.12.2"`、可选 `kcp-ovo = "=0.11.0"` 与可选 `spate-udp = "=0.1.2026121818"` 不变。
+- **v2.8.0 性能基准亮点（Apple M1 Pro，macOS 回环，2026-12-19）**：Model 2（流水线）64–4096 并发分别达到 **719k / 719k / 962k / 371k resp/s**（同机较 `v2.0.0-rc.3` 提升 **3.76×–11.60×** 且 4096 并发稳定完成）；Model 1 p99 尾延迟在 256 与 1024 并发降至 `3.968 ms` 与 `14.766 ms`。详情见 [docs/benchmark/v2.8.0-apple-m1-pro.json](docs/benchmark/v2.8.0-apple-m1-pro.json)。
 
-历史更新日志见 [v2.7.1 变更日志](docs/update_logs/v2.7.1.md)、[v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
+历史更新日志见 [v2.7.2 变更日志](docs/update_logs/v2.7.2.md)、[v2.7.1 变更日志](docs/update_logs/v2.7.1.md)、[v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
 
 本版本锁定 Rust **1.100.1**、Tokio/bytes **1.54.1/1.12.2**、可选 kcp-ovo **0.11.0** 与可选 spate-udp **0.1.2026121818**。
 TCP 保持默认，明文 KCP 仍不加密、不认证；Spate 是额外的显式启用明文 UDP 传输（详见 [Spate 配置与原生限制](docs/spate.md)）。现有 Handler 与合法帧格式继续支持。
@@ -73,7 +74,7 @@ Lynn_tcp v2.0 遵循洋葱架构，分为三个清晰层次：
 │   (Router / Handler / Model)        │
 ├─────────────────────────────────────┤
 │        基础设施层 (Infrastructure)    │  ← 具体实现
-│   (TCP / Metrics / Validation)      │
+│   (TCP / Metrics / Limiter)         │
 └─────────────────────────────────────┘
 ```
 
@@ -124,7 +125,7 @@ TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.7.2"
+lynn_tcp = "=2.8.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -133,7 +134,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.2", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.8.0", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -142,7 +143,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.2", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.8.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -533,7 +534,7 @@ TLS **默认关闭**。启用 `tls` feature 并配置证书即手动开启 —�
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.7.2", features = ["tls"] }
+lynn_tcp = { version = "=2.8.0", features = ["tls"] }
 ```
 
 ```rust
@@ -791,8 +792,25 @@ git pull && cargo bench --bench benchmark -- --json docs/benchmark/v<版本>-<�
 
 运行前确认文件描述符上限能满足最高并发档位（`ulimit -n 65535`；基准启动时也会自动提升至硬上限）。跑完后将 JSON 存档到 `docs/benchmark/`（命名 `v<版本>-<机型>.json`），并在**同一提交**中更新两份 README 的结果表（见 [AGENTS.md](AGENTS.md) §10.3）。
 
+**结果 — v2.8.0 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.12.19**
+
+[原始 JSON](docs/benchmark/v2.8.0-apple-m1-pro.json)
+
+| 模型 | 客户端 | 载荷 (B) | 吞吐 (resp/s) | 平均 RTT (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
+|:-----|-------:|---------:|--------------:|--------------:|---------:|---------:|---------:|
+| 1 (ping-pong) | 64   | 128 | **87,438**  | 0.732  | 0.727  | 0.899  | 1.057   |
+| 1 (ping-pong) | 256  | 128 | **86,734**  | 2.952  | 2.928  | 3.323  | 3.968   |
+| 1 (ping-pong) | 1024 | 128 | **82,744**  | 12.375 | 12.247 | 13.634 | 14.766  |
+| 1 (ping-pong) | 4096 | 128 | **72,386**  | 56.654 | 51.254 | 73.634 | 276.204 |
+| 2 (流水线)    | 64   | 128 | **719,284** | —      | —      | —      | —       |
+| 2 (流水线)    | 256  | 128 | **719,478** | —      | —      | —      | —       |
+| 2 (流水线)    | 1024 | 128 | **961,845** | —      | —      | —      | —       |
+| 2 (流水线)    | 4096 | 128 | **370,679** | —      | —      | —      | —       |
+
+> 📊 以上为同台 Apple M1 Pro 上的回环单机实测数据（每格 3s 预热 + 10s 测量）。Model-2 在 1024 并发达到 **961,845 resp/s**（较 v2.0.0-rc.3 提升 **6.70×**），且 4096 并发以 **370,679 resp/s** 稳定跑完（较 v2.0.0-rc.3 提升 **11.60×**）；Model-1 在 256 与 1024 并发下 p99 尾延迟分别降至 `3.968 ms` 与 `14.766 ms`。
+
 <details>
-<summary>结果 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.09.05</summary>
+<summary>结果 — v2.0.0-rc.3 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.09.05</summary>
 
 [原始 JSON](docs/benchmark/v2.0.0-rc.3-apple-m1-pro.json)
 
@@ -812,7 +830,7 @@ git pull && cargo bench --bench benchmark -- --json docs/benchmark/v<版本>-<�
 </details>
 
 <details>
-<summary>结果 — Debian 13，arm64（2 核 / 2 GB）、回环 — 2026.09.05</summary>
+<summary>结果 — v2.0.0-rc.3 — Debian 13，arm64（2 核 / 2 GB）、回环 — 2026.09.05</summary>
 
 [原始 JSON](docs/benchmark/v2.0.0-rc.3-arm64-2c2g-debian13.json)
 
