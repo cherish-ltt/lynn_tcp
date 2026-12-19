@@ -10,7 +10,7 @@ fn code_only(source: &str) -> String {
 }
 
 #[test]
-fn both_readme_tls_client_examples_match_compiled_configuration() {
+fn doc_tls_client_example_matches_compiled_configuration() {
     macro_rules! compiled_example {
         ($name:ident; $($code:tt)*) => {{
             $($code)*
@@ -32,16 +32,12 @@ fn both_readme_tls_client_examples_match_compiled_configuration() {
         })
     })()
     .unwrap();
-    for readme in [
-        include_str!("../README.md"),
-        include_str!("../README_ZH.md"),
-    ] {
-        let snippet = readme
-            .split("```rust\n")
-            .filter_map(|block| block.split_once("```"))
-            .map(|(code, _)| code)
-            .find(|code| code.contains("use lynn_tcp::{lynn_client::*, lynn_tls::*};"))
-            .expect("README must contain the TLS client example");
-        assert_eq!(code_only(snippet), code_only(compiled));
-    }
+    let doc = include_str!("../docs/tls.md");
+    let snippet = doc
+        .split("```rust\n")
+        .filter_map(|block| block.split_once("```"))
+        .map(|(code, _)| code)
+        .find(|code| code.contains("use lynn_tcp::{lynn_client::*, lynn_tls::*};"))
+        .expect("docs/tls.md must contain the TLS client example");
+    assert_eq!(code_only(snippet), code_only(compiled));
 }

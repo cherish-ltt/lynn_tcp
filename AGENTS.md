@@ -268,15 +268,17 @@ msrv = "1.100.1"
 - **同时更新**：`docs/version.md` 按既有格式追加该版本的英文摘要（置顶新增小节）。
 - **tag 触发发布**：推送形如 `vX.Y.Z` 或 `vX.Y.Z-release` 的 tag 时，GitHub Actions 会自动读取该文件内容发布到 GitHub Release（见 10.4），因此日志文件必须先于（或随同）tag 合入 `main`。
 
-### 10.2 README.md 与 README_ZH.md 同步更新
+### 10.2 README.md 与 README_EN.md 同步更新
 
-本项目维护英文 `README.md` 与中文 `README_ZH.md` 两份说明文档，**内容必须保持同步**：
+本项目维护中文主文档 `README.md` 与英文版 `README_EN.md`，**结构必须保持同步**；详细内容统一以中文维护在 `docs/` 专题文档中：
 
-- 任一文件发生结构性变更（新增/删除章节、配置表、示例、徽章、链接、许可证等）时，另一个文件必须同步同等变更，仅语言不同。
-- 两份文档顶部的语言互跳链接必须保留且指向正确。
-- 版本号、Rust 版本、feature 表、配置表等事实性内容不允许两份文档出现不一致。
-- TLS 客户端示例须通过启用 `tls` 的编译与双语片段一致性回归，不得为错误示例改变 builder 返回语义。
-- 纯文档提交使用 `docs:` 类型，例如：`docs: 同步更新 README 与 README_ZH 的贡献指南`。
+- 主 README 仅保留 logo/徽章/简介/特点、精简快速开始（依赖与最小服务端/客户端示例）、示例表、文档导航、开源协议与贡献指南；其余详细章节迁移到 `docs/` 并从主 README 链接，不删除内容。
+- 任一文件发生结构性变更（新增/删除章节、示例表、徽章、文档导航、许可证等）时，另一个文件必须同步同等变更，仅语言不同。
+- 两份文档顶部的语言互跳链接必须保留且指向正确（`README.md` 简体中文、`README_EN.md` 英文）；英文版专题链接指向同一批中文 `docs/*.md`，不维护英文文档副本。
+- 版本号、Rust 版本、feature 表等事实性内容不允许两份 README 或 `docs/` 专题文档出现不一致。
+- `docs/` 下被主 README 链接的专题文档统一采用固定模板：`# 标题` → `## 概述` → `## 配置与用法` → `## 行为与边界` → `## 示例与验证` → `## 相关文档`；历史 `docs/update_logs/`、性能与验证存档不改写。
+- TLS、KCP+TLS、Spate、Spate+TLS 配置片段须通过启用对应 feature 的编译与文档片段一致性回归（`tests/readme_*_config.rs` 读取对应 `docs/*.md`），不得为错误示例改变 builder 返回语义。
+- 纯文档提交使用 `docs:` 类型，例如：`docs: 同步更新 README 与 README_EN 的贡献指南`。
 
 ### 10.3 文档与资源目录结构（docs/）
 
@@ -286,6 +288,16 @@ msrv = "1.100.1"
 docs/
 ├── update_logs/        # 每个版本的中文更新日志（vX.Y.Z.md）
 ├── version.md          # 全版本英文历史记录
+├── quickstart.md       # 快速开始：依赖配置与最小可运行示例
+├── configuration.md    # 特性表、Server/Client Builder 配置、超时与重连边界
+├── architecture.md     # 洋葱架构、服务端生命周期、流程图与规划
+├── tls.md              # TLS 1.3 传输加密配置与安全边界
+├── state.md            # 全局状态（依赖注入）与 SeaORM 支持
+├── background-broadcast.md # 后台广播 API 与交付边界
+├── client-reconnect.md # 客户端断线自动重连与连接状态订阅
+├── protocol-errors.md  # 协议解析、帧标记与长度边界
+├── benchmarks.md       # 基准测试模型、复现方式与结果存档
+├── faq.md              # 常见问题
 ├── kcp.md              # KCP 配置、迁移、建议场景与验证契约
 ├── kcp-tls.md          # TLS-over-KCP 配置、迁移、认证和资源边界
 ├── kcp-tls-performance.md # KCP/TCP+TLS/KCP+TLS 独立进程性能对照
@@ -316,9 +328,9 @@ docs/
 **基准测试（benches/）**：
 
 - 标准化基准由 `benches/benchmark.rs`（压测客户端，harness=false）与 `src/bin/bench_echo_server.rs`（独立进程 echo server）组成，`cargo bench --bench benchmark` 运行。
-- server 必须以**独立进程**运行（与真实部署一致），每格（cell）使用全新 server 进程；流量模型、并发梯度、预热/测量窗口见 README「Benchmarks」章节。
+- server 必须以**独立进程**运行（与真实部署一致），每格（cell）使用全新 server 进程；流量模型、并发梯度、预热/测量窗口见 `docs/benchmarks.md`。
 - 基准运行时默认禁止初始化日志订阅者（日志会经 stdout 全局锁串行化并污染测量），调试用 `LYNN_BENCH_LOGS=1`。
-- 结果 JSON 存档至 `docs/benchmark/`，命名 `v<版本>-<机型>.json`；README 结果表更新时必须与 JSON 同步提交。
+- 结果 JSON 存档至 `docs/benchmark/`，命名 `v<版本>-<机型>.json`；`docs/benchmarks.md` 结果表更新时必须与 JSON 同步提交。
 
 ### 10.4 GitHub Release 自动发布流程
 
@@ -581,3 +593,11 @@ docs/
 - 同步新增 `docs/update_logs/v2.9.0.md`，更新 `docs/version.md`、双语 README（v2.9.0 亮点与 `=2.9.0` 依赖片段，v2.8.0 基准存档与历史日志链接保留）、`METRICS.md`、`docs/spate.md`、`docs/kcp.md` 与 `AGENTS.md`。
 - 本版本不包含独立进程性能对照，不新增或改写 benchmark 存档，不声明相对 TCP+TLS / KCP+TLS 的性能结论。
 - 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.9.0` tag 触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。
+
+### 10.37 README 精简拆分与 docs 统一格式
+
+- `README.md` 改为中文精简主入口，新增英文版 `README_EN.md`，删除 `README_ZH.md`；两份 README 保留相同 UI 样式（HTML logo/徽章块）、简介、特点、精简快速开始、示例表、文档导航、开源协议与贡献指南，v2.9.0 版本亮点压缩为单行链接。
+- 详细章节按主题迁移至 `docs/`：`quickstart.md`、`configuration.md`、`architecture.md`、`tls.md`、`state.md`、`background-broadcast.md`、`client-reconnect.md`、`protocol-errors.md`、`benchmarks.md`、`faq.md`；复用既有 `kcp.md`、`kcp-tls.md`、`spate.md`、`spate-tls.md`、`middleware.md`、`graceful-shutdown.md`、`session-handles.md`。
+- 被主 README 链接的专题文档统一为固定中文模板（标题/概述/配置与用法/行为与边界/示例与验证/相关文档）；`METRICS.md` 保持根目录路径并按模板整理，避免历史链接与文档相对引用断裂；`docs/update_logs/`、`docs/version.md` 与性能/验证存档不改写。
+- `tests/readme_tls_config.rs`、`readme_kcp_tls_config.rs`、`readme_spate_config.rs`、`readme_spate_tls_config.rs` 改为读取对应 `docs/*.md` 的配置片段并保持编译一致性断言；英文 README 专题链接指向同一批中文 docs。
+- 文档导航与 `AGENTS.md` §10.2/§10.3 同步更新；后续新增专题文档须遵循统一模板并登记到 §10.3。
