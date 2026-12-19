@@ -1,8 +1,12 @@
 # Spate UDP 传输（feature `spate`）
 
+## 概述
+
 `spate` 是默认关闭的纯 Spate UDP 传输适配，基于精确锁定的 `spate-udp =0.1.2026121818`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。纯 Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 
-## 特性与运行互斥
+## 配置与用法
+
+### 特性与运行互斥
 
 feature 只决定可编译能力，builder 决定运行时传输；单实例只监听一种传输。
 
@@ -26,7 +30,7 @@ lynn_tcp = { version = "=2.9.0", features = ["spate"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
-## 双端配置
+### 双端配置
 
 配置类型从 `lynn_tcp::lynn_spate` 导入：`SpateConfig` 与底层配置重导出 `SpateOptions`（即 `spate_udp::EndpointConfig`）。两端必须同时配置 Spate，且都使用本适配：
 
@@ -47,7 +51,7 @@ let client = LynnClientConfigBuilder::new()
     .build();
 ```
 
-可运行的双端 echo 见 [spate_echo](../examples/spate_echo.rs)，加密版本见 [spate_tls_echo](../examples/spate_tls_echo.rs)（需 `spate-tls`）；双语文档片段由 `tests/readme_spate_config.rs` 与 `tests/readme_spate_tls_config.rs` 编译并校验一致。
+可运行的双端 echo 见 [spate_echo](../examples/spate_echo.rs)，加密版本见 [spate_tls_echo](../examples/spate_tls_echo.rs)（需 `spate-tls`）；配置文档片段由 `tests/readme_spate_config.rs` 与 `tests/readme_spate_tls_config.rs` 编译并校验一致。
 
 `SpateConfig` 包含公开字段 `endpoint: spate_udp::EndpointConfig` 与 `flush_timeout: Option<Duration>`。`SpateConfig::default()` 在 `spate-udp` 默认值上覆盖以下项：
 
@@ -82,7 +86,16 @@ let _ = SpateOptions::default();
 
 两端必须使用相同协议标记与帧格式；Spate 不改变 Lynn 的帧边界、10 MiB body 上限（业务 payload 最大 10 MiB - 5）或路由语义。
 
-## 服务端准入、握手与资源边界
+### 迁移与适用场景
+
+- 从 TCP 迁移：启用 `spate`，双端加 `.with_spate(SpateConfig::default())`，确保地址允许 UDP 且双端都支持；业务 Handler、帧标记、路由、状态、中间件、广播与排空 API 不变。
+- 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。
+- 需要加密/认证：保持 Spate 传输可双端启用 `spate-tls` 并同时配置 `with_spate` 与 `with_tls`（见 [Spate + TLS 1.3](spate-tls.md)）；不启用 `spate-tls` 时 `with_spate` 与 `with_tls` 混用仍会被拒绝。也可继续使用既有 TCP+TLS 或 `kcp-tls`。
+- 适用场景：可信内网、回环、实验/受控 UDP 链路的吞吐或行为验证；不建议作为公网敏感业务传输。Spate 的性能、丢包行为和长期稳定性需在目标环境实测后评估，不应仅凭回环或单一仿真结果推广。
+
+## 行为与边界
+
+### 服务端准入、握手与资源边界
 
 - `SpateListener::bind` 校验 `SpateConfig` 后绑定 UDP 地址；`startup_handle()` 返回的实际地址来自该 UDP socket（IPv4/IPv6 均可）。绑定失败通过 `start()` 返回原始 `LynnError::Io`，不会只记录日志后假装成功。
 - 服务端配置了 `server_max_connections = Some(max)` 时，`EndpointConfig::max_connections` 取 `min(配置值, max.max(1))`。`None`（不限制）时保留上游 `max_connections`（默认 10,000），因此 Spate 的实际连接上限仍受该字段约束，不会真正无限；需要更高上限时通过 `SpateOptions` 调整，并同时受框架连接配额与每 IP/速率限制约束。
@@ -91,7 +104,7 @@ let _ = SpateOptions::default();
 - 客户端每次连接绑定与目标地址族匹配的临时 UDP socket（`0.0.0.0:0` 或 `[::]:0`），用 `RandomState` 对本地端口做哈希得到非零 CID，调用 `Endpoint::connect`、`open_stream(1)`，写入 HELLO 并 flush，再读取并校验服务端回显 HELLO。`spate-tls` 模式还须完成 TLS 1.3 握手并读取加密确认，才进入 `Connected`。整个绑定、建连、HELLO、TLS 与确认受客户端 `with_connect_timeout_secs`（默认 3 秒）同一总期限约束；失败沿用现有重试/`ConnectionState` 语义。
 - 每个客户端连接持有自己的 `Endpoint`，随 `SpateStream` 释放；克隆业务 sender 不延长连接生命周期。释放客户端会中止连接任务与上游 `ConnectionActor`（异步取消）。
 
-## 流适配、刷新与关闭
+### 流适配、刷新与关闭
 
 `SpateStream` 实现 `AsyncRead + AsyncWrite`，并补齐上游 `Stream` 缺失的刷新/关闭确认：
 
@@ -103,7 +116,7 @@ let _ = SpateOptions::default();
 - 上游 0.1.2026121818 为 `Connection::close` 增加 `MAX_CLOSE_REASON_LEN = 9195`（`spate_udp::protocol` 公开常量）：超长 reason 返回 `InvalidInput` 且连接保持可用，发送错误向调用方传播，已关闭连接重复调用仍幂等 `Ok`；适配仍不使用该调用。同版修复先收对端 FIN 后发本端 FIN 的 `max_concurrent_streams` 配额泄漏和超限入站流静默 ACK；适配仍只使用 `stream_id = 1`，不依赖配额复用。
 - `SessionObserver` 的 Spate completion 来自 `SpateStream` 内部的 watch sender，在两个拆分半部实际析构后关闭；它只是 wrapper 释放的近似观察，**不能**证明上游 `ConnectionActor` 任务已经退出、对端已收到 FIN/ACK 或业务已完成。`spate-udp 0.1.2026121818` 没有公开 `wait_closed` 一类 API，适配层不伪造该保证。
 
-## 原生限制与安全边界
+### 原生限制与安全边界
 
 以下限制来自 `spate-udp 0.1.2026121818` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
 
@@ -116,13 +129,15 @@ let _ = SpateOptions::default();
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入并完成刷新后增加。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
 8. **互通与上游版本。** 双端必须都使用本适配及相同模式；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.1.2026121818`（其 MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；后续上游升级仍需重新核对 API 与上述限制，升级对照见 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。
 
-## 启动、排空与关闭
+### 启动、排空与关闭
 
 - `startup_handle()` 的成功只表示监听绑定、配置校验与 worker 初始化完成，不代表已有客户端完成 HELLO 或持续健康；真实地址来自 UDP socket。绑定失败、配置错误和端口占用通过 `start()` 返回原错误。
 - `start_with_shutdown(signal, grace)` 观察到信号后停止准入：Spate listener 保持 endpoint 存活但丢弃新连接，不进入 Handler 或在线表；已接受请求继续完成响应与入队，随后 writer 执行 `shutdown`（FIN + `flush_timeout` ACK 等待）。总宽限期限由 `start_with_shutdown` 统一约束，超时返回 `TimedOut` 并协作取消；缺失 FIN ACK 的回归覆盖总期限。Drop/abort 仍是立即强制取消，不承诺排空。
 - 后台广播与 `SessionHandle` 定向推送继续使用现有准入边界、弱引用、长度校验与实例帧标记；Spate 下入队仍不代表交付，释放 owner 后句柄/广播不保活连接或 AppState。
 
-## 示例、基准与验证入口
+## 示例与验证
+
+### 示例、基准与验证入口
 
 ```sh
 cargo run --example spate_echo --features spate
@@ -144,10 +159,15 @@ LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --m
 - `src/infrastructure/spate/tests.rs`：默认与校验、真实 flush ACK、不可达 `flush_timeout`、shutdown FIN ACK、HELLO 拒收/超时、握手信号量与许可释放。
 - 既有 `server_readiness`、`background_broadcast`、`session_handles`、`middleware_transport` 的 Spate 分支回归。
 
-## 迁移与适用场景
+## 相关文档
 
-- 从 TCP 迁移：启用 `spate`，双端加 `.with_spate(SpateConfig::default())`，确保地址允许 UDP 且双端都支持；业务 Handler、帧标记、路由、状态、中间件、广播与排空 API 不变。
-- 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。
-- 需要加密/认证：保持 Spate 传输可双端启用 `spate-tls` 并同时配置 `with_spate` 与 `with_tls`（见 [Spate + TLS 1.3](spate-tls.md)）；不启用 `spate-tls` 时 `with_spate` 与 `with_tls` 混用仍会被拒绝。也可继续使用既有 TCP+TLS 或 `kcp-tls`。
-- 适用场景：可信内网、回环、实验/受控 UDP 链路的吞吐或行为验证；不建议作为公网敏感业务传输。Spate 的性能、丢包行为和长期稳定性需在目标环境实测后评估，不应仅凭回环或单一仿真结果推广。
-- 相关文档：TCP/TLS 与通用配置见 [README.md](../README.md) / [README_ZH.md](../README_ZH.md)，KCP 见 [kcp.md](kcp.md)，KCP+TLS 见 [kcp-tls.md](kcp-tls.md)，Spate+TLS 见 [spate-tls.md](spate-tls.md)，0.1.0 性能对照见 [spate-performance.md](spate-performance.md)，0.1.2026121723 升级验证见 [spate-v0.1.2026121723-validation.md](spate-v0.1.2026121723-validation.md)，0.1.2026121818 升级验证见 [spate-v0.1.2026121818-validation.md](spate-v0.1.2026121818-validation.md)，限时排空见 [graceful-shutdown.md](graceful-shutdown.md)，原会话见 [session-handles.md](session-handles.md)。
+- [Spate UDP + TLS 1.3](spate-tls.md)
+- [KCP 配置、迁移与场景指南](kcp.md)
+- [KCP + TLS 1.3](kcp-tls.md)
+- [特性与配置](configuration.md)
+- [服务端限时排空](graceful-shutdown.md)
+- [原会话定向发送与关闭观察](session-handles.md)
+- [Spate 性能对照](spate-performance.md)
+- [0.1.2026121723 升级验证](spate-v0.1.2026121723-validation.md)
+- [0.1.2026121818 升级验证](spate-v0.1.2026121818-validation.md)
+- [README.md](../README.md) / [README_EN.md](../README_EN.md)

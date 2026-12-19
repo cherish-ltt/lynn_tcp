@@ -1,10 +1,14 @@
 # KCP + TLS 1.3 配置与边界
 
+## 概述
+
 `kcp-tls` 在本项目可靠、有序的 KCP 字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 kcp-ovo 0.11.0、tokio-rustls 0.26.5 和 rustls 0.23.45，不引入新的密码库。
 
 该模式适合已根据目标网络实测选择 KCP，同时需要业务内容保护和证书身份校验的应用。没有 UDP 需求时仍可使用 TCP+TLS。TLS-over-KCP 不认证外层 KCP 控制报文，不是完整的安全 UDP 协议，也不提供抗 DoS 或业务交付保证。
 
-## 兼容矩阵
+## 配置与用法
+
+### 兼容矩阵
 
 feature 只决定可编译能力，builder 决定运行时传输；单实例只监听所选传输。
 
@@ -20,9 +24,29 @@ feature 只决定可编译能力，builder 决定运行时传输；单实例只�
 
 `kcp-tls` 默认关闭，启用它会同时启用 `kcp`、`tls`。独立角色应使用 `default-features = false` 和 `features = ["client", "kcp-tls"]` 或 `["server", "kcp-tls"]`。双端必须使用本适配和同一种模式；不兼容标准 KCP、上游高层 Stream/Listener 或旧明文对端，没有模式自动探测或降级。
 
-## 双端配置与迁移
+### 双端配置与迁移
 
-可编译的双端配置示例在 [英文 README](../README.md#kcp--tls-13-feature-kcp-tls) 和 [中文 README](../README_ZH.md#kcp--tls-13feature-kcp-tls)，由 `readme_kcp_tls_config` 回归保证一致。
+可编译的双端配置示例如下，由 `tests/readme_kcp_tls_config.rs` 回归保证与本页片段一致；证书文件在双端启动时加载：
+
+```rust
+use lynn_tcp::{
+    lynn_client::LynnClientConfigBuilder,
+    lynn_kcp::KcpConfig,
+    lynn_server::LynnServerConfigBuilder,
+    lynn_tls::{TlsClientConfigBuilder, TlsServerConfig},
+};
+
+let server = LynnServerConfigBuilder::new()
+    .with_addr("127.0.0.1:9177")?
+    .with_kcp(KcpConfig::default())
+    .with_tls(TlsServerConfig::new("server.pem", "server.key"))
+    .build();
+let client = LynnClientConfigBuilder::new()
+    .with_server_addr("127.0.0.1:9177")?
+    .with_kcp(KcpConfig::default())
+    .with_tls(TlsClientConfigBuilder::new().with_ca_cert_path("ca.pem").build())
+    .build();
+```
 
 1. 两端启用 `kcp-tls`，保留原 `with_kcp(KcpConfig)`、帧标记、路由和状态注册。
 2. 服务端同时添加 `with_tls(TlsServerConfig::new("server.pem", "server.key"))`，使用有效 PEM 证书链和对应私钥。
@@ -33,7 +57,7 @@ feature 只决定可编译能力，builder 决定运行时传输；单实例只�
 
 安全模式拒绝 `danger_accept_invalid_certs=true`；既有 TCP+TLS 的开发专用开关不变。密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
 
-## 认证、期限与资源所有权
+### 认证、期限与资源所有权
 
 客户端的一次尝试依次完成 KCP HELLO、TLS 1.3 握手、读取加密的固定服务端确认。TLS 1.3 客户端自身握手完成时，服务端仍可能拒绝其最终 mTLS 身份，所以只有收到服务端认证确认后才允许报告 Connected。确认内容不是业务帧，不进入 Handler 或业务字节指标。
 
@@ -45,7 +69,9 @@ feature 只决定可编译能力，builder 决定运行时传输；单实例只�
 
 `startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。UDP 不能立即发现远端 Drop，存活会话还受 KCP idle、框架读写/心跳期限约束；配置应覆盖预期网络延迟和调度停顿。
 
-## 数据预算、刷新与关闭
+## 行为与边界
+
+### 数据预算、刷新与关闭
 
 TLS 记录位于 KCP 字节流之上，可跨多个 DATA 消息和 UDP 包，不把整条 TLS record 直接当作 UDP 数据报。应用 body 上限保持 10 MiB（payload 最大 10 MiB - 5），UDP/KCP 数据报保持最多 1400 字节。
 
@@ -68,13 +94,15 @@ TLS 记录位于 KCP 字节流之上，可跨多个 DATA 消息和 UDP 包，不
 
 自动网络指标统计 TLS 解密后的 Lynn 框架明文字节（含帧头尾），不包含认证确认、TLS/KCP/UDP 头、握手或重传；发送帧计数仍在完整刷新后增加。收到应用回复与远端完成 ACK flush 是不同事件。
 
-## 安全覆盖与剩余边界
+### 安全覆盖与剩余边界
 
 TLS 校验业务记录完整性、身份和连接内记录序列；篡改密文或把旧连接的应用记录重放到新连接不能生成已认证业务内容。抓包搜索不含明文只能辅助检查，不能替代 TLS 协议、证书和负面测试。
 
 IP/端口、包长/时序、conv、KCP 头/ACK/HELLO/DATA/EOF 控制类型仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记与随机 conv 不承担认证。没有 cookie、防源地址伪造、抗放大、拥塞公平性或公网可用性承诺；如果要求认证整个数据报，需要另行评估 DTLS 等方案。
 
-## 验证入口
+## 示例与验证
+
+### 验证入口
 
 ```sh
 cargo test --locked --features kcp-tls --test kcp_tls_transport --test readme_kcp_tls_config
@@ -86,6 +114,17 @@ cargo check --locked --no-default-features --features server,kcp-tls --all-targe
 
 回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝、TLS 1.3/full handshake、密文篡改与跨连接重放、慢读背压、close_notify/异常截断及丢包/重复/乱序/延迟代理。客户端状态回归覆盖加密确认、真实服务重启、代次递增、重试耗尽与 owner 释放；会话回归覆盖 mTLS 私发隔离、正常关闭及 owner 取消，并独立验证观察器等待 KCP driver。CI 保留不启用安全组合的拒绝分支，并分别构建默认、全 feature 和独立角色。
 
-独立进程的明文 KCP、TCP+TLS 和 KCP+TLS 同条件对照见 [性能报告](kcp-tls-performance.md)，以其中的实际命令、二进制哈希、原始数据和失败轮次为准。
+[独立进程性能对照](kcp-tls-performance.md) 记录三种传输的建连、分配、CPU
+和 RSS，并保留失败轮次。本机完整复测的 18 格请求与响应各 1,622,486 条，计数一致；
+回环和短窗口结果不能作为公网性能结论。以其中的实际命令、二进制哈希、原始数据和失败轮次为准。
 
 这些回归与回环进程比较不能证明公网、Windows、长期压力或抗 DoS 能力。历史 KCP 性能数据仍属于原来的依赖、二进制和线路模式，不能作为 KCP+TLS 性能结果复用。
+
+## 相关文档
+
+- [KCP 配置、迁移与场景指南](kcp.md)
+- [TLS 1.3 传输加密](tls.md)
+- [原会话定向发送与关闭观察](session-handles.md)
+- [服务端限时排空](graceful-shutdown.md)
+- [KCP/TCP+TLS/KCP+TLS 独立进程对照](kcp-tls-performance.md)
+- [README.md](../README.md) / [README_EN.md](../README_EN.md)

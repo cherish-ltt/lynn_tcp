@@ -1,10 +1,14 @@
 # 服务端限时排空
 
+## 概述
+
 `server.start_with_shutdown(signal, grace).await` 接受应用提供的关闭 future 和一个总期限，
 返回 `lynn_tcp::Result<ShutdownOutcome>`。操作系统信号、容器通知及应用停机策略由应用管理。
 初始化成功后才观察关闭信号；配置、监听绑定及 TLS 初始化错误保持原类型返回。
 
-## 准入和关闭顺序
+## 配置与用法
+
+### 准入和关闭顺序
 
 1. 框架观察到信号时开始计算一次总期限，并关闭准入。新 TCP 接入、待决 TLS 握手、新 KCP
    会话、入站业务请求、后台广播及 SessionHandle 定向推送均不再接收。已完成握手但尚未注册的连接也不能越过边界。
@@ -25,7 +29,7 @@
 使用同一边界。已经成功入队的响应会在队列封闭后继续写出。错误帧、心跳驱逐和传输错误保持
 原有终止行为；它们不会被排空流程恢复，也不能保证发往已关闭目标的回复。
 
-## 结果与期限
+### 结果与期限
 
 | 结果 | 含义 |
 |------|------|
@@ -38,13 +42,21 @@ Handler、发送队列背压、逐帧写入/flush、TLS 关闭、KCP ACK 及任�
 不会因数据进展或进入下一阶段重置。`Duration::ZERO` 明确请求强制取消并返回 `TimedOut`。
 更短的现有单次 I/O 超时仍生效，发生在排空期间的错误返回 `Incomplete`。
 
+## 行为与边界
+
 Tokio 仅支持协作式取消。期限到达会立即发起取消，等待任务释放可能有调度延迟；永不让出执行权
 的同步 Handler 或阻塞析构无法被 API 抢占。应用仍应避免在异步任务中同步阻塞。
 
 `Drained` 不是业务交付确认。TCP/TLS 写出不代表对端已处理；KCP ACK 只表示传输层收到。
 副作用不会回滚，超时不会自动重试可能已经部分写出的帧。
 
-## 运行示例
+`start()`、Drop、取消 `start()` 或取消 `start_with_shutdown()` future 保留立即取消语义，
+这些路径不承诺排空。后台广播和定向推送的入队结果也不保证交付；排空边界后调用广播明确返回
+错误，合法长度的 `SessionHandle::try_send` 返回 `Closed`，两者都不能越过停止准入边界。
+
+## 示例与验证
+
+运行示例：
 
 ```sh
 cargo run --example graceful_shutdown --no-default-features --features server
@@ -53,11 +65,7 @@ cargo run --example graceful_shutdown --no-default-features --features server
 示例使用实际绑定的临时 loopback 地址、自带 TCP 客户端和有界退出：等 Handler 已接收请求后
 发关闭信号，再释放 Handler，校验完整回复及 EOF，最后检查 `Drained`。
 
-`start()`、Drop、取消 `start()` 或取消 `start_with_shutdown()` future 保留立即取消语义，
-这些路径不承诺排空。后台广播和定向推送的入队结果也不保证交付；排空边界后调用广播明确返回
-错误，合法长度的 `SessionHandle::try_send` 返回 `Closed`，两者都不能越过停止准入边界。
-
-## 回归覆盖
+回归覆盖：
 
 `tests/server_draining.rs` 验证接收边界、跨连接响应、中间件返回阶段、EOF、零期限、启动错误、
 超时及 future 取消。`tests/server_draining_tls.rs` 使用真实 TLS 校验证书、完整响应、
@@ -74,3 +82,12 @@ EOF 等待队列容量后进入 draining 时仍须经过全局屏障，期间队
 `src/infrastructure/kcp/tls_draining_tests.rs` 使用真实 mTLS 校验停机前已入队的定向推送、广播和
 响应，观察干净 TLS EOF 和 `Drained`；阻断客户端到服务端的 UDP（包含 ACK）时，即使客户端已读到响应，仍须返回
 `TimedOut`。待决认证取消另在 owner 保持存活时验证 driver 与连接许可回收。
+
+## 相关文档
+
+- [架构与生命周期](architecture.md)
+- [原会话定向发送与关闭观察](session-handles.md)
+- [后台广播](background-broadcast.md)
+- [KCP + TLS 1.3](kcp-tls.md)
+- [Spate UDP + TLS 1.3](spate-tls.md)
+- [README.md](../README.md) / [README_EN.md](../README_EN.md)

@@ -1,10 +1,15 @@
 # Lynn TCP 监控指南
 
+## 概述
+
 本指南介绍如何使用 Prometheus + Grafana 监控 Lynn TCP 框架。
 
-## 快速开始
+## 配置与用法
 
-### 1. 启用 Metrics 功能
+### 启用与运行
+
+
+#### 1. 启用 Metrics 功能
 
 在 `Cargo.toml` 中启用 `metrics` feature：
 
@@ -13,7 +18,7 @@
 lynn_tcp = { version = "=2.9.0", default-features = false, features = ["server", "metrics"] }
 ```
 
-### 2. 运行示例
+#### 2. 运行示例
 
 ```bash
 cargo run --example metrics_example --features metrics
@@ -21,7 +26,7 @@ cargo run --example metrics_example --features metrics
 
 示例会在 `http://localhost:9091/metrics` 暴露 Prometheus 指标。
 
-### 3. 配置 Prometheus
+#### 3. 配置 Prometheus
 
 1. 下载 Prometheus：
 ```bash
@@ -38,7 +43,7 @@ cp /path/to/lynn_tcp/docs/monitoring/prometheus/prometheus.yml .
 
 3. 访问 Prometheus UI：http://localhost:9090
 
-### 4. 配置 Grafana
+#### 4. 配置 Grafana
 
 1. 下载并启动 Grafana：
 ```bash
@@ -65,9 +70,10 @@ sudo systemctl start grafana-server
    - 选择 Prometheus 数据源
    - 点击 "Import"
 
-## 可用指标
+### 可用指标
 
-### 连接指标
+
+#### 连接指标
 
 | 指标 | 类型 | 描述 |
 |------|------|------|
@@ -76,7 +82,7 @@ sudo systemctl start grafana-server
 | `lynn_connections_closed_total` | Counter | 总关闭连接数 |
 | `lynn_connections_failed_total` | Counter | 失败连接数 |
 
-### 消息指标
+#### 消息指标
 
 | 指标 | 类型 | 描述 |
 |------|------|------|
@@ -87,7 +93,7 @@ sudo systemctl start grafana-server
 | `lynn_message_size_bytes` | Histogram | 消息大小分布 |
 | `lynn_message_processing_duration_seconds` | Histogram | 消息处理时间 |
 
-### 网络指标
+#### 网络指标
 
 | 指标 | 类型 | 描述 |
 |------|------|------|
@@ -96,7 +102,7 @@ sudo systemctl start grafana-server
 | `lynn_network_tcp_retransmits_total` | Counter | TCP 重传次数 |
 | `lynn_network_tcp_errors_total` | Counter | TCP 错误数 |
 
-### 系统指标
+#### 系统指标
 
 | 指标 | 类型 | 描述 |
 |------|------|------|
@@ -104,7 +110,7 @@ sudo systemctl start grafana-server
 | `lynn_system_active_threads` | Gauge | 活跃线程数 |
 | `lynn_system_queue_size` | Gauge | 任务队列长度 |
 
-### 错误指标
+#### 错误指标
 
 | 指标 | 类型 | 标签 | 描述 |
 |------|------|------|------|
@@ -112,7 +118,10 @@ sudo systemctl start grafana-server
 | `lynn_rate_limit_rejected_total` | Counter | 速率限制拒绝次数 |
 | `lynn_validation_errors_total` | Counter | 验证错误次数 |
 
-## 自动采集边界与迁移
+## 行为与边界
+
+### 自动采集边界与迁移
+
 
 v2.4.0 起，启用 `server`（已包含 `metrics`）即自动接入真实传输；不需要在 handler 中手工记录框架连接、消息或字节事件。只启用 exporter 而不产生业务流量时，零计数仍正常。
 
@@ -128,45 +137,68 @@ v2.4.0 起，启用 `server`（已包含 `metrics`）即自动接入真实传输
 
 中间件返回 `Ok`、合法业务拒绝或 no-send 不直接增加 sent 或 dropped。`middleware_example` 用 tracing 另计包裹链的返回耗时，不能当作端到端交付或可靠审计记录，也不覆盖 panic/取消的 async 返回阶段；见[中间件契约](docs/middleware.md)。
 
-### 从手工统计迁移
+#### 从手工统计迁移
 
 删除旧 handler/示例中对上述自动指标的 `inc`、`inc_by`、`observe`，否则会双计数；公共 `METRICS` API 保持可用，但不再用于重复记录框架拥有的事件。当前不提供关闭自动采集的手工模式开关；业务指标应使用独立命名（例如 `myapp_orders_total`），由自己的 Prometheus 注册表/默认注册表管理。
 
 `cargo run --example metrics_example` 提供真实 echo 与 exporter，不伪造连接、内存或线程数据。只启用 `metrics` 而不启用 `server` 时，仅提供注册和导出 API，不运行业务传输采集。
 
-## PromQL 查询示例
+### 性能影响
 
-### 查询活跃连接数
+
+Metrics 功能的性能影响：
+
+- **内存开销**：约 1-2 MB（指标存储）
+- **CPU 开销**：<1%（指标更新）
+- **网络开销**：每次 scrape 约 10-50 KB（取决于指标数量）
+
+### 最佳实践
+
+
+1. **合理的 scrape 间隔**：生产环境建议 10-30 秒
+2. **使用 Histogram buckets**：根据实际数据分布调整
+3. **添加标签**：为指标添加有意义的标签（如 server_id, region）
+4. **定期审查指标**：移除不需要的指标
+5. **配置告警**：设置合理的告警阈值
+6. **保留数据**：根据需求调整 Prometheus 数据保留时间
+
+## 示例与验证
+
+### PromQL 查询示例
+
+
+#### 查询活跃连接数
 
 ```
 lynn_connections_active
 ```
 
-### 查询每秒消息速率
+#### 查询每秒消息速率
 
 ```
 rate(lynn_messages_received_total[1m])
 ```
 
-### 查询 P95 消息处理延迟
+#### 查询 P95 消息处理延迟
 
 ```
 histogram_quantile(0.95, rate(lynn_message_processing_duration_seconds_bucket[5m]))
 ```
 
-### 查询错误率
+#### 查询错误率
 
 ```
 sum(rate(lynn_errors_total[5m])) / sum(rate(lynn_messages_received_total[5m]))
 ```
 
-### 查询网络吞吐量
+#### 查询网络吞吐量
 
 ```
 sum(rate(lynn_network_bytes_received_total[1m])) + sum(rate(lynn_network_bytes_sent_total[1m]))
 ```
 
-## 告警规则示例
+### 告警规则示例
+
 
 创建 `alerts/lynn_tcp.yml`：
 
@@ -220,7 +252,8 @@ groups:
           description: "Memory usage is {{ $value | humanize }}"
 ```
 
-## Docker Compose 部署
+### Docker Compose 部署
+
 
 创建 `docker-compose.yml`：
 
@@ -271,26 +304,10 @@ volumes:
 docker-compose up -d
 ```
 
-## 性能影响
+### 故障排查
 
-Metrics 功能的性能影响：
 
-- **内存开销**：约 1-2 MB（指标存储）
-- **CPU 开销**：<1%（指标更新）
-- **网络开销**：每次 scrape 约 10-50 KB（取决于指标数量）
-
-## 最佳实践
-
-1. **合理的 scrape 间隔**：生产环境建议 10-30 秒
-2. **使用 Histogram buckets**：根据实际数据分布调整
-3. **添加标签**：为指标添加有意义的标签（如 server_id, region）
-4. **定期审查指标**：移除不需要的指标
-5. **配置告警**：设置合理的告警阈值
-6. **保留数据**：根据需求调整 Prometheus 数据保留时间
-
-## 故障排查
-
-### Metrics 端点无法访问
+#### Metrics 端点无法访问
 
 1. 检查端口是否被占用：
 ```bash
@@ -301,7 +318,7 @@ lsof -i :9091
 
 3. 查看应用日志是否启动 metrics server
 
-### Prometheus 无法抓取指标
+#### Prometheus 无法抓取指标
 
 1. 检查 Prometheus 配置中的 target 地址
 
@@ -313,7 +330,7 @@ lsof -i :9091
 curl http://localhost:9091/metrics
 ```
 
-### Grafana 无数据显示
+#### Grafana 无数据显示
 
 1. 检查数据源连接状态
 
@@ -321,9 +338,14 @@ curl http://localhost:9091/metrics
 
 3. 手动运行 PromQL 查询测试
 
-## 更多资源
+## 相关文档
 
+- [请求中间件](docs/middleware.md)
+- [特性与配置](docs/configuration.md)
+- [服务端限时排空](docs/graceful-shutdown.md)
 - [Prometheus 文档](https://prometheus.io/docs/)
 - [Grafana 文档](https://grafana.com/docs/)
 - [PromQL 速查表](https://promlabs.com/promql-cheat-sheet/)
 - [Grafana Dashboards](https://grafana.com/grafana/dashboards/)
+- [README.md](README.md) / [README_EN.md](README_EN.md)
+

@@ -1,8 +1,12 @@
 # KCP 配置、迁移与场景指南
 
+## 概述
+
 适用 lynn_tcp **v2.9.0**，锁定 kcp-ovo **0.11.0**；v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；当前升级证据见 [0.11.0 验证](kcp-v0.11.0-validation.md)，v2.4.2 的 [0.8.0 验证](kcp-v0.8.0-validation.md) 以及 [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)、[0.5.2 复测](kcp-v0.5.2-validation.md) 保留为历史证据。新的 [KCP/TCP+TLS/KCP+TLS 对照](kcp-tls-performance.md) 采样于 v2.5.0 开发快照，存档保留原版本与哈希；v2.7.x/v2.8.0/v2.9.0 的集成和版本更新不代表重新测量。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
 
-## 从 TCP 或早期 PR 迁移
+## 配置与用法
+
+### 从 TCP 或早期 PR 迁移
 
 1. 使用 Rust 1.100.1，更新依赖与 lock；本项目继续精确锁定 Tokio/bytes 为 `=1.54.1` / `=1.12.2`，即使保持 TCP 也需验证下游依赖解析。kcp-ovo 0.11.0 已放宽为兼容版本范围，但本项目的精确约束仍有效；应用直接依赖 Tokio/bytes 时须与此组合兼容。
 2. 双端显式启用 `kcp`，通过公开 builder 选择同一适配；只启用 feature 不会把默认 TCP 自动改成 KCP。无需直接依赖 kcp-ovo 或替换业务 handler。
@@ -44,7 +48,7 @@ fn main() -> lynn_tcp::Result<()> {
 }
 ```
 
-## 建议场景与调整顺序
+### 建议场景与调整顺序
 
 下表数值来自 [历史 0.5.2 复测](kcp-v0.5.2-validation.md)，不是当前 0.11.0 的测量值；历史新旧配对结果见 [0.6.0 复测](kcp-v0.6.0-validation.md)。这些结果不能直接用作本版本的性能验收。
 
@@ -62,7 +66,7 @@ fn main() -> lynn_tcp::Result<()> {
 
 让 `idle_timeout_secs` 覆盖预期心跳/调度间隔及弱网停顿，并一起检查框架心跳、读写和客户端连接超时；只增大 KCP idle 不能阻止更短的框架超时先关闭连接。缩短 idle 可加快消失对端回收，但会增加暂时断网时的误断。normal/custom 也不提供自动安全或交付保证。
 
-## 选择与兼容
+### 选择与兼容
 
 - TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。`spate` 是独立的明文 UDP 传输，不可与 KCP 混用；需要加密时启用 `spate-tls` 并同时配置 Spate 与 TLS，见 [Spate 配置与原生限制](spate.md) 与 [Spate+TLS](spate-tls.md)。
 - `kcp-tls` 同样默认关闭，并启用 `kcp` 和 `tls`；只有该 feature 加双端 `with_kcp`/`with_tls` 才选择 TLS-over-KCP。仅启用 `kcp,tls` 仍拒绝运行时同时配置，原 TCP+TLS 不受影响。
@@ -74,7 +78,7 @@ fn main() -> lynn_tcp::Result<()> {
 - Rust 1.100.1；本项目保留 Tokio/bytes 的 `=1.54.1` / `=1.12.2` 精确约束。上游 0.11.0 使用兼容版本范围，本项目并未随之放宽自身依赖。
 - 上游 [#36](https://github.com/cherish-ltt/kcp-ovo/issues/36) 已修复；0.5.2 起不再强制全局 mimalloc，下游自定义全局分配器可与 `kcp` 共存，已有实际编译/运行回归。上游仍启用 Tokio `full`。没有修改、fork 或发布上游。
 
-## Fast、Normal 与流模式
+### Fast、Normal 与流模式
 
 始终使用底层 `kcp_ovo::core::kcp::Kcp`，不是上游高阶 Stream/Listener API。**消息/流是边界语义，fast/normal 是定时、重传和拥塞参数，两者不是互斥的三种传输。**
 
@@ -110,13 +114,15 @@ let custom = KcpConfig {
 
 历史性能根因见 [KCP 性能研究](kcp-performance.md)，当前依赖兼容验收见 [0.11.0 验证](kcp-v0.11.0-validation.md)，0.8.0 API 迁移见 [0.8.0 验证](kcp-v0.8.0-validation.md)，历史配对测量见 [0.5.2/0.6.0 复测](kcp-v0.6.0-validation.md)。已报告的 [kcp-ovo #38](https://github.com/cherish-ltt/kcp-ovo/issues/38) 在 0.5.2 修复并关闭，0.11.0 保留该策略；本项目验证 normal 累加 max、fast 累加半个 RTO，以及使用新 RTO 安排下次重传。未在下游私改算法；不能把上游微基准或旧版数据当本适配端到端性能保证。
 
-## 安全及互操作
+## 行为与边界
+
+### 安全及互操作
 
 明文 KCP 无加密、无认证，不适合直接承载不可信网络上的敏感数据。显式启用 `kcp-tls` 后可在 KCP 字节流上运行 TLS 1.3，复用 CA、名称校验和可选 mTLS；安全模式拒绝无验证开关，禁用 0-RTT 和会话恢复。业务流之外的 KCP 头、ACK、HELLO、DATA/EOF 类型仍未认证。服务端通过已有连接/速率限制约束资源，但不提供防源地址伪造、cookie 握手、抗放大或公网 DoS 承诺；不要把 KCP ACK 当作认证或业务交付证明。完整边界见 [KCP+TLS](kcp-tls.md)。
 
 kcp-ovo 使用自有 28 字节大端 KCP 头，不兼容原版 24 字节 KCP。本适配进一步添加可靠的首消息（明文 `\0lynn-kcp/1`，KCP+TLS `\0lynn-kcp/2`）及 DATA/EOF 封装，因此只与使用本适配且选择相同模式的对端互通，不直接兼容上游高层 API。模式不匹配会失败，不自动降级；首消息本身不承担认证。客户端每次连接生成新的随机非零 32 位 conv，这不是安全令牌。
 
-## 会话与所有权
+### 会话与所有权
 
 - 服务端首先校验单个数据报长度、非零 conv、Push/sn=0/frg=0 和首消息，再获取现有总连接/每 IP/速率许可，之后才创建 driver 和分派任务。首次握手数据报可能因网络丢失被重传。
 - 同一地址当前只允许一个 conv；不同 conv 不会顶替仍存活会话，地址重用须等待旧会话关闭/空闲回收。关闭的映射会在收到数据报或 100 ms 清理周期移除。其他地址独立会话不受影响。
@@ -125,7 +131,7 @@ kcp-ovo 使用自有 28 字节大端 KCP 头，不兼容原版 24 字节 KCP。�
 - `idle_timeout_secs` 默认 60，非零，按有效同 conv 数据报进展续期；UDP 不能立即感知远端 Drop。框架原有读/写超时、心跳、配额及每连接处理许可继续生效。请让 KCP idle timeout 大于预期心跳和调度间隔。
 - 传输错误保留到流上；不以 EOF 掩盖错误。普通远端 EOF 仍走现有响应排空路径；强制取消不排空。
 
-## 长度、背压与交付
+### 长度、背压与交付
 
 - 框架完整 body 上限仍为 10 MiB（业务 payload 最大 10 MiB - 5）；适配把字节流按最多 16 KiB 分块，每块另加 1 字节 DATA 类型，远小于上游分片/接收窗口上限。
 - 固定 MTU 1400，默认 send/receive window 为 32/128，10 ms tick，自定义 fast 启用 nodelay/fastresend=2/nocwnd。发送 backlog 达到配置 snd_wnd 时暂停读取本地流；单次分块允许最多额外 12 段，队列不会随用户输入无界增长。
@@ -134,7 +140,9 @@ kcp-ovo 使用自有 28 字节大端 KCP 头，不兼容原版 24 字节 KCP。�
 - 明文 `shutdown()` 在 flush 后发送可靠有序 EOF 并等待其确认；KCP+TLS 先发送 TLS close_notify，再推进底层 EOF。缺少 close_notify 的 TLS 截断必须报错。Drop 不保证执行 shutdown。丢失最后 ACK 的对端可能仍等重传/idle timeout，因此不承诺双方同时释放。
 - TLS 指标计量解密后的框架字节；KCP 指标同样只计框架适配读写，不含 UDP/KCP 头、握手、ACK 或重传。发送帧指标在 ACK flush 后才增加；收到响应后立刻 Drop 可能让服务端尚未记录 sent，应用验收应区分收到响应和对方完成 flush。
 
-## 验证入口
+## 示例与验证
+
+### 验证入口
 
 ```sh
 cargo test --locked --all-features --test kcp_transport --test kcp_process
@@ -150,3 +158,16 @@ LYNN_BENCH_TRANSPORT=kcp LYNN_BENCH_KCP_MODE=normal cargo bench --features kcp -
 测试包括空/边界/大帧、路由和 AppState、同地址 conv 隔离、总连接/每 IP 配额回收、重连、owner 取消、协议错误关闭、非读取对端背压、半关闭及 user-space UDP 代理丢包/重复/延迟/乱序。独立服务进程黑盒使用公开 LynnClient，验证两种传输同一 handler 的内容一致性；不同 feature 的测试须串行执行或使用不同 target 目录，避免子进程可执行文件被另一构建替换。
 
 压力结果不能预设 KCP 比 TCP 快；同条件比较需要相同进程拓扑、负载、硬件和计时窗口。回环、用户态弱网仿真及 Linux CI 不代表公网、Windows、长期稳定性或生产安全验收。
+
+## 相关文档
+
+- [KCP + TLS 1.3](kcp-tls.md)
+- [Spate UDP 传输](spate.md)
+- [特性与配置](configuration.md)
+- [监控指南](../METRICS.md)
+- [0.11.0 升级验证](kcp-v0.11.0-validation.md)
+- [0.8.0 API 迁移验证](kcp-v0.8.0-validation.md)
+- [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)
+- [KCP 性能研究](kcp-performance.md)
+- [KCP/TCP+TLS/KCP+TLS 独立进程对照](kcp-tls-performance.md)
+- [README.md](../README.md) / [README_EN.md](../README_EN.md)
