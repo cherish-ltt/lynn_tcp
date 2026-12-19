@@ -44,7 +44,7 @@ impl ConnectionParams {
             if config.kcp.is_some() {
                 return Err(LynnError::config("Spate cannot be combined with KCP"));
             }
-            #[cfg(feature = "tls")]
+            #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
             if config.tls.is_some() {
                 return Err(LynnError::config("Spate cannot be combined with TLS"));
             }
@@ -77,13 +77,14 @@ impl ConnectionParams {
                         &config.server_addr.to_string(),
                         {
                             #[cfg(feature = "kcp-tls")]
-                            {
-                                config.kcp.is_some()
-                            }
+                            let secure_kcp = config.kcp.is_some();
                             #[cfg(not(feature = "kcp-tls"))]
-                            {
-                                false
-                            }
+                            let secure_kcp = false;
+                            #[cfg(feature = "spate-tls")]
+                            let secure_spate = config.spate.is_some();
+                            #[cfg(not(feature = "spate-tls"))]
+                            let secure_spate = false;
+                            secure_kcp || secure_spate
                         },
                     )?,
                 ),
@@ -98,13 +99,39 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
     let timeout = Duration::from_secs(params.connect_timeout_secs);
     #[cfg(feature = "spate")]
     if let Some(config) = &params.spate {
+        use crate::infrastructure::spate::Mode;
         let peer = params
             .addr
             .parse()
             .map_err(|e| LynnError::config(format!("invalid Spate address: {e}")))?;
         let attempt = async {
+            let mode = Mode::Plain;
+            #[cfg(feature = "spate-tls")]
+            let mode = if params.tls.is_some() {
+                Mode::Tls
+            } else {
+                mode
+            };
             let stream =
-                crate::infrastructure::spate::stream::SpateStream::connect(peer, config).await?;
+                crate::infrastructure::spate::stream::SpateStream::connect(peer, config, mode)
+                    .await?;
+            #[cfg(feature = "spate-tls")]
+            if let Some(tls) = &params.tls {
+                let mut stream = tls
+                    .connector
+                    .connect(tls.server_name.clone(), stream)
+                    .await
+                    .map_err(|e| LynnError::tls(format!("Spate TLS handshake failed: {e}")))?;
+                use tokio::io::AsyncReadExt;
+                let mut ready = [0; crate::infrastructure::spate::TLS_READY.len()];
+                stream.read_exact(&mut ready).await.map_err(|e| {
+                    LynnError::tls(format!("Spate TLS server readiness failed: {e}"))
+                })?;
+                if ready != crate::infrastructure::spate::TLS_READY {
+                    return Err(LynnError::tls("invalid Spate TLS server readiness"));
+                }
+                return Ok(LynnStream::SpateTls(Box::new(stream.into())));
+            }
             Ok(LynnStream::Spate(stream))
         };
         return time::timeout(timeout, attempt)
@@ -328,7 +355,7 @@ mod spate_config_tests {
                 "Spate cannot be combined with KCP",
             );
         }
-        #[cfg(feature = "tls")]
+        #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
         {
             let config = base()
                 .with_tls(crate::infrastructure::tls::tls_config::TlsClientConfig::default())

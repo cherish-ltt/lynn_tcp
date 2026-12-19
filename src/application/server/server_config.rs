@@ -141,6 +141,8 @@ impl<'a> LynnServerConfigBuilder<'a> {
         self
     }
 
+    /// Enables Spate UDP transport. With `spate-tls`, combining this with
+    /// `with_tls` runs TLS 1.3 over Spate; Spate cannot be combined with KCP.
     #[cfg(feature = "spate")]
     pub fn with_spate(mut self, config: crate::infrastructure::spate::SpateConfig) -> Self {
         self.lynn_config.spate = Some(config);

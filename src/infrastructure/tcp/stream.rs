@@ -40,6 +40,8 @@ pub(crate) enum LynnStream {
     KcpTls(Box<tokio_rustls::TlsStream<crate::infrastructure::kcp::stream::KcpStream>>),
     #[cfg(feature = "spate")]
     Spate(crate::infrastructure::spate::stream::SpateStream),
+    #[cfg(feature = "spate-tls")]
+    SpateTls(Box<tokio_rustls::TlsStream<crate::infrastructure::spate::stream::SpateStream>>),
     /// TLS 1.3 wrapped stream (requires the `tls` feature). Boxed because
     /// the TLS session state is large compared to a plain socket.
     #[cfg(feature = "tls")]
@@ -58,6 +60,8 @@ macro_rules! delegate_stream {
             Self::KcpTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
             #[cfg(feature = "spate")]
             Self::Spate(s) => Pin::new(s).$method($($arg),*),
+            #[cfg(feature = "spate-tls")]
+            Self::SpateTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
         }
     };
 }
@@ -200,6 +204,8 @@ pub(crate) fn split_transport(
     #[cfg(feature = "spate")]
     let observer = match &stream {
         LynnStream::Spate(stream) => observer.with_spate_driver(stream.completion()),
+        #[cfg(feature = "spate-tls")]
+        LynnStream::SpateTls(stream) => observer.with_spate_driver(stream.get_ref().0.completion()),
         _ => observer,
     };
     let stream = crate::infrastructure::metrics::transport::MeasuredIo::new(stream);
@@ -218,6 +224,8 @@ pub(crate) enum StreamAcceptor {
     Tls(Arc<tokio_rustls::TlsAcceptor>),
     #[cfg(feature = "kcp-tls")]
     KcpTls(Arc<tokio_rustls::TlsAcceptor>),
+    #[cfg(feature = "spate-tls")]
+    SpateTls(Arc<tokio_rustls::TlsAcceptor>),
 }
 
 impl StreamAcceptor {
@@ -253,6 +261,33 @@ impl StreamAcceptor {
                     },
                 },
                 LynnStream::KcpTls(_) => Some(stream),
+                _ => None,
+            },
+            #[cfg(feature = "spate-tls")]
+            Self::SpateTls(acceptor) => match stream {
+                LynnStream::Spate(stream) => match acceptor.accept(stream).await {
+                    Ok(mut stream) => {
+                        use tokio::io::AsyncWriteExt;
+                        // TLS 1.3 clients need proof that the server accepted their final flight.
+                        let ready = async {
+                            stream
+                                .write_all(crate::infrastructure::spate::TLS_READY)
+                                .await?;
+                            stream.flush().await
+                        }
+                        .await;
+                        if let Err(error) = ready {
+                            warn!("Spate TLS readiness with {addr} failed: {error}");
+                            return None;
+                        }
+                        Some(LynnStream::SpateTls(Box::new(stream.into())))
+                    },
+                    Err(error) => {
+                        warn!("Spate TLS handshake with {addr} failed: {error}");
+                        None
+                    },
+                },
+                LynnStream::SpateTls(_) => Some(stream),
                 _ => None,
             },
             #[cfg(feature = "tls")]

@@ -268,8 +268,9 @@ pub mod lynn_tls {
 /// Optional Spate UDP reliable transport (feature `spate`, disabled by default).
 ///
 /// Servers enable Spate through `LynnServerConfigBuilder::with_spate(...)`,
-/// clients through `LynnClientConfigBuilder::with_spate(...)`. Spate is a
-/// plaintext transport and cannot be combined with TLS or KCP.
+/// clients through `LynnClientConfigBuilder::with_spate(...)`. Spate is
+/// plaintext by default; enable `spate-tls` and configure TLS on both
+/// endpoints for TLS 1.3 over Spate. Spate cannot be combined with KCP.
 #[cfg(all(feature = "spate", any(feature = "client", feature = "server")))]
 pub mod lynn_spate {
     /// Spate adapter configuration.

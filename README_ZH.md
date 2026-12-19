@@ -36,7 +36,7 @@
 历史更新日志见 [v2.7.2 变更日志](docs/update_logs/v2.7.2.md)、[v2.7.1 变更日志](docs/update_logs/v2.7.1.md)、[v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
 
 本版本锁定 Rust **1.100.1**、Tokio/bytes **1.54.1/1.12.2**、可选 kcp-ovo **0.11.0** 与可选 spate-udp **0.1.2026121818**。
-TCP 保持默认，明文 KCP 仍不加密、不认证；Spate 是额外的显式启用明文 UDP 传输（详见 [Spate 配置与原生限制](docs/spate.md)）。现有 Handler 与合法帧格式继续支持。
+TCP 保持默认，明文 KCP 仍不加密、不认证；Spate 是额外的显式启用明文 UDP 传输（详见 [Spate 配置与原生限制](docs/spate.md)），可选 `spate-tls` feature 在其上运行 TLS 1.3（详见 [Spate+TLS](docs/spate-tls.md)）。现有 Handler 与合法帧格式继续支持。
 直接使用旧版上游 KCP 配置类型的应用须同步升级该依赖或使用 `lynn_kcp::KcpOptions`，
 详见 [KCP 迁移与建议场景](docs/kcp.md)。从 v2.4.0 之前升级仍须删除重复的
 内置 [指标累加](METRICS.md)，更早版本用户还须适配
@@ -103,10 +103,10 @@ task.await??;
 
 计划停机可使用 `start_with_shutdown(signal, grace).await`。初始化完成后，应用信号启动一次
 总期限，并停止新会话、请求、后台广播及会话推送。已接收的 Handler、中间件及跨连接响应先完成，再排空
-各 writer 并关闭 TCP/TLS/KCP/KCP+TLS。返回值区分 `Drained`、`Incomplete`（Handler、入队或传输失败）
-和 `TimedOut`；零期限强制取消。返回前等待协作式任务及 KCP driver 释放资源，但无法抢占
+各 writer 并关闭 TCP/TLS/KCP/KCP+TLS/Spate/Spate+TLS。返回值区分 `Drained`、`Incomplete`（Handler、入队或传输失败）
+和 `TimedOut`；零期限强制取消。返回前等待协作式任务、KCP driver 及 Spate completion wrapper 释放资源，但无法抢占
 永不让出执行权的同步代码。KCP 在传输两半及 driver 实际释放前保留监听器。
-KCP+TLS 先发送 `close_notify` 再等待 KCP EOF 确认；待决认证在边界处取消。
+KCP+TLS 先发送 `close_notify` 再等待 KCP EOF 确认；Spate+TLS 先发送 `close_notify` 再等待 Spate FIN 确认；待决认证在边界处取消。
 `Drained` 表示传输完成，不代表业务确认交付。详见
 [停机契约](docs/graceful-shutdown.md)，运行示例：
 `cargo run --example graceful_shutdown --no-default-features --features server`。
@@ -271,6 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `session_push` | `cargo run --example session_push` | 注册后返回、向原会话推送并等待最终关闭 |
 | `kcp_echo` | `cargo run --example kcp_echo --features kcp` | 明文 KCP 回显（UDP，可信网络） |
 | `spate_echo` | `cargo run --example spate_echo --features spate` | 明文 Spate UDP 回显（仅限可信网络） |
+| `spate_tls_echo` | `cargo run --example spate_tls_echo --features spate-tls` | **TLS 1.3 over Spate UDP** 回显 |
 | `tls_example` | `cargo run --example tls_example --features tls` | **TLS 1.3 加密**服务器 ↔ 客户端 |
 | `metrics_example` | `cargo run --example metrics_example --features metrics` | Prometheus 指标集成演示 |
 
@@ -287,13 +288,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `metrics` | Prometheus 集成（17 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
 | `kcp` | 基于 kcp-ovo 0.11.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
-| `spate` | 基于 spate-udp 0.1.2026121818 的可选明文 Spate UDP 传输；不可与 KCP 或 TLS 混用 | 默认关闭 |
+| `spate` | 基于 spate-udp 0.1.2026121818 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
+| `spate-tls` | Spate UDP 上运行 TLS 1.3；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 
-> **注意**: 选择 `server` 特性时 `metrics` 会自动启用。单独使用：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate` 与 `seaorm` 默认关闭，必须显式启用。
+> **注意**: 选择 `server` 特性时 `metrics` 会自动启用。单独使用：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate`、`spate-tls` 与 `seaorm` 默认关闭，必须显式启用。
 
-`client` 与 `server` 可独立编译，也可分别搭配 `tls`、`kcp`、`kcp-tls` 或 `spate`。未启用任何 feature 时，crate 仍可构建，但不提供两种传输 API。示例、集成测试及基准目标须启用其声明的角色；CI 还保留未启用 `kcp-tls` 的 `kcp,tls` 组合，以及 `client,server,spate,tls`、`client,server,spate,kcp`，验证未经显式允许的运行时组合会报错。Spate 不可与 KCP 或 TLS 混用，任何传输模式都不会回退到另一种。
+`client` 与 `server` 可独立编译，也可分别搭配 `tls`、`kcp`、`kcp-tls`、`spate` 或 `spate-tls`。未启用任何 feature 时，crate 仍可构建，但不提供两种传输 API。示例、集成测试及基准目标须启用其声明的角色；CI 还保留未启用 `kcp-tls` 的 `kcp,tls` 组合、未启用 `spate-tls` 的 `client,server,spate,tls` 组合，以及 `client,server,spate,kcp`，验证未经显式允许的运行时组合会报错。Spate 不可与 KCP 混用；Spate 与 TLS 同时配置须启用 `spate-tls`，任何传输模式都不会回退到另一种。
 
 metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达。
 请求行必须在 1024 字节内以 CRLF 结束，并在 5 秒内收齐；超长或不完整的请求会关闭连接。
@@ -305,8 +307,9 @@ metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达
 
 启用 `server` 后，框架自动采集服务端接受连接、活跃/关闭/初始化失败连接、
 已解析帧、完成写入的响应、帧大小和 handler 耗时。字节计数反映服务端成功的
-帧读写（含部分写入和帧头尾），不含 TLS 握手、加密开销和 TCP 重传；客户端
-与指标 HTTP 监听器不计入这些计数。
+帧读写（含部分写入和帧头尾）；TLS 与 Spate+TLS 计量解密后的框架字节，所有
+传输均不含握手、加密开销、KCP/Spate ACK、重传、DPLPMTUD 探测及 TCP/UDP/IP 头；
+客户端与指标 HTTP 监听器不计入这些计数。
 
 升级时删除对上述内置指标的手工增量，业务事件使用独立指标名称。进程内存、
 线程、队列长度和 OS 重传仍需外部或手工采集。精确边界、取消限制及迁移见
@@ -334,7 +337,7 @@ metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达
 | `with_recv_buffer_size()` | 接收缓冲区（字节） | `8192` |
 | `with_send_buffer_size()` | 发送缓冲区（字节） | `8192` |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](docs/kcp.md)） | 关闭 |
-| `with_spate()` *（feature `spate`）* | 选择明文 Spate UDP 而非 TCP（不可与 KCP 或 TLS 混用） | 关闭 |
+| `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsServerConfig` 开启 TLS 1.3 | 关闭 |
 | `with_tls_cert_paths()` *（feature `tls`）* | 从 PEM 证书/私钥路径开启 TLS 1.3 | 关闭 |
 
@@ -357,7 +360,7 @@ I/O 超时适用于明文 TCP 和握手后的 TLS。每次收到字节都会重�
 | `with_reconnect_interval_secs()` | 两次尝试的间隔（秒） | `1` |
 | `with_connect_timeout_secs()` | 单次连接/TLS 握手超时（秒） | `3` |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](docs/kcp.md)） | 关闭 |
-| `with_spate()` *（feature `spate`）* | 选择明文 Spate UDP 而非 TCP（不可与 KCP 或 TLS 混用） | 关闭 |
+| `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsClientConfig` 开启 TLS 1.3（CA、SNI、mTLS） | 关闭 |
 
 客户端逐帧刷新，TLS 背压解除后最后一条请求不必等待后续消息或心跳。
@@ -435,9 +438,10 @@ Spate 是基于精确锁定 `spate-udp =0.1.2026121818` 的额外**显式启用�
 双端必须都使用本适配及相同配置；Handler、帧格式、路由、状态、中间件与会话 API 均不变。
 单个实例只监听一种传输。
 
-Spate **明文且不认证**，不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用。HELLO
-`\0lynn-spate/1` 仅确认适配就绪，不代表身份认证。仅限可信网络使用；不可信网络应使用 TCP+TLS 或 `kcp-tls`。
-`spate` 不可与 `kcp` 或 `tls` 混用：服务端与客户端会在运行时返回 `LynnError::Config`
+纯 Spate **不认证**，不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用。HELLO
+`\0lynn-spate/1` 仅确认适配就绪，不代表身份认证。明文 Spate 仅限可信网络使用；不可信网络应使用
+`spate-tls`（见下文）、TCP+TLS 或 `kcp-tls`。`spate` 不可与 `kcp` 混用；未启用 `spate-tls` 时，
+`with_spate` 与 TLS 同时配置也会在运行时返回 `LynnError::Config`
 （`Spate cannot be combined with KCP` / `Spate cannot be combined with TLS`），不会自动回退到 TCP。
 
 ```rust
@@ -527,6 +531,51 @@ TLS 保护 Lynn 业务字节流。**KCP 头、ACK、HELLO 和 DATA/EOF 控制字
 [独立进程性能对照](docs/kcp-tls-performance.md) 记录三种传输的建连、分配、CPU
 和 RSS，并保留失败轮次。本机完整复测的 18 格请求与响应各 1,622,486 条，计数一致；
 回环和短窗口结果不能作为公网性能结论。
+
+### Spate + TLS 1.3（feature `spate-tls`）
+
+双端启用 `features = ["spate-tls"]`，并在 builder 上**同时**配置 Spate 与 TLS。
+独立角色使用 `default-features = false`，搭配
+`features = ["client", "spate-tls"]` 或 `["server", "spate-tls"]`。
+以下片段构造配对配置；证书文件在双端启动时加载：
+
+```rust
+use lynn_tcp::{
+    lynn_client::LynnClientConfigBuilder,
+    lynn_server::LynnServerConfigBuilder,
+    lynn_spate::SpateConfig,
+    lynn_tls::{TlsClientConfigBuilder, TlsServerConfig},
+};
+
+let server = LynnServerConfigBuilder::new()
+    .with_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .with_tls(TlsServerConfig::new("server.pem", "server.key"))
+    .build();
+let client = LynnClientConfigBuilder::new()
+    .with_server_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .with_tls(TlsClientConfigBuilder::new().with_ca_cert_path("ca.pem").build())
+    .build();
+```
+
+服务端证书须包含目标地址的 IP SAN，也可显式设置与 DNS SAN 匹配的 `server_name`。
+可选 mTLS 复用 `with_client_ca` 和成对的客户端证书/私钥配置。Spate+TLS 拒绝
+`danger_accept_invalid_certs`，禁用会话恢复及 0-RTT；服务端确认 TLS 认证后才报告
+客户端已连接。握手在业务 worker 外限并发执行；客户端单次总期限覆盖 Spate HELLO、TLS
+和加密的认证确认。双端须采用相同的安全 HELLO 模式 `\0lynn-spate/2`。
+
+TLS 保护 Lynn 业务字节流。**Spate CID、ACK、重传、HELLO 与 TLS 就绪控制字段仍不认证**，
+`spate-udp 0.1.2026121818` 的原生边界也仍然存在：没有按序接收流控、连接迁移无路径校验、
+DPLPMTUD 探测不可关闭，且已关闭连接的迟到数据报在配额约束下可能重新触发入站路由与握手。
+该模式不提供抗 DoS 或业务交付证明。详见
+[Spate+TLS 配置、迁移与安全边界](docs/spate-tls.md)。
+
+```sh
+cargo run --example spate_tls_echo --features spate-tls
+```
+
+本功能未附独立进程性能对照；回环测试不能作为相对 TCP+TLS 或 KCP+TLS 的性能结论。
 
 ### TLS 1.3 传输加密（feature `tls`）
 
@@ -634,7 +683,7 @@ async fn find_user(repo: AppState<UserRepo>, input: InputBufVO) -> HandlerResult
 
 在 `server.start()` 消费服务端前，调用 `let broadcast = server.broadcast_handle()`。
 应用管理的后台任务可直接调用 `broadcast.broadcast(method_id, payload: Bytes)`，无需客户端请求触发。
-句柄可克隆，使用所属服务端的帧标记，支持 TCP、TLS 和 KCP。应用自主管理周期任务的示例见
+句柄可克隆，使用所属服务端的帧标记，支持 TCP、TLS、KCP、Spate 和 Spate+TLS。应用自主管理周期任务的示例见
 [`background_broadcast`](examples/background_broadcast.rs)，运行 `cargo run --example background_broadcast`。
 
 每次调用先获取在线连接快照，再对各连接的有界写队列进行一次非等待入队，返回
@@ -654,7 +703,7 @@ async fn find_user(repo: AppState<UserRepo>, input: InputBufVO) -> HandlerResult
 `RequestContext::session()` 与 `MiddlewareRequest::session()` 提供在请求入队前绑定的可克隆
 `SessionHandle`。Handler 返回后，后台调用 `try_send(method_id, Bytes)`，非等待得到
 `Enqueued`、`Full` 或 `Closed`。身份不会跟随地址复用或其他服务端实例，复用普通响应的
-长度上限、实例帧标记、TCP/TLS/KCP/KCP+TLS writer 和发送指标；主动推送不执行入站中间件。
+长度上限、实例帧标记、TCP/TLS/KCP/KCP+TLS/Spate/Spate+TLS writer 和发送指标；主动推送不执行入站中间件。
 服务端开始排空后，合法长度的会话推送返回 `Closed`；边界前已入队的消息仍参与排空。
 
 `handle.observer()` 单独提供 `SessionId` 比较、`is_closed()` 及可取消、可重复的
@@ -663,6 +712,7 @@ shutdown 及 KCP driver 释放；读 EOF 本身不通知关闭。句柄和观察
 交付确认，也不保证所有 Handler 副作用均已停止。清理应用记录前须比较会话身份，防止删除
 重连后替换的新记录。
 KCP+TLS 观察须等待 TLS 读写两端和底层 KCP driver 释放；私发仍使用同一条已认证连接。
+Spate+TLS 观察须等待 TLS 读写两端和 Spate completion wrapper 释放（近似 wrapper 释放）；私发复用同一条已认证 Spate 连接。
 
 保存私人推送能力前先完成应用授权。Handler 应返回后再由后台任务等待关闭，持有处理许可
 等待可能与正常 EOF 排空互相阻塞。详见[完整契约](docs/session-handles.md)及有界的

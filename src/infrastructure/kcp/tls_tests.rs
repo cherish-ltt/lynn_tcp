@@ -16,6 +16,10 @@ use tokio::{
     sync::mpsc,
     time::timeout,
 };
+#[allow(
+    clippy::duplicate_mod,
+    reason = "shared TLS test certificate helper is compiled into each transport test module"
+)]
 #[path = "../../../tests/support/tls_certificates.rs"]
 mod certificates;
 use certificates::Certificates;

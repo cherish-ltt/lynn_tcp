@@ -29,17 +29,25 @@ impl TransportListener {
                     "Spate cannot be combined with KCP",
                 ));
             }
-            #[cfg(feature = "tls")]
+            #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
             if config.tls.is_some() {
                 return Err(crate::LynnError::config(
                     "Spate cannot be combined with TLS",
                 ));
             }
+            let mode = crate::infrastructure::spate::Mode::Plain;
+            #[cfg(feature = "spate-tls")]
+            let mode = if config.tls.is_some() {
+                crate::infrastructure::spate::Mode::Tls
+            } else {
+                mode
+            };
             return Ok(Self::Spate(
                 crate::infrastructure::spate::listener::SpateListener::bind(
                     &config.server_addr.to_string(),
                     spate.clone(),
                     config.server_max_connections.copied(),
+                    mode,
                 )
                 .await?,
             ));

@@ -36,7 +36,7 @@ It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core
 Previous release notes: [v2.7.2 changelog](docs/update_logs/v2.7.2.md), [v2.7.1 changelog](docs/update_logs/v2.7.1.md), [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
 
 This release pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.11.0** and optional spate-udp **0.1.2026121818**.
-TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)). Existing
+TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)); the optional `spate-tls` feature adds TLS 1.3 over Spate (see [Spate+TLS](docs/spate-tls.md)). Existing
 handlers and valid frame formats remain supported. Direct users of older upstream KCP
 configuration types must upgrade that dependency or use `lynn_kcp::KcpOptions`; see
 [KCP migration and scenarios](docs/kcp.md). Upgrades from before v2.4.0 still require removing
@@ -106,11 +106,12 @@ task.await??;
 For planned shutdown, use `start_with_shutdown(signal, grace).await`. After initialization,
 the application signal starts one total grace period and stops new sessions, requests and
 background broadcasts and session pushes. Accepted handlers and middleware, including replies to other connections,
-finish before writers drain and close TCP/TLS/KCP/KCP+TLS. The result distinguishes `Drained`, `Incomplete`
+finish before writers drain and close TCP/TLS/KCP/KCP+TLS/Spate/Spate+TLS. The result distinguishes `Drained`, `Incomplete`
 (a handler/enqueue/transport failure) and `TimedOut`; zero grace forces cancellation. It waits for
-cooperative tasks and KCP drivers to release their resources, but cannot preempt synchronous code
+cooperative tasks, KCP drivers and Spate completion wrappers to release their resources, but cannot preempt synchronous code
 that never yields. KCP keeps its listener until both transport halves and the driver are released.
-KCP+TLS sends `close_notify` before acknowledged KCP EOF; pending authentication is cancelled at the boundary.
+KCP+TLS sends `close_notify` before acknowledged KCP EOF; Spate+TLS sends `close_notify` before acknowledged Spate FIN.
+Pending authentication is cancelled at the boundary.
 `Drained` is transport completion, not a business delivery acknowledgement.
 See the [shutdown contract](docs/graceful-shutdown.md) and run
 `cargo run --example graceful_shutdown --no-default-features --features server`.
@@ -275,6 +276,7 @@ All examples are located in the [`examples/`](examples/) directory. Run them wit
 | `session_push` | `cargo run --example session_push` | Register, return, push to the original session and await final close |
 | `kcp_echo` | `cargo run --example kcp_echo --features kcp` | Plaintext KCP echo (UDP, trusted networks) |
 | `spate_echo` | `cargo run --example spate_echo --features spate` | Plaintext Spate UDP echo (trusted networks only) |
+| `spate_tls_echo` | `cargo run --example spate_tls_echo --features spate-tls` | **TLS 1.3 over Spate UDP** echo |
 | `tls_example` | `cargo run --example tls_example --features tls` | **TLS 1.3 encrypted** server ↔ client |
 | `metrics_example` | `cargo run --example metrics_example --features metrics` | Prometheus metrics integration |
 
@@ -291,13 +293,14 @@ The **`echo_server_client`** and **`multi_route_service`** examples are the best
 | `metrics` | Prometheus integration (17 production metrics, HTTP /metrics endpoint) | ✅ (via `server`) |
 | `kcp` | Optional plaintext UDP/KCP transport using kcp-ovo 0.11.0 | opt-in |
 | `kcp-tls` | TLS 1.3 over KCP; enables `kcp` and `tls`, requires both runtime configurations | opt-in |
-| `spate` | Optional plaintext Spate UDP transport using spate-udp 0.1.2026121818; cannot be combined with KCP or TLS | opt-in |
+| `spate` | Optional plaintext Spate UDP transport using spate-udp 0.1.2026121818; cannot be combined with KCP | opt-in |
+| `spate-tls` | TLS 1.3 over Spate UDP; enables `spate` and `tls`, requires both runtime configurations | opt-in |
 | `tls` | TLS 1.3 transport encryption for server & client (rustls/ring) | ❌ opt-in |
 | `seaorm` | Built-in SeaORM support: `with_db(...)` + `DbConn` state handle | ❌ opt-in |
 
-> **Note**: `metrics` is automatically enabled when `server` is selected. To use it independently: `default-features = false, features = ["metrics"]`. `tls`, `kcp`, `kcp-tls`, `spate` and `seaorm` are disabled by default and must be enabled explicitly.
+> **Note**: `metrics` is automatically enabled when `server` is selected. To use it independently: `default-features = false, features = ["metrics"]`. `tls`, `kcp`, `kcp-tls`, `spate`, `spate-tls` and `seaorm` are disabled by default and must be enabled explicitly.
 
-`client` and `server` compile independently, including with `tls`, `kcp`, `kcp-tls`, or `spate`. With no features enabled, the crate builds without either transport API. Examples, integration tests, and benchmark targets require their declared roles; CI also retains `kcp,tls` without `kcp-tls`, `client,server,spate,tls`, and `client,server,spate,kcp` to verify that unapproved runtime combinations fail explicitly. Spate cannot be combined with KCP or TLS; no transport mode falls back to another.
+`client` and `server` compile independently, including with `tls`, `kcp`, `kcp-tls`, `spate`, or `spate-tls`. With no features enabled, the crate builds without either transport API. Examples, integration tests, and benchmark targets require their declared roles; CI also retains `kcp,tls` without `kcp-tls`, `client,server,spate,tls` without `spate-tls`, and `client,server,spate,kcp` to verify that unapproved runtime combinations fail explicitly. Spate cannot be combined with KCP; combining Spate with TLS requires `spate-tls`, and no transport mode falls back to another.
 
 The metrics HTTP endpoint accepts TCP-fragmented request lines for `/metrics` and `/health`.
 Each request line must end with CRLF within 1024 bytes and 5 seconds; oversized or incomplete
@@ -310,9 +313,10 @@ requests close the connection. Unknown paths still return HTTP 404.
 With `server` enabled, accepted server connections, active/closed/setup-failed
 connections, decoded frames, completed response writes, frame sizes and handler
 durations are collected automatically. The byte counters measure successful
-server-side frame I/O, including partial writes and framing, but exclude TLS
-handshakes, encryption overhead and TCP retransmissions. Clients and the metrics
-HTTP listener do not contribute to these counters.
+server-side frame I/O, including partial writes and framing; TLS and Spate+TLS
+count decrypted framework bytes, and all transports exclude handshakes, encryption
+overhead, KCP/Spate ACKs, retransmissions, DPLPMTUD probes and TCP/UDP/IP headers.
+Clients and the metrics HTTP listener do not contribute to these counters.
 
 Remove manual increments of these built-in counters when upgrading; use separate
 application metric names for business events. Process memory, threads, queue size
@@ -341,7 +345,7 @@ and OS retransmissions still require an external/manual collector. See
 | `with_recv_buffer_size()` | Receive buffer (bytes) | `8192` |
 | `with_send_buffer_size()` | Send buffer (bytes) | `8192` |
 | `with_kcp()` *(feature `kcp`)* | Select plaintext KCP instead of TCP (see [KCP guide](docs/kcp.md)) | off |
-| `with_spate()` *(feature `spate`)* | Select plaintext Spate UDP instead of TCP (cannot be combined with KCP or TLS) | off |
+| `with_spate()` *(feature `spate`)* | Select Spate UDP instead of TCP (combine with `with_tls` via `spate-tls`; cannot be combined with KCP) | off |
 | `with_tls()` *(feature `tls`)* | Enable TLS 1.3 with a `TlsServerConfig` | off |
 | `with_tls_cert_paths()` *(feature `tls`)* | Enable TLS 1.3 from PEM cert/key paths | off |
 
@@ -366,7 +370,7 @@ Every response is flushed, including small TLS responses; zero disables the dead
 | `with_reconnect_interval_secs()` | Delay between attempts (s) | `1` |
 | `with_connect_timeout_secs()` | Per-attempt connect/TLS-handshake timeout (s) | `3` |
 | `with_kcp()` *(feature `kcp`)* | Select plaintext KCP instead of TCP (see [KCP guide](docs/kcp.md)) | off |
-| `with_spate()` *(feature `spate`)* | Select plaintext Spate UDP instead of TCP (cannot be combined with KCP or TLS) | off |
+| `with_spate()` *(feature `spate`)* | Select Spate UDP instead of TCP (combine with `with_tls` via `spate-tls`; cannot be combined with KCP) | off |
 | `with_tls()` *(feature `tls`)* | Enable TLS 1.3 with a `TlsClientConfig` (CA, SNI, mTLS) | off |
 
 The client flushes each frame, so TLS backpressure does not leave the last request waiting
@@ -459,12 +463,13 @@ Spate is an additional **opt-in plaintext UDP transport** built on the pinned
 configuration; handlers, framing, routes, state, middleware and session APIs are
 unchanged. A single instance listens on one transport only.
 
-Spate is **plaintext and unauthenticated**, and it is not compatible with
+Plain Spate is **unauthenticated**, and it is not compatible with
 standard QUIC, KCP or raw upstream high-level API users. HELLO
-`\0lynn-spate/1` only confirms adapter readiness, not identity. Use it only on
-trusted networks; use TCP+TLS or `kcp-tls` for untrusted networks. `spate` cannot
-be combined with `kcp` or `tls`: server and client reject that configuration at
-runtime with `LynnError::Config` (`Spate cannot be combined with KCP` /
+`\0lynn-spate/1` only confirms adapter readiness, not identity. Use plaintext
+Spate only on trusted networks; use `spate-tls` (see below), TCP+TLS or
+`kcp-tls` for untrusted networks. `spate` cannot be combined with `kcp`; without
+`spate-tls`, combining `with_spate` with TLS is also rejected at runtime with
+`LynnError::Config` (`Spate cannot be combined with KCP` /
 `Spate cannot be combined with TLS`); there is no automatic fallback to TCP.
 
 ```rust
@@ -567,6 +572,57 @@ The [independent-process comparison](docs/kcp-tls-performance.md) records all th
 transports, connection setup, allocations, CPU and RSS, including failed rounds.
 Its local 18-cell rerun matched 1,622,486 requests and responses; loopback results
 and short measurement windows do not establish public-network performance.
+
+### Spate + TLS 1.3 (feature `spate-tls`)
+
+Enable `features = ["spate-tls"]` on both endpoints and configure **both** builders
+with Spate and TLS. For an isolated role, use `default-features = false` and
+`features = ["client", "spate-tls"]` or `["server", "spate-tls"]`.
+The following snippet builds the paired configuration; certificate files are
+loaded when starting each endpoint:
+
+```rust
+use lynn_tcp::{
+    lynn_client::LynnClientConfigBuilder,
+    lynn_server::LynnServerConfigBuilder,
+    lynn_spate::SpateConfig,
+    lynn_tls::{TlsClientConfigBuilder, TlsServerConfig},
+};
+
+let server = LynnServerConfigBuilder::new()
+    .with_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .with_tls(TlsServerConfig::new("server.pem", "server.key"))
+    .build();
+let client = LynnClientConfigBuilder::new()
+    .with_server_addr("127.0.0.1:9177")?
+    .with_spate(SpateConfig::default())
+    .with_tls(TlsClientConfigBuilder::new().with_ca_cert_path("ca.pem").build())
+    .build();
+```
+
+The server certificate must contain the destination IP SAN, or set an explicit
+`server_name` matching its DNS SAN. Optional mTLS reuses `with_client_ca` and a
+paired client certificate/key. Spate+TLS rejects `danger_accept_invalid_certs`,
+disables session resumption and 0-RTT, and exposes a connected client only after
+the server confirms TLS authentication. Handshake work is bounded outside business
+workers; one client attempt deadline covers Spate HELLO, TLS and the encrypted
+confirmation. Both endpoints must use the secure HELLO mode `\0lynn-spate/2`.
+
+TLS protects the Lynn business byte stream. **Spate CIDs, ACKs, retransmissions,
+HELLO and TLS readiness control fields remain unauthenticated**, and the native
+`spate-udp 0.1.2026121818` boundaries still apply: no in-order receive flow control,
+unvalidated connection migration, non-disableable DPLPMTUD probing, and late datagrams
+from a closed connection can reopen an inbound route subject to admission quotas.
+This is not a DoS defense or proof of application delivery. See
+[Spate+TLS configuration, migration and security boundaries](docs/spate-tls.md).
+
+```sh
+cargo run --example spate_tls_echo --features spate-tls
+```
+
+No separate independent-process performance comparison is included; loopback tests
+are not a performance claim relative to TCP+TLS or KCP+TLS.
 
 ### TLS 1.3 Encryption (feature `tls`)
 
@@ -682,7 +738,7 @@ Both client and server reject malformed frame headers, lengths, and trailers and
 Obtain `let broadcast = server.broadcast_handle()` before `server.start()` consumes the server.
 Application-owned background work can call `broadcast.broadcast(method_id, payload: Bytes)`
 without receiving a client request. The clonable handle uses that server's frame markers and
-works over TCP, TLS or KCP. See [`background_broadcast`](examples/background_broadcast.rs)
+works over TCP, TLS, KCP, Spate or Spate+TLS. See [`background_broadcast`](examples/background_broadcast.rs)
 (`cargo run --example background_broadcast`) for an application-owned periodic task.
 
 Each call snapshots online connections and makes one non-waiting attempt per bounded write
@@ -706,7 +762,7 @@ and cancellation; the library provides no timer, retry policy or delivery guaran
 `SessionHandle` bound before the request was queued. After a handler returns, background
 work can call `try_send(method_id, Bytes)` for `Enqueued`, `Full` or `Closed` without waiting
 for queue capacity. Identity never follows address reuse or another server instance.
-Payload limits, instance frame markers, TCP/TLS/KCP/KCP+TLS writers and send metrics are shared
+Payload limits, instance frame markers, TCP/TLS/KCP/KCP+TLS/Spate/Spate+TLS writers and send metrics are shared
 with ordinary responses; incoming middleware does not run for outgoing pushes. Once server
 draining begins, valid-size session pushes return `Closed`; earlier enqueues remain in the drain.
 
@@ -717,7 +773,9 @@ Handles and observers retain no server owner, transport or AppState. Close is no
 confirmation or a guarantee that all handler side effects stopped. Compare session IDs
 before removing an application record that a reconnect may have replaced.
 For KCP+TLS, observation waits for both TLS halves and the underlying KCP driver;
-private pushes use the same authenticated connection.
+private pushes use the same authenticated connection. For Spate+TLS, observation waits
+for both TLS halves and the Spate completion wrapper (an approximate wrapper release),
+and private pushes reuse the same authenticated Spate connection.
 
 Authorize requests before storing private push capability. Return from the handler before
 waiting for final close in a background task; waiting while holding a request permit can

@@ -439,19 +439,24 @@ impl<'a> LynnServer<'a> {
                 let secure_kcp = false;
                 #[cfg(feature = "kcp-tls")]
                 let secure_kcp = self.lynn_config.kcp.is_some();
+                #[cfg(not(feature = "spate-tls"))]
+                let secure_spate = false;
+                #[cfg(feature = "spate-tls")]
+                let secure_spate = self.lynn_config.spate.is_some();
                 let acceptor = Arc::new(
                     crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
-                        tls_config, secure_kcp,
+                        tls_config,
+                        secure_kcp || secure_spate,
                     )?,
                 );
-                #[cfg(feature = "kcp-tls")]
-                if secure_kcp {
-                    Arc::new(StreamAcceptor::KcpTls(acceptor))
+                #[cfg(feature = "spate-tls")]
+                if secure_spate {
+                    Arc::new(StreamAcceptor::SpateTls(acceptor))
                 } else {
-                    Arc::new(StreamAcceptor::Tls(acceptor))
+                    tls_acceptor_variant(acceptor, secure_kcp)
                 }
-                #[cfg(not(feature = "kcp-tls"))]
-                Arc::new(StreamAcceptor::Tls(acceptor))
+                #[cfg(not(feature = "spate-tls"))]
+                tls_acceptor_variant(acceptor, secure_kcp)
             },
             None => Arc::new(StreamAcceptor::Plain),
         };
@@ -515,6 +520,21 @@ impl<'a> LynnServer<'a> {
             },
         }
     }
+}
+
+/// Chooses the TLS acceptor variant for TCP or KCP; Spate-TLS is selected by
+/// the caller before reaching this helper.
+#[cfg(feature = "tls")]
+fn tls_acceptor_variant(
+    acceptor: Arc<tokio_rustls::TlsAcceptor>,
+    secure_kcp: bool,
+) -> Arc<StreamAcceptor> {
+    #[cfg(feature = "kcp-tls")]
+    if secure_kcp {
+        return Arc::new(StreamAcceptor::KcpTls(acceptor));
+    }
+    let _ = secure_kcp;
+    Arc::new(StreamAcceptor::Tls(acceptor))
 }
 
 /// Human-readable note about the TLS state for the startup log line.

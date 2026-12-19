@@ -46,7 +46,10 @@ fn paired_kcp_tls_configuration_matches_both_readmes() {
             .split("```rust\n")
             .filter_map(|block| block.split_once("```"))
             .map(|(code, _)| code)
-            .find(|code| code.contains("lynn_tls::{TlsClientConfigBuilder, TlsServerConfig}"))
+            .find(|code| {
+                code.contains("lynn_kcp::KcpConfig")
+                    && code.contains("lynn_tls::{TlsClientConfigBuilder, TlsServerConfig}")
+            })
             .expect("README must contain the paired KCP+TLS configuration");
         assert_eq!(code_only(snippet), code_only(compiled));
     }

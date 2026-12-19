@@ -335,7 +335,7 @@ impl TcpReactor {
         tcp_config: TcpSocketConfig,
         on_ready: impl FnOnce(),
     ) {
-        #[cfg(feature = "kcp-tls")]
+        #[cfg(any(feature = "kcp-tls", feature = "spate-tls"))]
         let stream_acceptor = params.acceptor.clone();
         #[cfg(any(feature = "kcp", feature = "spate"))]
         let taskpool_size = params.taskpool_size;
@@ -379,6 +379,8 @@ impl TcpReactor {
                         allow_max_connections.copied(),
                         connection_limiter.map(|(_, _, l)| l),
                         self.event_manager.get_global_queue(),
+                        #[cfg(feature = "spate-tls")]
+                        stream_acceptor,
                         self.event_manager.tasks.clone(),
                         taskpool_size,
                     )

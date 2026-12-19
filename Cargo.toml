@@ -57,8 +57,10 @@ metrics=[]
 kcp=["dep:kcp-ovo"]
 kcp-tls=["kcp", "tls"]
 
-# Spate UDP 可靠传输（默认关闭，纯 Spate 传输，不可与 TLS/KCP 混用）
+# Spate UDP 可靠传输（默认关闭，纯 Spate 传输，不可与 KCP 混用）
 spate=["dep:spate-udp"]
+# Spate UDP 上运行 TLS 1.3（启用 spate 与 tls）
+spate-tls=["spate", "tls"]
 
 # TLS 1.3 传输加密（默认关闭，需配置证书并手动开启）
 tls=["dep:tokio-rustls","dep:rustls","dep:rustls-pemfile"]
@@ -205,6 +207,14 @@ required-features = ["server", "client", "spate"]
 name = "readme_spate_config"
 required-features = ["server", "client", "spate"]
 
+[[test]]
+name = "spate_tls_transport"
+required-features = ["server", "client", "spate-tls"]
+
+[[test]]
+name = "readme_spate_tls_config"
+required-features = ["server", "client", "spate-tls"]
+
 [[bin]]
 name = "bench_echo_server"
 required-features = ["server"]
@@ -228,3 +238,7 @@ required-features = ["client", "server", "kcp"]
 [[example]]
 name = "spate_echo"
 required-features = ["client", "server", "spate"]
+
+[[example]]
+name = "spate_tls_echo"
+required-features = ["client", "server", "spate-tls"]

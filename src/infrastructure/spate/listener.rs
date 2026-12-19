@@ -13,11 +13,15 @@ use crate::{
     },
 };
 
-use super::{SPATE_HANDSHAKE_TIMEOUT_SECS, SpateConfig, stream::SpateStream};
+#[cfg(feature = "spate-tls")]
+use crate::infrastructure::tcp::stream::StreamAcceptor;
+
+use super::{Mode, SPATE_HANDSHAKE_TIMEOUT_SECS, SpateConfig, stream::SpateStream};
 
 pub(crate) struct SpateListener {
     endpoint: Endpoint,
     config: SpateConfig,
+    mode: Mode,
 }
 
 impl SpateListener {
@@ -29,6 +33,7 @@ impl SpateListener {
         addr: &str,
         config: SpateConfig,
         max_connections: Option<usize>,
+        mode: Mode,
     ) -> io::Result<Self> {
         let mut endpoint = config.endpoint.clone();
         if let Some(max) = max_connections {
@@ -37,14 +42,20 @@ impl SpateListener {
         Ok(Self {
             endpoint: Endpoint::bind_with_config(addr, endpoint).await?,
             config,
+            mode,
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "listener owns transport admission and bounded TLS setup"
+    )]
     pub(crate) async fn run(
         self,
         max: Option<usize>,
         limiter: Option<Arc<ConnectionLimiter>>,
         queue: ReactorEventSender,
+        #[cfg(feature = "spate-tls")] acceptor: Arc<StreamAcceptor>,
         tasks: ServerTasks,
         max_handshakes: usize,
     ) {
@@ -116,28 +127,32 @@ impl SpateListener {
             let queue = queue.clone();
             let setup_tasks = tasks.clone();
             let flush_timeout = self.config.flush_timeout;
+            let mode = self.mode;
+            #[cfg(feature = "spate-tls")]
+            let acceptor = acceptor.clone();
             tasks.spawn(async move {
                 let _handshake_permit = handshake_permit;
                 let deadline = admission + Duration::from_secs(SPATE_HANDSHAKE_TIMEOUT_SECS);
                 let handshake = tokio::select! {
                     biased;
                     _ = setup_tasks.draining() => return,
-                    result = tokio::time::timeout_at(
-                        deadline,
-                        SpateStream::accept(connection, flush_timeout),
-                    ) => result,
+                    result = tokio::time::timeout_at(deadline, async {
+                        let stream = SpateStream::accept(connection, flush_timeout, mode).await?;
+                        #[cfg(feature = "spate-tls")]
+                        if matches!(mode, Mode::Tls) {
+                            return Ok(acceptor.accept(LynnStream::Spate(stream), addr).await);
+                        }
+                        Ok::<_, io::Error>(Some(LynnStream::Spate(stream)))
+                    }) => result,
                 };
                 match handshake {
-                    Ok(Ok(stream)) => {
+                    Ok(Ok(Some(stream))) => {
                         let Some(_admission) = setup_tasks.try_admit() else {
                             return;
                         };
-                        queue.push(ReactorEvent::crate_new_socket_event(
-                            LynnStream::Spate(stream),
-                            addr,
-                            permit,
-                        ));
+                        queue.push(ReactorEvent::crate_new_socket_event(stream, addr, permit));
                     },
+                    Ok(Ok(None)) => {},
                     Ok(Err(error)) => warn!("Spate handshake with {addr} failed: {error}"),
                     Err(_) => warn!("Spate handshake with {addr} timed out"),
                 }

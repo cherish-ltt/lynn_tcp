@@ -57,7 +57,7 @@ pub(crate) fn build_server_acceptor(config: &TlsServerConfig) -> Result<TlsAccep
 
 pub(crate) fn build_server_acceptor_mode(
     config: &TlsServerConfig,
-    secure_kcp: bool,
+    secure_transport: bool,
 ) -> Result<TlsAcceptor> {
     let certs = load_certs(&config.cert_path)?;
     let key = load_private_key(&config.key_path)?;
@@ -81,7 +81,7 @@ pub(crate) fn build_server_acceptor_mode(
         .with_single_cert(certs, key)
         .map_err(|e| LynnError::tls(format!("invalid server certificate/key pair: {e}")))?;
 
-    if secure_kcp {
+    if secure_transport {
         server_config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         server_config.send_tls13_tickets = 0;
         server_config.max_tls13_tickets = 0;
@@ -108,11 +108,11 @@ pub(crate) fn build_client_tls(config: &TlsClientConfig, fallback_addr: &str) ->
 pub(crate) fn build_client_tls_mode(
     config: &TlsClientConfig,
     fallback_addr: &str,
-    secure_kcp: bool,
+    secure_transport: bool,
 ) -> Result<ClientTls> {
-    if secure_kcp && config.danger_accept_invalid_certs {
+    if secure_transport && config.danger_accept_invalid_certs {
         return Err(LynnError::config(
-            "KCP TLS requires certificate verification",
+            "TLS over UDP requires certificate verification",
         ));
     }
     let server_name = resolve_server_name(config, fallback_addr)?;
@@ -149,7 +149,7 @@ pub(crate) fn build_client_tls_mode(
         },
     };
 
-    if secure_kcp {
+    if secure_transport {
         client_config.resumption = rustls::client::Resumption::disabled();
         client_config.enable_early_data = false;
     }

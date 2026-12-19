@@ -13,7 +13,7 @@ use tokio::{
     sync::watch,
 };
 
-use super::{HELLO, STREAM_ID, SpateConfig};
+use super::{Mode, STREAM_ID, SpateConfig};
 
 type Flush = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
@@ -51,6 +51,7 @@ impl SpateStream {
     pub(crate) async fn accept(
         connection: Connection,
         flush_timeout: Option<Duration>,
+        mode: Mode,
     ) -> io::Result<Self> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -66,21 +67,26 @@ impl SpateStream {
                 "unexpected Spate stream id",
             ));
         }
-        let mut hello = [0; HELLO.len()];
+        let expected = mode.hello();
+        let mut hello = vec![0; expected.len()];
         stream.read_exact(&mut hello).await?;
-        if hello != HELLO {
+        if hello.as_slice() != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid Spate HELLO",
             ));
         }
-        stream.write_all(HELLO).await?;
+        stream.write_all(expected).await?;
         connection.flush().await?;
         Ok(Self::new(stream, connection, None, flush_timeout))
     }
 
     #[cfg(feature = "client")]
-    pub(crate) async fn connect(peer: SocketAddr, config: &SpateConfig) -> io::Result<Self> {
+    pub(crate) async fn connect(
+        peer: SocketAddr,
+        config: &SpateConfig,
+        mode: Mode,
+    ) -> io::Result<Self> {
         use std::{
             collections::hash_map::RandomState,
             hash::{BuildHasher, Hasher},
@@ -100,11 +106,12 @@ impl SpateStream {
         };
         let connection = endpoint.connect(peer, cid).await?;
         let mut stream = connection.open_stream(STREAM_ID).await?;
-        stream.write_all(HELLO).await?;
+        let expected = mode.hello();
+        stream.write_all(expected).await?;
         connection.flush().await?;
-        let mut echo = [0; HELLO.len()];
+        let mut echo = vec![0; expected.len()];
         stream.read_exact(&mut echo).await?;
-        if echo != HELLO {
+        if echo.as_slice() != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid Spate HELLO echo",

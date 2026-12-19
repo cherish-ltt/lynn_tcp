@@ -6,7 +6,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{HELLO, SpateConfig};
+use super::{HELLO, Mode, SpateConfig};
 
 #[test]
 fn defaults_and_validation_cover_single_stream_and_bounded_flush() {
@@ -62,12 +62,12 @@ async fn pair_with(
     };
     let accept = async {
         let connection = server_endpoint.accept().await.unwrap();
-        super::stream::SpateStream::accept(connection, flush_timeout)
+        super::stream::SpateStream::accept(connection, flush_timeout, Mode::Plain)
             .await
             .unwrap()
     };
     let connect = async {
-        super::stream::SpateStream::connect(addr, &config)
+        super::stream::SpateStream::connect(addr, &config, Mode::Plain)
             .await
             .unwrap()
     };
@@ -207,9 +207,12 @@ async fn connect_rejects_invalid_echo_and_bad_client_hello() {
         connection.flush().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
     });
-    let error = match timeout(Duration::from_secs(2), SpateStream::connect(addr, &config))
-        .await
-        .unwrap()
+    let error = match timeout(
+        Duration::from_secs(2),
+        SpateStream::connect(addr, &config, Mode::Plain),
+    )
+    .await
+    .unwrap()
     {
         Err(error) => error,
         Ok(_) => panic!("invalid HELLO echo must fail"),
@@ -233,7 +236,7 @@ async fn connect_rejects_invalid_echo_and_bad_client_hello() {
     };
     let accept = async {
         let connection = server.accept().await.unwrap();
-        SpateStream::accept(connection, config.flush_timeout).await
+        SpateStream::accept(connection, config.flush_timeout, Mode::Plain).await
     };
     let (result, ()) = timeout(Duration::from_secs(2), async {
         tokio::join!(accept, bad_hello)
@@ -260,7 +263,7 @@ async fn connect_times_out_when_peer_never_echoes_hello() {
     };
     let result = timeout(
         Duration::from_millis(120),
-        SpateStream::connect(addr, &config),
+        SpateStream::connect(addr, &config, Mode::Plain),
     )
     .await;
     assert!(result.is_err(), "connect must wait for the HELLO echo");
@@ -301,14 +304,24 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
         endpoint: fast_config(),
         flush_timeout: Some(Duration::from_secs(2)),
     };
-    let listener = SpateListener::bind("127.0.0.1:0", config, Some(1))
+    let listener = SpateListener::bind("127.0.0.1:0", config, Some(1), Mode::Plain)
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let queue = crate::application::server::lynn_server::ReactorEventSender::new();
     let limiter = Arc::new(ConnectionLimiter::new(0, 1));
     let (_owner, tasks) = ServerTasks::new();
-    let task = tokio::spawn(listener.run(Some(1), Some(limiter), queue.clone(), tasks, 1));
+    #[cfg(feature = "spate-tls")]
+    let acceptor = Arc::new(crate::infrastructure::tcp::stream::StreamAcceptor::Plain);
+    let task = tokio::spawn(listener.run(
+        Some(1),
+        Some(limiter),
+        queue.clone(),
+        #[cfg(feature = "spate-tls")]
+        acceptor,
+        tasks,
+        1,
+    ));
 
     // A malformed HELLO fails the handshake and must release every admission permit.
     let endpoint = Endpoint::bind_with_config("127.0.0.1:0", fast_config())

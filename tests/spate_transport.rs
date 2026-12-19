@@ -282,7 +282,7 @@ async fn invalid_config_and_udp_bind_errors_are_explicit() {
         );
     }
 
-    #[cfg(feature = "tls")]
+    #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
     {
         let config = LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")

@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use spate_udp::EndpointConfig;
 
-/// Optional Spate UDP session settings. Spate is plaintext and does not
-/// authenticate peers; deploy it only on trusted networks.
+/// Optional Spate UDP session settings. Plain Spate is unauthenticated; with
+/// the `spate-tls` feature and TLS configured it runs over TLS 1.3. Plaintext
+/// mode must only be deployed on trusted networks.
 #[derive(Clone, Debug)]
 pub struct SpateConfig {
     /// Underlying spate-udp endpoint settings.
