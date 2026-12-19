@@ -501,7 +501,14 @@ async fn mode_mismatch_fails_without_fallback_and_owner_cancels_half_handshakes(
                     std::future::pending::<()>().await;
                 }));
             }
-            sleep(Duration::from_millis(100)).await;
+            timeout(Duration::from_secs(2), async {
+                while METRICS.connections.active.get() < 3.0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("two half handshakes plus one authenticated connection must become active");
+            sleep(Duration::from_millis(50)).await;
             assert_eq!(
                 METRICS.connections.active.get(),
                 3.0,
