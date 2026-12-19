@@ -26,14 +26,14 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-### v2.8.0 - Event-Driven Reactor, Zero-Copy I/O & Code Slimming
+### v2.9.0 - TLS 1.3 over Spate UDP (`spate-tls`)
 
-- **Event-Driven Reactor & Lock-Free Dispatch**: Replaces the 512-worker sleep-backoff polling pool with the event-driven `EventManager` dispatcher; converts `Activity` and `LastActive` heartbeats to lock-free atomics (`AtomicUsize` / `AtomicU64`), `ServerTasks` shutdown admission to 16 cache-line-aligned shards, and `RateLimiter` to lock-free `DashMap<IpAddr, VecDeque<Instant>>`. Adds an O(1) frozen flat route table (`0..256`), borrowed `ParamContext<'_>` with inline first-poll synchronous fast path, single-`Arc` `SessionHandle`, and in-place `socket2::SockRef` socket tuning.
-- **Full-Duplex `into_split` & Zero-Copy `Bytes` Pipeline**: Splits plain TCP streams via `TcpStream::into_split()` to remove `tokio::io::split`'s shared mutex; upgrades default receive reads to 16 KiB direct `BigBufReader::read_from` producing zero-copy `Bytes` slices throughout `InputBufVO` and `LynnUserSignal::SendResponse`; adds 8 KiB server response slab encoding and `write_coalesced` (64 KiB batch flushing when `write_timeout_secs == 0`) with batched Prometheus increments.
-- **Code Slimming & Compatibility**: Removes dead `validation/`, stub `message_codec.rs`, unused `ToLynnError`, production `input_dto_build`, and unused `anyhow`, and consolidates config builders / `LynnStream` / `METRICS` via macros (-14.6% default-feature production LOC). Retains **100% public API compatibility**, all doc-tests, Rust **1.100.1**, `tokio = "=1.54.1"`, `bytes = "=1.12.2"`, optional `kcp-ovo = "=0.11.0"`, and optional `spate-udp = "=0.1.2026121818"`.
-- **v2.8.0 Benchmark Highlights (Apple M1 Pro, macOS loopback, 2026-12-19)**: Model 2 (pipelined) reaches **719k / 719k / 962k / 371k resp/s** at 64–4096 clients (**3.76×–11.60×** over the archived `v2.0.0-rc.3` baseline on the same machine, with every 4096-client cell completing cleanly); Model 1 p99 tail latency drops to `3.968 ms` @256c and `14.766 ms` @1024c. See [docs/benchmark/v2.8.0-apple-m1-pro.json](docs/benchmark/v2.8.0-apple-m1-pro.json).
+- **Optional `spate-tls` feature**: enables `spate` and `tls`; configuring **both** `with_spate(SpateConfig)` and `with_tls(...)` on both endpoints selects TLS 1.3 over Spate. Without `spate-tls`, combining `spate` with `tls` still fails explicitly with `LynnError::Config`; `spate` + `kcp` is always rejected. There is no automatic probing or downgrade.
+- **TLS 1.3 security baseline**: distinct TLS HELLO `\0lynn-spate/2` and encrypted server readiness confirmation `\0lynn-spate-tls/ready`; TLS 1.3 only, mandatory CA and name verification (IP SAN extracted from `SocketAddr` by default, explicit `server_name` wins), `danger_accept_invalid_certs` rejected, resumption/tickets/0-RTT/half-RTT disabled, and optional mTLS with paired certificate/key.
+- **Lifecycle, deadlines and draining**: the client's single `connect_timeout_secs` deadline covers Spate, TLS and the encrypted confirmation (no `Connected` before confirmation); server handshakes run outside business workers, bounded by the worker count with a 10-second total deadline from admission, are cancelled while draining, and release every permit on failure, timeout or cancellation. Clean shutdown sends `close_notify` before the acknowledged Spate FIN, and EOF without `close_notify` is a truncation error; metrics count decrypted framework bytes, and `SessionObserver` waits for both TLS halves and Spate completion.
+- **Docs, example and regression**: new `spate_tls_echo` example and [docs/spate-tls.md](docs/spate-tls.md), bilingual README sections, CI feature matrix (`spate-tls`, `client,spate-tls`, `server,spate-tls`, `client,server,spate-tls`) and unit/integration regressions. This release does not include an independent-process performance comparison.
 
-Previous release notes: [v2.7.2 changelog](docs/update_logs/v2.7.2.md), [v2.7.1 changelog](docs/update_logs/v2.7.1.md), [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
+Previous release notes: [v2.8.0 changelog](docs/update_logs/v2.8.0.md), [v2.7.2 changelog](docs/update_logs/v2.7.2.md), [v2.7.1 changelog](docs/update_logs/v2.7.1.md), [v2.7.0 changelog](docs/update_logs/v2.7.0.md), [v2.6.0 changelog](docs/update_logs/v2.6.0.md), [docs/version.md](docs/version.md).
 
 This release pins Rust **1.100.1**, Tokio/bytes **1.54.1/1.12.2**, optional kcp-ovo **0.11.0** and optional spate-udp **0.1.2026121818**.
 TCP stays the default, plain KCP stays unencrypted and unauthenticated, and Spate is an additional opt-in plaintext UDP transport (see [Spate configuration and native limitations](docs/spate.md)); the optional `spate-tls` feature adds TLS 1.3 over Spate (see [Spate+TLS](docs/spate-tls.md)). Existing
@@ -130,7 +130,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.8.0"
+lynn_tcp = "=2.9.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -139,7 +139,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.8.0", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.9.0", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -148,7 +148,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.8.0", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.9.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -630,7 +630,7 @@ TLS is **disabled by default**. Enable the `tls` feature and attach certificates
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.8.0", features = ["tls"] }
+lynn_tcp = { version = "=2.9.0", features = ["tls"] }
 ```
 
 ```rust

@@ -26,14 +26,14 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-### v2.8.0 - 事件驱动反应堆、全链路零拷贝 I/O 与代码精简
+### v2.9.0 - Spate UDP 上的 TLS 1.3（`spate-tls`）
 
-- **事件驱动反应堆与无锁分发**：将 512 worker 退避轮询池替换为单一事件驱动 `EventManager` 调度；将 `Activity` 与会话心跳 `LastActive` 改造为无锁原子量（`AtomicUsize` / `AtomicU64`），`ServerTasks` 停机准入拆分为 16 分片 64 字节对齐槽位，`RateLimiter` 改造为分片无锁 `DashMap<IpAddr, VecDeque<Instant>>`。新增冻结后 O(1) 扁平路由表（`0..256`）、基于借用 `ParamContext<'_>` 的首轮同步快路径、单 `Arc` `SessionHandle` 与原位 `socket2::SockRef` 参数设置。
-- **全双工 `into_split` 与零拷贝 `Bytes` 管线**：明文 TCP 读写路径启用 `TcpStream::into_split()` 消除 `tokio::io::split` 共享互斥锁；默认单次接收上限提升至 16 KiB 并使用 `BigBufReader::read_from` 原位 `read_buf` 与零拷贝 `Bytes` 切片贯穿 `InputBufVO` 与 `SendResponse`；新增 8 KiB 服务端 slab 编码复用与零写超时 `write_coalesced` 64 KiB 批量写入合并及按批 Prometheus 累加。
-- **代码精简与兼容性**：移除未使用的 `validation/`、`message_codec.rs`、`ToLynnError`、`input_dto_build` 及无用依赖 `anyhow`，并用宏折叠配置构建器、`LynnStream` 与 `METRICS` 样板（默认 feature 非测试生产代码精简 **14.6%**）。保持 **100% 公开 API 兼容**、全部文档测试、Rust **1.100.1**、`tokio = "=1.54.1"`、`bytes = "=1.12.2"`、可选 `kcp-ovo = "=0.11.0"` 与可选 `spate-udp = "=0.1.2026121818"` 不变。
-- **v2.8.0 性能基准亮点（Apple M1 Pro，macOS 回环，2026-12-19）**：Model 2（流水线）64–4096 并发分别达到 **719k / 719k / 962k / 371k resp/s**（同机较 `v2.0.0-rc.3` 提升 **3.76×–11.60×** 且 4096 并发稳定完成）；Model 1 p99 尾延迟在 256 与 1024 并发降至 `3.968 ms` 与 `14.766 ms`。详情见 [docs/benchmark/v2.8.0-apple-m1-pro.json](docs/benchmark/v2.8.0-apple-m1-pro.json)。
+- **可选 `spate-tls` feature**：启用 `spate` 与 `tls`；双端**同时**配置 `with_spate(SpateConfig)` 与 `with_tls(...)` 时选择 TLS 1.3 over Spate。未启用 `spate-tls` 时 `spate` 与 `tls` 混用仍显式返回 `LynnError::Config`；`spate` 与 `kcp` 始终拒绝，无自动探测或降级。
+- **TLS 1.3 安全基线**：独立 TLS HELLO `\0lynn-spate/2` 与服务端加密就绪确认 `\0lynn-spate-tls/ready`；仅 TLS 1.3，强制 CA 与名称校验（默认从 `SocketAddr` 提取 IP SAN，显式 `server_name` 优先），拒绝 `danger_accept_invalid_certs`，禁用恢复/tickets/0-RTT/half-RTT，可选 mTLS 成对证书/私钥。
+- **生命周期、期限与排空**：客户端单次 `connect_timeout_secs` 总期限覆盖 Spate、TLS 与加密确认（确认前不发布 `Connected`）；服务端握手在业务 worker 外执行，以 worker 数为上限并从准入起受 10 秒总期限约束，draining 期间取消待决握手，失败/超时/取消释放全部许可。正常关闭先 `close_notify` 再等待 Spate FIN 确认，缺 `close_notify` 的 EOF 视为截断错误；指标统计解密后的框架明文字节，`SessionObserver` 同时等待 TLS 两半与 Spate completion。
+- **文档、示例与回归**：新增 `spate_tls_echo` 示例与 [docs/spate-tls.md](docs/spate-tls.md)；双语 README 章节、CI feature 矩阵（`spate-tls`、`client,spate-tls`、`server,spate-tls`、`client,server,spate-tls`）及单元/集成回归。本版本不包含独立进程性能对照。
 
-历史更新日志见 [v2.7.2 变更日志](docs/update_logs/v2.7.2.md)、[v2.7.1 变更日志](docs/update_logs/v2.7.1.md)、[v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
+历史更新日志见 [v2.8.0 变更日志](docs/update_logs/v2.8.0.md)、[v2.7.2 变更日志](docs/update_logs/v2.7.2.md)、[v2.7.1 变更日志](docs/update_logs/v2.7.1.md)、[v2.7.0 变更日志](docs/update_logs/v2.7.0.md)、[v2.6.0 变更日志](docs/update_logs/v2.6.0.md) 与 [docs/version.md](docs/version.md)。
 
 本版本锁定 Rust **1.100.1**、Tokio/bytes **1.54.1/1.12.2**、可选 kcp-ovo **0.11.0** 与可选 spate-udp **0.1.2026121818**。
 TCP 保持默认，明文 KCP 仍不加密、不认证；Spate 是额外的显式启用明文 UDP 传输（详见 [Spate 配置与原生限制](docs/spate.md)），可选 `spate-tls` feature 在其上运行 TLS 1.3（详见 [Spate+TLS](docs/spate-tls.md)）。现有 Handler 与合法帧格式继续支持。
@@ -125,7 +125,7 @@ TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.8.0"
+lynn_tcp = "=2.9.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -134,7 +134,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.8.0", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.9.0", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -143,7 +143,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.8.0", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.9.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -583,7 +583,7 @@ TLS **默认关闭**。启用 `tls` feature 并配置证书即手动开启 —�
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.8.0", features = ["tls"] }
+lynn_tcp = { version = "=2.9.0", features = ["tls"] }
 ```
 
 ```rust

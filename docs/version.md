@@ -1,5 +1,29 @@
 # Version Note
 
+### v2.9.0
+
+#### v2.9.0
+
+Release notes dated 2026-12-19. This minor release adds the opt-in `spate-tls` feature, running TLS 1.3 over the existing Spate UDP transport with certificate identity verification and optional mTLS, while keeping Rust **1.100.1** (`tokio =1.54.1`, `bytes =1.12.2`, `kcp-ovo =0.11.0`, `spate-udp =0.1.2026121818`) and existing transports unchanged. See the [full changelog](update_logs/v2.9.0.md) and [Spate+TLS guide](spate-tls.md).
+
+1.feat — Spate UDP + TLS 1.3 (feature `spate-tls`)
+
+- Add `spate-tls = ["spate", "tls"]`; both endpoints configuring `with_spate(SpateConfig)` and `with_tls(...)` select TLS-over-Spate. Without `spate-tls`, combining `spate` with `tls` still returns `LynnError::Config` (`Spate cannot be combined with TLS`); `spate` + `kcp` is always rejected. No auto-probing or downgrade.
+- Keep plaintext HELLO `\0lynn-spate/1`; TLS mode uses distinct HELLO `\0lynn-spate/2` and server encrypted readiness confirmation `\0lynn-spate-tls/ready` written and flushed outside business workers before entering the reactor/online table.
+- Security baseline: TLS 1.3 only; mandatory CA and name verification (IPv4/IPv6 IP SAN extracted from `SocketAddr` by default, explicit `server_name` wins); `danger_accept_invalid_certs` rejected (`TLS over UDP requires certificate verification`); resumption, tickets, 0-RTT and half-RTT application data disabled; optional mTLS keeps paired client certificate/key validation.
+- Client `with_connect_timeout_secs` is a single total deadline covering Spate bind/HELLO, TLS handshake and encrypted confirmation; `ConnectionState` reports `Connected` only after confirmation, retries use a fresh UDP socket/CID and TLS session, and cancellation/failure releases the socket, upstream actor and permits.
+- Server handshakes are bounded by `server_max_reactor_taskpool_size` with a 10-second total deadline from admission, retain global/per-IP/rate permits and `try_admit`, cancel pending handshakes while draining and release all permits/routes on failure, timeout or cancellation.
+- `SpateStream::poll_flush` remains bounded by `flush_timeout` (default 30 s, zero rejected); clean shutdown sends `close_notify` before the acknowledged Spate FIN and EOF without `close_notify` is a truncation error; add `LynnStream::SpateTls(Box<TlsStream<SpateStream>>)`, decrypted framework-byte metrics via `MeasuredIo`, and `SessionObserver` waiting on both TLS halves plus `SpateStream::completion()`. Native Spate boundaries remain documented (unauthenticated CID/ACK/retransmit/HELLO/`TLS_READY`, no in-order receive flow control, unvalidated migration, non-disableable DPLPMTUD, approximate completion observation).
+
+2.test / docs / ci — regressions, docs, example and CI matrix
+
+- Add `src/infrastructure/spate/tls_tests.rs`, `tls_lifecycle_tests.rs`, `tls_frame_tests.rs`, `tls_session_tests.rs`, `tls_draining_tests.rs`, `tests/spate_tls_transport.rs` and `tests/readme_spate_tls_config.rs`; fix temp-directory races in the shared TLS test certificate helper.
+- Add `docs/spate-tls.md` and `examples/spate_tls_echo.rs`; update bilingual READMEs, `docs/spate.md`, `docs/kcp.md`, `docs/session-handles.md`, `docs/graceful-shutdown.md`, `METRICS.md` and `AGENTS.md` (§10.35); extend the CI feature matrix with `spate-tls`, `client,spate-tls`, `server,spate-tls` and `client,server,spate-tls` while retaining `client,server,spate,tls` to verify rejection without `spate-tls`. No independent-process performance comparison is included.
+
+3.compatibility and verification
+
+- Default TCP behavior, plaintext Spate wire format, public APIs and existing features remain compatible; toolchain and pinned dependencies are unchanged.
+
 ### v2.8.0
 
 #### v2.8.0
