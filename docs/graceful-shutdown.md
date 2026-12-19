@@ -15,7 +15,8 @@
 4. TCP 完成写入及 shutdown；TLS 完成 flush 和 `close_notify`；KCP 保留已有会话的 UDP 分派、
    DATA/ACK/EOF 和重传，直到本地输出与 EOF 获得传输 ACK；监听器在传输两半及 driver 实际
    释放前继续存活。KCP+TLS 先发送 `close_notify` 再等待有序 KCP EOF 确认，待决认证在
-   准入边界处取消。以上步骤仍受同一总期限约束。
+   准入边界处取消。Spate+TLS 先发送 `close_notify` 再执行 Spate FIN 及 ACK 刷新，待决
+   TLS 握手同样在准入边界处取消；以上步骤仍受同一总期限约束。
 5. 结束或超时后取消剩余 worker 和后台任务，并等待可取消任务、传输、KCP driver、连接配额和
    框架持有的 AppState 引用释放后返回；会话观察器已能观察到本地 transport 两端及 KCP driver
    的最终关闭。外部持有的 AppState 引用仍由应用管理。
@@ -66,8 +67,10 @@ cargo run --example graceful_shutdown --no-default-features --features server
 跨线程读半部析构门闩另验证 TCP 和真实 KCP EOF ACK 后的完成通知不会提前关闭监听器，
 实际 KCP listener 异常关闭仍须记录失败；
 EOF 等待队列容量后进入 draining 时仍须经过全局屏障，期间队列关闭明确记录失败。
-组合回归验证定向推送在排空边界后返回 `Closed`，已有满队列也不能继续准入；TCP/TLS/KCP/KCP+TLS 的
+组合回归验证定向推送在排空边界后返回 `Closed`，已有满队列也不能继续准入；TCP/TLS/KCP/KCP+TLS/Spate+TLS 的
 排空或超时返回前，会话观察器须已通知实际 transport 两端和 driver 释放。
+`src/infrastructure/spate/tls_draining_tests.rs` 使用真实 mTLS 覆盖 Spate+TLS 的定向推送、广播、
+响应、`close_notify`/FIN、待决半握手取消、缺失响应 ACK 超时与 observer/许可回收。
 `src/infrastructure/kcp/tls_draining_tests.rs` 使用真实 mTLS 校验停机前已入队的定向推送、广播和
 响应，观察干净 TLS EOF 和 `Drained`；阻断客户端到服务端的 UDP（包含 ACK）时，即使客户端已读到响应，仍须返回
 `TimedOut`。待决认证取消另在 owner 保持存活时验证 driver 与连接许可回收。

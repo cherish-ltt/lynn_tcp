@@ -1,0 +1,97 @@
+# Spate UDP + TLS 1.3 配置与边界
+
+`spate-tls` 在本项目 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 `spate-udp 0.1.2026121818`、`tokio-rustls 0.26.5` 和 `rustls 0.23.45`，不引入新的密码库。明文 Spate 适配、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
+
+该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，且 Spate 上游没有按序接收流控、连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
+
+## 兼容矩阵
+
+feature 只决定可编译能力，builder 决定运行时传输；单实例只监听所选传输。
+
+| 编译 feature | 运行时配置 | 结果 |
+|---|---|---|
+| 默认 | 不配置 KCP/TLS/Spate | TCP |
+| `tls` | `with_tls` | TCP+TLS 1.3 |
+| `spate` | 仅 `with_spate` | 原明文 Spate，HELLO `\0lynn-spate/1` |
+| `spate,tls`，不启用 `spate-tls` | 同时配置 Spate/TLS | 显式拒绝：`Spate cannot be combined with TLS` |
+| `spate-tls` | 仅 `with_spate` | 原明文 Spate，HELLO `\0lynn-spate/1` |
+| `spate-tls` | 仅 `with_tls` | TCP+TLS 1.3 |
+| `spate-tls` | 同时配置 Spate/TLS | Spate+TLS，HELLO `\0lynn-spate/2` |
+
+`spate-tls` 默认关闭，启用它会同时启用 `spate`、`tls`。独立角色应使用 `default-features = false` 和 `features = ["client", "spate-tls"]` 或 `["server", "spate-tls"]`。该检查只在运行时进行，**不使用 `compile_error!`**，因为 CI 的 `--all-features` 会同时启用 `tls`、`kcp`、`kcp-tls`、`spate` 与 `spate-tls`。`with_spate` 与 `with_kcp` 的混用始终显式拒绝（`Spate cannot be combined with KCP`）。双端必须使用本适配和同一种模式；不兼容标准 QUIC、KCP、上游高层 Stream/Listener 或旧明文对端，没有模式自动探测或降级。
+
+## 双端配置与迁移
+
+可编译的双端配置示例在 [英文 README](../README.md#spate--tls-13-feature-spate-tls) 和 [中文 README](../README_ZH.md#spate--tls-13feature-spate-tls)，由 `readme_spate_tls_config` 回归保证一致。
+
+1. 两端启用 `spate-tls`，保留原 `with_spate(SpateConfig)`、帧标记、路由和状态注册。
+2. 服务端同时添加 `with_tls(TlsServerConfig::new("server.pem", "server.key"))`，使用有效 PEM 证书链和对应私钥。
+3. 客户端同时添加 `with_tls(TlsClientConfigBuilder::new().with_ca_cert_path("ca.pem").build())`。CA 是必需的，不读取系统信任库作为隐式后备。
+4. 默认验证连接地址的 IPv4/IPv6 IP SAN；验证 DNS 身份时显式设置 `server_name`。地址仍用于 UDP 连接，名称只用于 TLS 身份校验。
+5. mTLS 在服务端使用 `with_client_ca("client_ca.pem")`；客户端通过现有 TLS builder 同时配置证书和私钥。只有一项、错误链、过期证书、错误 CA/名称均导致失败。
+6. 先取得 `server.startup_handle()`，再启动服务并等待真实绑定地址；处理 `start() -> Result<()>`。客户端仍沿用 `start()` 与连接状态 API，配置或认证失败不会开放可用 sender。builder 构造成功不代表证书已加载或认证成功。
+
+安全模式拒绝 `danger_accept_invalid_certs=true`（错误为 `TLS over UDP requires certificate verification`）；既有 TCP+TLS 的开发专用开关不变。密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
+
+## 认证、期限与资源所有权
+
+客户端的一次尝试依次完成 Spate 绑定、`\0lynn-spate/2` HELLO 回显、TLS 1.3 握手、读取加密的固定服务端确认（`\0lynn-spate-tls/ready`）。TLS 1.3 客户端自身握手完成时，服务端仍可能拒绝其最终 mTLS 身份，所以只有收到服务端认证确认后才允许报告 Connected。确认内容不是业务帧，不进入 Handler 或业务字节指标。
+
+`with_connect_timeout_secs` 对上述阶段使用一个总期限，重试会绑定新的临时 UDP socket 并使用全新 Spate CID 与 TLS 会话。安全模式禁用恢复、tickets、0-RTT 和 half-RTT 应用数据；不自行管理会话密钥或 nonce。
+
+`subscribe_connection_state()` 的首次 `Connected { generation: 1 }` 也必须等待加密确认。已建立连接中断后先进入 `Reconnecting`，再次完成全部认证后发布递增代次的 `Connected`；重试耗尽发布 `Stopped` 并关闭用户通道。订阅只保留最新快照，可能合并中间变化；未启动或首次认证失败没有订阅，owner 释放后订阅关闭，缓存的 `Connected` 不代表仍然在线。
+
+服务端先限制同时握手数（配置的 worker 数），再保留全局/每 IP/速率配额与 `ServerTasks::try_admit()`，使用受 owner 取消信号管理的任务执行握手，业务 worker 持续处理已认证连接。从安全会话准入开始的总期限为 10 秒，收到数据不会为 TLS 握手续期。认证完成前，连接不会进入可广播的在线表，不执行 Handler。错误、超时或取消会归还配额并释放流，进而取消 Spate `ConnectionActor` 并回收 UDP 路由。
+
+`startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。Spate 没有关闭帧确认：服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不会向对端发送 FIN/close；对端在 `idle_timeout` 到期前可能继续发送迟到数据报。由于上游 `spate-udp` 对未知/已关闭 CID 的合法数据报会重新创建入站路由并触发新连接与握手（Spate 原生边界，受准入配额与 10 秒握手期限约束），迟到数据报可能短暂占用一个连接/握手名额；客户端应主动释放连接，服务端应按实际容量配置配额。这不构成身份认证或抗 DoS 保证。
+
+## 数据预算、刷新与关闭
+
+TLS 记录位于 Spate 字节流之上，可跨多个 Spate 数据块和 UDP 数据报，不把整条 TLS record 直接当作 UDP 数据报。应用 body 上限保持 10 MiB（payload 最大 10 MiB - 5）。与 KCP 不同，Spate 的 DPLPMTUD 会把有效分块从默认 1337 提升至 4096/9181，因此单个 UDP 数据报可能大于 1400 字节。
+
+| 缓冲来源 | 边界与计量口径 |
+|---|---|
+| Spate 连接写通道 | 有界容量 8；单块写分片上限 256 KiB；在途字节上限 512 KiB |
+| Spate demux 批通道 | 128 批；slab 1 MiB |
+| Spate 乱序重组 | `max_stream_ooo_bytes` 默认 4 MiB；**按序就绪队列无界** |
+| rustls 发送缓冲 | 锁定版本对待发明文、待发 TLS 数据分别默认设置 64 KiB 限制；不调用无界 `set_buffer_limit(None)` |
+| TLS 接收和握手状态 | 额外记录、握手、证书链和密码状态；不计入上述 64 KiB，实际分配还取决于证书与读写进度 |
+| 业务帧与队列 | 保留原帧解析、发送队列及 handler 持有的数据；10 MiB 是帧边界，不是连接总内存上限 |
+
+以上是缓冲结构的边界，不是连接总 RSS 上限。Spate 上游把按序就绪数据写入无界 channel，慢读端不会把背压传回对端；应用必须限制请求速率/payload。TLS 层会带来额外分配和复制；压力测试应同时观察进程内存及排队情况，不能只根据单个缓冲限制推算总容量。
+
+逐帧写入会刷新 TLS record，并等待底层 `SpateStream::poll_flush`（`Connection::flush()`，受 `flush_timeout` 约束，默认 30 秒）。单条小消息不依赖下一条业务消息或心跳才发出。`flush_timeout` 超时返回 `Spate flush timed out`；写入/刷新失败结束连接，不重试可能已经部分发送的业务帧。慢读端的排队由无界按序队列承载，取消可结束阻塞并释放 UDP socket。
+
+正常关闭先发送 TLS `close_notify`，再执行 `SpateStream::poll_shutdown`（上游 FIN 入队 + `Connection::flush()` 等待 FIN 及此前数据的传输 ACK，受同一 `flush_timeout` 约束）。缺少 `close_notify` 的底层 EOF 是 TLS 异常截断，不能冒充认证后的干净结束。Drop/abort 仍为强制取消，不保证执行关闭或排空；适配不使用上游 `Connection::close`（只发送一次且不保证收到或确认）。Spate ACK 只表示外层传输确认且本身不认证，应用须另行确认业务成功或持久化。
+
+[原会话句柄](session-handles.md) 的私发复用同一条已认证 Spate+TLS 连接和 writer，不转发给重连后的新会话；入队仍不代表交付。`SessionObserver::closed()` 同时等待 TLS 读写两端及 Spate completion 释放。Spate completion 来自 `SpateStream` 内部的 watch sender，在拆分半部实际析构时同步关闭；它是 wrapper 释放的近似观察，不能证明上游 `ConnectionActor` 已退出或对端已 ACK。句柄和观察器不保活服务端、AppState 或 UDP 监听。
+
+自动网络指标统计 TLS 解密后的 Lynn 框架明文字节（含帧头尾），不包含认证确认、TLS 记录、Spate HELLO/ACK/重传/DPLPMTUD、UDP/IP 头或握手；发送帧计数仍在完整写入并刷新后增加。收到应用回复与远端完成 ACK flush 是不同事件。
+
+## 安全覆盖与剩余边界
+
+TLS 校验业务记录完整性、身份和连接内记录序列；篡改密文或把旧连接的应用记录重放到新连接不能生成已认证业务内容。抓包搜索不含明文只能辅助检查，不能替代 TLS 协议、证书和负面测试。
+
+IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.1.2026121818` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
+
+- **连接迁移无路径校验**：携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`；Lynn 在线表/广播/`InputBufVO` 地址仍以握手初始 `SocketAddr` 为键。TLS 会话不因地址变化重新认证，业务若按地址授权必须自行评估。
+- **没有按序接收流控**：慢读端无界排队，TLS 解密后的数据同样进入该无界队列。
+- **DPLPMTUD 探测不可关闭**：默认 1337 在预热后提升到 4096/9181。
+- **空闲回收**：`idle_timeout` 默认 60 秒，发送与入站数据报都会刷新；不可达对端有在途重传时可能长期不回收。
+
+完整原生限制见 [Spate UDP 传输](spate.md#原生限制与安全边界)。没有 cookie、防源地址伪造、抗放大、拥塞公平性或公网可用性承诺；如果要求认证整个数据报，需要另行评估 DTLS 等方案。
+
+## 验证入口
+
+```sh
+cargo run --example spate_tls_echo --features spate-tls
+cargo test --locked --features spate-tls --test spate_tls_transport --test readme_spate_tls_config
+cargo test --locked --features spate-tls --lib infrastructure::spate::tls_tests
+cargo test --locked --no-default-features --features client,server,spate,tls --test spate_transport
+cargo check --locked --no-default-features --features client,spate-tls --all-targets
+cargo check --locked --no-default-features --features server,spate-tls --all-targets
+```
+
+回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝与模式不匹配、TLS 1.3/full handshake、密文篡改与跨连接重放、close_notify/异常截断、丢包/重复/乱序/延迟代理、客户端加密确认/状态代次/重试耗尽/owner 取消、慢握手与总期限、服务端排空（含待决半握手取消、缺失响应 ACK 超时、observer/驱动释放）及原会话私发隔离。CI 保留不启用 `spate-tls` 的 `client,server,spate,tls` 拒绝分支，并分别构建默认、全 feature 和 `spate-tls` 独立角色组合。
+
+本功能未附独立进程性能对照；上述回归与回环测试不能证明公网、Windows、长期压力或抗 DoS 能力，也不能作为 Spate+TLS 相对 TCP+TLS/KCP+TLS 的性能结论。

@@ -64,7 +64,7 @@ fn main() -> lynn_tcp::Result<()> {
 
 ## 选择与兼容
 
-- TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。`spate` 是独立的明文 UDP 传输，不可与 KCP/TLS 混用，见 [Spate 配置与原生限制](spate.md)。
+- TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。`spate` 是独立的明文 UDP 传输，不可与 KCP 混用；需要加密时启用 `spate-tls` 并同时配置 Spate 与 TLS，见 [Spate 配置与原生限制](spate.md) 与 [Spate+TLS](spate-tls.md)。
 - `kcp-tls` 同样默认关闭，并启用 `kcp` 和 `tls`；只有该 feature 加双端 `with_kcp`/`with_tls` 才选择 TLS-over-KCP。仅启用 `kcp,tls` 仍拒绝运行时同时配置，原 TCP+TLS 不受影响。
 - TCP 专用的 nodelay、keepalive 和 socket buffer 配置不作用于 KCP；KCP 通过 `KcpConfig::protocol` 设置底层参数，框架读写超时继续生效。
 - 业务 handler、AppState、多路由、广播和既有帧格式复用；只改变传输接入。独立角色关闭默认 feature 后使用 `client,kcp` 或 `server,kcp`。

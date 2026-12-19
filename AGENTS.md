@@ -294,6 +294,7 @@ docs/
 ├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
 ├── kcp-v0.11.0-validation.md # kcp-ovo 0.11.0 升级验证与 132 轮三方复测
 ├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
+├── spate-tls.md        # TLS-over-Spate 配置、认证、期限与原生限制边界
 ├── spate-performance.md # TCP/KCP(fast)/Spate (0.1.0) Debian 13 tc netem 弱网基线对照
 ├── spate-v0.1.2026121723-validation.md # spate-udp 0.1.2026121723 升级验证与 132 轮三方复测
 ├── spate-v0.1.2026121818-validation.md # spate-udp 0.1.2026121818 升级验证与 132 轮三方复测
@@ -342,7 +343,8 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.1.2026121818`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP/TLS 运行时互斥，详见 §10.30 / §10.32 / §10.33 | ❌ |
+| `spate` | `spate-udp`（`=0.1.2026121818`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.32 / §10.33 / §10.35 | ❌ |
+| `spate-tls` | `spate` + `tls` | TLS 1.3 over Spate UDP，需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；复用 `spate`、`tls` 依赖，详见 §10.35 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
 
@@ -352,7 +354,7 @@ docs/
 - **mTLS 身份**：服务端证书校验策略不得丢弃显式配置的客户端身份；证书与私钥必须成对配置，两种校验模式均须验证真实 mTLS 握手与残缺身份报错。
 - **TLS 地址名称**：默认校验名称须从结构化 SocketAddr 提取 IP，支持 IPv4/IPv6；显式 server_name 保持优先，回归测试须验证真实 IP SAN 握手且不能关闭证书校验。
 - **AppState 注入**：`LynnServer::with_state(T)` 按 `TypeId` 注册，一个服务可共存多个状态类型；`AppState<T>` 在请求时解析（注册顺序与 `add_router` 无关），未注册时 panic（会被 reactor 的 handler panic 隔离捕获，不影响服务存活），因此状态必须在 `start()` 前注册。
-- **传输抽象**：连接管道统一走 `LynnStream`（明文/TLS/KCP/Spate 枚举），新增传输类型时在枚举上扩展变体并实现 `AsyncRead + AsyncWrite` 委派。
+- **传输抽象**：连接管道统一走 `LynnStream`（明文/TLS/KCP/KCP-TLS/Spate/Spate-TLS 枚举），新增传输类型时在枚举上扩展变体并实现 `AsyncRead + AsyncWrite` 委派。
 
 ### 10.8 独立 feature 构建
 
@@ -518,7 +520,7 @@ docs/
 ### 10.30 Spate UDP 传输
 
 - `spate` 默认关闭，精确锁定 `spate-udp =0.1.0`（MSRV Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；本项目同步锁定 Rust 1.100.1、Tokio `=1.54.1`、bytes `=1.12.2`。当前分支保持 crate 版本 `2.6.0`，不创建 `docs/update_logs/` 日志、不升级版本、不打 tag。
-- 纯 Spate 传输：双端使用 `with_spate(SpateConfig)` 显式选择；服务端 `TransportListener::bind` 与客户端 `ConnectionParams::from_config` 在 `with_spate` 与 `with_kcp` 或 `with_tls` 混用时返回 `LynnError::Config`（`Spate cannot be combined with KCP` / `Spate cannot be combined with TLS`），不得静默回退 TCP 或降级。禁止使用 `compile_error!`，因为 CI `--all-features` 会同时启用 `tls`、`kcp`、`kcp-tls`、`spate`。
+- 纯 Spate 传输：双端使用 `with_spate(SpateConfig)` 显式选择；服务端 `TransportListener::bind` 与客户端 `ConnectionParams::from_config` 在 `with_spate` 与 `with_kcp` 混用时始终返回 `LynnError::Config`（`Spate cannot be combined with KCP`），未启用 `spate-tls` 时 `with_spate` 与 `with_tls` 混用同样返回 `LynnError::Config`（`Spate cannot be combined with TLS`），不得静默回退 TCP 或降级；启用 `spate-tls` 后的 TLS-over-Spate 契约见 §10.35。禁止使用 `compile_error!`，因为 CI `--all-features` 会同时启用 `tls`、`kcp`、`kcp-tls`、`spate`、`spate-tls`。
 - 适配层：HELLO 固定 `\0lynn-spate/1` 双向回显确认就绪；单流 `STREAM_ID = 1`，`SpateConfig::validate()` 强制 `endpoint.max_concurrent_streams == 1`、`flush_timeout` 非零（`None` 表示无限等待）并保留上游 `EndpointConfig::validate()` 错误；默认 `log_migrations = false`、`idle_timeout = Some(60s)`、`flush_timeout = Some(30s)`。
 - `SpateStream` 必须提供真实 `poll_flush` 与 `poll_shutdown`：包装 `Connection::flush()` 并受 `flush_timeout` 约束，超时返回 `ErrorKind::TimedOut`（`Spate flush timed out`）；`poll_shutdown` 先驱动上游 `Stream::poll_shutdown` 入队 FIN，再等待同一期限的 ACK 刷新。`flush` 只代表传输层 ACK，不代表业务交付；失败不重试可能已部分写出的帧。
 - 服务端准入：`SpateListener::bind` 在 `Some(max)` 时把 `endpoint.max_connections` 压到 `<= max.max(1)`，`None` 时仍受上游 `max_connections` 默认 10,000 约束；握手并发以 `server_max_reactor_taskpool_size` 为信号量上限，从准入开始 10 秒总期限，先取得 `ConnectionObservation`、全局/每 IP/速率许可与 `try_admit`，读取/校验 HELLO、回显并 `Connection::flush()`，再次 `try_admit` 后才进入 reactor/在线表；失败、超时、取消须释放全部许可。draining 期间保持 UDP endpoint 存活但丢弃新连接。
@@ -558,3 +560,17 @@ docs/
 - 将事件驱动调度（`EventManager` + 16 分片 64B 对齐 `AdmissionShard` + 无锁 `Activity` + `AtomicU64` `LastActive` + 无锁 `DashMap<IpAddr, VecDeque<Instant>>` 限流 + `FrozenRoutes` O(1) 路由表 + `ParamContext<'_>` 首轮同步快路径）、全链路零拷贝 I/O（`TcpStream::into_split()` + 16 KiB `BigBufReader::read_from` + `Bytes` 切片/传递 + 8 KiB slab `encode_buf` + `write_timeout_secs == 0` 64 KiB 写入合并）与跨分层代码瘦身（移除 `validation/`、`message_codec.rs`、`ToLynnError` 与未用 `anyhow` 依赖；宏精简配置构建器/流委派/Prometheus 注册）归入 `v2.8.0` 并合入 `main`。
 - 补充 `src/application/client/client_write_tests.rs` 缺失的 `#[cfg(feature = "tls")] use tokio::io::AsyncReadExt;`，保持所有 feature 组合编译、文档与 Clippy 严格无告警。
 - 在 Apple M1 Pro（macOS loopback，128 B payload，3 s 预热 + 10 s 测量，64/256/1024/4096 并发）存档标准化基准至 `docs/benchmark/v2.8.0-apple-m1-pro.json`，并同步更新双语 README（新版性能直接展示，历史 `2026.09.05` 与 `v1.1.x/v1.2.x` 性能全部折叠保留）、`METRICS.md`、`docs/kcp.md`、`docs/spate.md`、`docs/version.md` 与 `docs/update_logs/v2.8.0.md`。发布 `v2.8.0` 后须分别核实 GitHub Release 与 crates.io 发布结果。
+
+
+### 10.35 Spate UDP + TLS 1.3（feature `spate-tls`）
+
+- `spate-tls` 默认关闭，启用 `spate` 与 `tls`；双端同时配置 `with_spate(SpateConfig)` 与 `with_tls(...)` 才选择 TLS-over-Spate。未启用 `spate-tls` 时，`with_spate` 与 `with_tls` 混用仍在服务端 `TransportListener::bind` 与客户端 `ConnectionParams::from_config` 返回 `LynnError::Config`（`Spate cannot be combined with TLS`）；`with_spate` 与 `with_kcp` 始终拒绝。禁止 `compile_error!`，CI `--all-features` 同时启用所有传输 feature。
+- 模式与线路：`Mode::{Plain, Tls}`；明文 HELLO `\0lynn-spate/1`，TLS HELLO `\0lynn-spate/2`，TLS 服务端确认 `\0lynn-spate-tls/ready`（`TLS_READY`）。双端模式必须一致，无自动探测或降级；服务端 `StreamAcceptor::SpateTls` 在业务 worker 外完成 TLS 1.3 握手并写入并 flush 加密确认后才进入 reactor/在线表。
+- 安全基线：复用 `build_client_tls_mode` / `build_server_acceptor_mode`，仅 TLS 1.3；强制 CA 与名称校验（默认从 SocketAddr 提取 IP SAN，显式 `server_name` 优先）；安全模式拒绝 `danger_accept_invalid_certs`（`TLS over UDP requires certificate verification`）；禁用恢复、tickets、0-RTT 与 half-RTT 应用数据；可选 mTLS 保留成对证书/私钥校验。
+- 客户端：一次 `try_connect` 的 `with_connect_timeout_secs` 总期限覆盖 Spate 绑定/HELLO、TLS 握手与加密确认；`ConnectionState` 仅在确认后发布 `Connected`，重试使用新 UDP socket/CID 与全新 TLS 会话。取消/失败释放临时 UDP socket、上游 `ConnectionActor` 与许可。
+- 服务端准入：`SpateListener` 保持握手信号量上限为 `server_max_reactor_taskpool_size`、全局/每 IP/速率许可与 `try_admit`，10 秒总期限从准入开始，draining 期间取消待决握手并丢弃新连接；TLS 模式下 `SpateStream::accept` 校验 `\0lynn-spate/2` 后交给 `StreamAcceptor::SpateTls`，整个流程受同一期限约束。失败/超时/取消释放所有许可与 Spate 路由。
+- 刷新/关闭：`SpateStream::poll_flush` 包装 `Connection::flush()` 受 `flush_timeout`（默认 30s，零值拒绝，`None` 无限）约束，超时 `Spate flush timed out`；`poll_shutdown` 先入队 FIN 再等待同期限 ACK。TLS 正常关闭先 `close_notify` 再 FIN/ACK；缺 `close_notify` 的 EOF 是 TLS 截断错误；Drop/abort 为强制取消，不依赖不可靠的 `Connection::close`。
+- 观测与指标：`LynnStream::SpateTls(Box<TlsStream<SpateStream>>)`；`split_transport` 通过 `MeasuredIo` 统计解密后的框架明文字节，`SessionObserver` 关联 `SpateStream::completion()`（wrapper 析构时同步关闭；仅近似 wrapper 释放，不证明 actor 退出或对端 ACK）。`SessionHandle` 私发复用同一已认证连接。
+- 原生边界如实披露：Spate CID/ACK/重传/HELLO/`TLS_READY` 不认证；无按序接收流控；迁移无路径校验；DPLPMTUD 不可关闭（数据报可大于 1400 字节）；`idle_timeout` 刷新语义；服务端丢弃 Connection 不发关闭帧，迟到数据报可让上游 demux 重新创建入站路由并占用配额直至握手完成或 10 秒期限（受准入约束）。文档见 `docs/spate-tls.md`，原生边界见 `docs/spate.md`。
+- 回归：`src/infrastructure/spate/tls_tests.rs`（真实 TLS 1.3/full handshake、小刷新/干净关闭/截断 EOF、密文篡改/跨连接重放、安全配置禁用 tickets/拒绝无验证/残缺身份、取消释放两端 UDP socket）；`tls_lifecycle_tests.rs`（10 秒半握手总期限与许可回收、客户端 Spate/TLS 握手取消释放 socket、加密确认前不 Connected、单次总期限共享、owner Drop 关闭订阅）；`tls_frame_tests.rs`（分片/粘包/非法帧关闭与单槽替换；需在发送非法帧前等待上一响应 ACK 到达，避免迟到 ACK 触发上游路由重建）；`tls_session_tests.rs`（observer 等待 TLS 两半与 Spate completion、mTLS 私发与关闭隔离）；`tls_draining_tests.rs`（mTLS 排空推送/响应/close、待决半握手取消、缺失响应 ACK 超时、未认证 driver/许可回收）；`tests/spate_tls_transport.rs`（路由/AppState/广播/大帧/明文指标、IP/DNS/mTLS 负例、中间证书链、客户端状态代次与重试、模式不匹配与 owner 取消、丢包/重复/乱序/延迟中继）；`tests/readme_spate_tls_config.rs` 校验双语 README 片段一致。
+- 示例/文档/CI：`examples/spate_tls_echo.rs`、`docs/spate-tls.md`、双语 README、`docs/spate.md`、`METRICS.md`、CI feature 矩阵新增 `spate-tls`、`client,spate-tls`、`server,spate-tls`、`client,server,spate-tls`，保留 `client,server,spate,tls` 验证未启用组合拒绝。按用户确认：本分支保持 crate 版本 `2.8.0`，不新增 `docs/update_logs/`，不更新 `docs/version.md`，不打 tag；不包含独立进程性能对照，不声明相对 TCP+TLS/KCP+TLS 的性能结论。
