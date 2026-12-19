@@ -1,5 +1,20 @@
 # Version Note
 
+### v2.9.1
+
+#### v2.9.1
+
+Release notes dated 2026-12-20. This patch release upgrades the optional `spate-udp` dependency from `=0.1.2026121818` to `=0.1.2026122000`, fixing the high-RTT (> 32 ms) WAN handshake/`flush()` livelock affecting both `spate` and `spate-tls` (#111 / upstream [spate#5](https://github.com/cherish-ltt/spate/issues/5)). Public APIs, default TCP/TLS/KCP behavior, and all other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.9.1.md).
+
+1.fix / build — upgrade `spate-udp` to `=0.1.2026122000`
+
+- Bump `spate-udp` in `Cargo.toml` / `Cargo.lock` to `=0.1.2026122000`; `src/infrastructure/spate/*` is unchanged.
+- Upstream fixes initial PTO clamping (respecting `EndpointConfig::rto` instead of `2ms..32ms`) and retains bounded `retx_aliases` so late ACKs for evicted packet numbers retire active siblings and seed `srtt`.
+
+2.docs — update version and dependency references
+
+- Sync `README.md`, `README_EN.md`, `docs/configuration.md`, `docs/quickstart.md`, `docs/spate.md` and `docs/spate-tls.md` to `2.9.1` / `spate-udp 0.1.2026122000`.
+
 ### v2.9.0
 
 #### v2.9.0

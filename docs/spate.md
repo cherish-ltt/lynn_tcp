@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate` 是默认关闭的纯 Spate UDP 传输适配，基于精确锁定的 `spate-udp =0.1.2026121818`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。纯 Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
+`spate` 是默认关闭的纯 Spate UDP 传输适配，基于精确锁定的 `spate-udp =0.1.2026122000`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。纯 Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 
 ## 配置与用法
 
@@ -26,7 +26,7 @@ CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,serv
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.9.0", features = ["spate"] }
+lynn_tcp = { version = "=2.9.1", features = ["spate"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -114,11 +114,11 @@ let _ = SpateOptions::default();
 - 上游 `poll_read` 在正常 FIN 与连接终止/错误时都可能返回 `Ok(0)`；适配层无法把两者可靠区分，因此读取端看到 EOF 时按框架正常 EOF 排空处理，而框架自身的非法帧/长度/标记错误仍会显式终止连接并回收会话。
 - 适配不使用上游 `Connection::close`（该调用只发送一次 `ConnectionClose`，不保证对端收到或确认）；正常关闭依赖 FIN + `flush_timeout`，`Drop`/`abort` 则是异步强制取消，不保证排空或优雅关闭。
 - 上游 0.1.2026121818 为 `Connection::close` 增加 `MAX_CLOSE_REASON_LEN = 9195`（`spate_udp::protocol` 公开常量）：超长 reason 返回 `InvalidInput` 且连接保持可用，发送错误向调用方传播，已关闭连接重复调用仍幂等 `Ok`；适配仍不使用该调用。同版修复先收对端 FIN 后发本端 FIN 的 `max_concurrent_streams` 配额泄漏和超限入站流静默 ACK；适配仍只使用 `stream_id = 1`，不依赖配额复用。
-- `SessionObserver` 的 Spate completion 来自 `SpateStream` 内部的 watch sender，在两个拆分半部实际析构后关闭；它只是 wrapper 释放的近似观察，**不能**证明上游 `ConnectionActor` 任务已经退出、对端已收到 FIN/ACK 或业务已完成。`spate-udp 0.1.2026121818` 没有公开 `wait_closed` 一类 API，适配层不伪造该保证。
+- `SessionObserver` 的 Spate completion 来自 `SpateStream` 内部的 watch sender，在两个拆分半部实际析构后关闭；它只是 wrapper 释放的近似观察，**不能**证明上游 `ConnectionActor` 任务已经退出、对端已收到 FIN/ACK 或业务已完成。`spate-udp 0.1.2026122000` 没有公开 `wait_closed` 一类 API，适配层不伪造该保证。
 
 ### 原生限制与安全边界
 
-以下限制来自 `spate-udp 0.1.2026121818` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
+以下限制来自 `spate-udp 0.1.2026122000` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
 
 1. **纯 Spate 明文、无认证、无加密。** HELLO 只是适配兼容与双向就绪校验，不是身份认证或安全令牌。任意能向服务端 UDP 端口发送合法 `spate-udp` 数据报的客户端都可以触发服务端创建连接与握手任务（受连接/握手配额约束）；服务端不验证源地址、不提供 cookie 握手、抗放大或公网 DoS 防护。服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不发送关闭帧，对端迟到数据报可让上游 demux 重新创建入站路由并触发新连接/握手（受配额与 10 秒握手期限约束）。只在可信内网/回环/实验环境使用；需要业务加密与身份校验时启用 `spate-tls` 并在双端配置 TLS（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 2. **没有按序接收流控。** 上游把按序就绪的流数据写入 `mpsc::unbounded_channel()`，读端消费慢时该队列可无限增长；`max_stream_ooo_bytes`（默认 4 MiB）只约束乱序重组缓冲，不约束按序队列。应用必须限制请求速率/payload，并避免对不可信对端暴露无限读取的业务；不能依赖框架或 Spate 自动背压保护接收内存。
@@ -127,7 +127,7 @@ let _ = SpateOptions::default();
 5. **空闲回收与不可达对端。** `idle_timeout` 默认 60 秒；上游在成功发送数据报和收到入站数据报时都会刷新 `last_activity`，因此对端不可达但仍有在途数据重传时，`idle_timeout` 可能持续被刷新，无法及时回收该连接。适配的 `flush_timeout`（默认 30 秒）只约束 `flush`/`shutdown` 的 ACK 等待；没有在途写入的空闲连接仍由 `idle_timeout` 回收。Drop/abort 异步取消，不等待对端。
 6. **单流、单连接约束与上游队列。** 适配强制 `max_concurrent_streams = 1` 且只使用 `stream_id = 1`，拒绝其他 stream id；上游 `Endpoint` 默认 `max_connections = 10_000`，每个连接有界写通道（容量 8，单块写分片上限 256 KiB，另有 512 KiB 在途字节上限）与有界 demux 批通道（128 批，slab 1 MiB），乱序配额满时会丢弃乱序数据且不 ACK，依赖重传恢复；这些边界不等于接收端应用内存有界。
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入并完成刷新后增加。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
-8. **互通与上游版本。** 双端必须都使用本适配及相同模式；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.1.2026121818`（其 MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；后续上游升级仍需重新核对 API 与上述限制，升级对照见 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。
+8. **互通与上游版本。** 双端必须都使用本适配及相同模式；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.1.2026122000`（其 MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`）；后续上游升级仍需重新核对 API 与上述限制，0.1.2026121818 升级对照见 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。
 
 ### 启动、排空与关闭
 

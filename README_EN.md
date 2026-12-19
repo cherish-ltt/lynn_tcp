@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-Latest release: v2.9.0 — TLS 1.3 over Spate UDP (`spate-tls`). See the [v2.9.0 changelog](docs/update_logs/v2.9.0.md) and [version history](docs/version.md).
+Latest release: v2.9.1 — upgrade `spate-udp` to `=0.1.2026122000`, fixing the high-RTT (> 32 ms) WAN handshake/flush livelock (#111). See the [v2.9.1 changelog](docs/update_logs/v2.9.1.md) and [version history](docs/version.md).
 
 ---
 
@@ -50,7 +50,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.9.0"
+lynn_tcp = "=2.9.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
