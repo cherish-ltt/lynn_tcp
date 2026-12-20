@@ -296,8 +296,10 @@ async fn kcp_readiness_returns_the_udp_address() {
 async fn invalid_spate_never_reports_ready() {
     use lynn_tcp::lynn_spate::SpateConfig;
 
-    let mut invalid = SpateConfig::default();
-    invalid.endpoint.max_concurrent_streams = 2;
+    let invalid = SpateConfig {
+        handshake_timeout_secs: 0,
+        ..SpateConfig::default()
+    };
     let config = LynnServerConfigBuilder::new()
         .with_addr("127.0.0.1:0")
         .unwrap()

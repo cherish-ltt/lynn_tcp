@@ -5,23 +5,40 @@ use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 use crate::domain::model::message_validation::{MAX_MESSAGE_SIZE, validate_message_length};
 use crate::{LynnError, Result};
 
-// One maximum frame plus the next socket read, which may also contain another frame.
-const MAX_BUFFER_SIZE: usize = MAX_MESSAGE_SIZE + 10 + DEFAULT_MAX_RECEIVE_BYTES_SIZE;
-
 /// A bounded receive buffer shared by the client and server.
 pub(crate) struct BigBufReader {
     data: BytesMut,
     message_header_mark: u16,
     message_tail_mark: u16,
+    read_chunk_size: usize,
+    max_buffer_size: usize,
     failed: bool,
 }
 
 impl BigBufReader {
     pub(crate) fn new(message_header_mark: u16, message_tail_mark: u16) -> Self {
-        Self {
-            data: BytesMut::with_capacity(DEFAULT_MAX_RECEIVE_BYTES_SIZE),
+        Self::with_max_receive_bytes_size(
             message_header_mark,
             message_tail_mark,
+            DEFAULT_MAX_RECEIVE_BYTES_SIZE,
+        )
+    }
+
+    pub(crate) fn with_max_receive_bytes_size(
+        message_header_mark: u16,
+        message_tail_mark: u16,
+        read_chunk_size: usize,
+    ) -> Self {
+        // One maximum frame plus the next socket read, which may also contain another frame.
+        let max_buffer_size = MAX_MESSAGE_SIZE
+            .saturating_add(10)
+            .saturating_add(read_chunk_size);
+        Self {
+            data: BytesMut::with_capacity(read_chunk_size),
+            message_header_mark,
+            message_tail_mark,
+            read_chunk_size,
+            max_buffer_size,
             failed: false,
         }
     }
@@ -32,7 +49,7 @@ impl BigBufReader {
         error
     }
 
-    /// Reads socket bytes directly into the internal buffer (up to `MAX_BUFFER_SIZE`).
+    /// Reads socket bytes directly into the internal buffer (up to `max_buffer_size`).
     #[cfg(any(feature = "server", feature = "client"))]
     pub(crate) async fn read_from<R: AsyncRead + Unpin>(
         &mut self,
@@ -44,7 +61,7 @@ impl BigBufReader {
                 "receive parser is closed",
             ));
         }
-        let remaining = MAX_BUFFER_SIZE.saturating_sub(self.data.len());
+        let remaining = self.max_buffer_size.saturating_sub(self.data.len());
         if remaining == 0 {
             let _ = self.reject(LynnError::protocol("receive buffer limit exceeded"));
             return Err(std::io::Error::new(
@@ -52,7 +69,7 @@ impl BigBufReader {
                 "receive buffer limit exceeded",
             ));
         }
-        let read_cap = remaining.min(DEFAULT_MAX_RECEIVE_BYTES_SIZE);
+        let read_cap = remaining.min(self.read_chunk_size);
         if self.data.capacity() - self.data.len() < 2048.min(read_cap) {
             self.data.reserve(read_cap);
         }
@@ -65,7 +82,7 @@ impl BigBufReader {
         if self.failed {
             return Err(LynnError::protocol("receive parser is closed"));
         }
-        if buf.len() > MAX_BUFFER_SIZE - self.data.len() {
+        if buf.len() > self.max_buffer_size - self.data.len() {
             return Err(self.reject(LynnError::protocol("receive buffer limit exceeded")));
         }
         self.data.extend_from_slice(buf);
@@ -107,7 +124,7 @@ impl BigBufReader {
             let small = Bytes::copy_from_slice(&self.data[10..frame_len - 2]);
             self.data.advance(frame_len);
             if self.data.is_empty() {
-                self.data = BytesMut::with_capacity(DEFAULT_MAX_RECEIVE_BYTES_SIZE);
+                self.data = BytesMut::with_capacity(self.read_chunk_size);
             }
             small
         } else {
@@ -126,6 +143,7 @@ mod tests {
 
     const HEADER: u16 = 0x1122;
     const TAIL: u16 = 0x3344;
+    const MAX_BUFFER_SIZE: usize = MAX_MESSAGE_SIZE + 10 + DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 
     fn frame(constructor: u8, method: u16, body: &[u8]) -> BytesMut {
         let mut frame = BytesMut::new();
@@ -257,6 +275,28 @@ mod tests {
             }
         }
         assert_eq!(lengths, [MAX_MESSAGE_SIZE - 2, 3]);
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[tokio::test]
+    async fn custom_receive_chunk_size_bounds_each_read() {
+        let input = frame(1, 1, &vec![7; 4096]);
+        let mut reader = BigBufReader::with_max_receive_bytes_size(HEADER, TAIL, 256);
+        let mut source = input.as_ref();
+        let mut total = 0;
+        let mut parsed = Vec::new();
+        while total < input.len() {
+            let read = reader.read_from(&mut source).await.unwrap();
+            assert!(read <= 256);
+            total += read;
+            while let Some(payload) = reader.next_frame().unwrap() {
+                parsed.push(payload);
+            }
+        }
+        assert_eq!(total, input.len());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].len(), 4099);
+        assert_eq!(parsed[0].as_ref()[..3], [1, 1, 0]);
     }
 
     #[test]

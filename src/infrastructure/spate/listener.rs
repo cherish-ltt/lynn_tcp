@@ -16,11 +16,11 @@ use crate::{
 #[cfg(feature = "spate-tls")]
 use crate::infrastructure::tcp::stream::StreamAcceptor;
 
-use super::{Mode, SPATE_HANDSHAKE_TIMEOUT_SECS, SpateConfig, stream::SpateStream};
+use super::{Mode, SpateConfig, stream::SpateStream};
 
 pub(crate) struct SpateListener {
     endpoint: Endpoint,
-    config: SpateConfig,
+    config: Box<SpateConfig>,
     mode: Mode,
 }
 
@@ -41,7 +41,7 @@ impl SpateListener {
         }
         Ok(Self {
             endpoint: Endpoint::bind_with_config(addr, endpoint).await?,
-            config,
+            config: Box::new(config),
             mode,
         })
     }
@@ -126,18 +126,18 @@ impl SpateListener {
             };
             let queue = queue.clone();
             let setup_tasks = tasks.clone();
-            let flush_timeout = self.config.flush_timeout;
+            let config = (*self.config).clone();
             let mode = self.mode;
             #[cfg(feature = "spate-tls")]
             let acceptor = acceptor.clone();
             tasks.spawn(async move {
                 let _handshake_permit = handshake_permit;
-                let deadline = admission + Duration::from_secs(SPATE_HANDSHAKE_TIMEOUT_SECS);
+                let deadline = admission + Duration::from_secs(config.handshake_timeout_secs);
                 let handshake = tokio::select! {
                     biased;
                     _ = setup_tasks.draining() => return,
                     result = tokio::time::timeout_at(deadline, async {
-                        let stream = SpateStream::accept(connection, flush_timeout, mode).await?;
+                        let stream = SpateStream::accept(connection, &config, mode).await?;
                         #[cfg(feature = "spate-tls")]
                         if matches!(mode, Mode::Tls) {
                             return Ok(acceptor.accept(LynnStream::Spate(stream), addr).await);

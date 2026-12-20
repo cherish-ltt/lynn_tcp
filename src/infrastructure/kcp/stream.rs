@@ -14,7 +14,7 @@ use tokio::{
     task::{AbortHandle, JoinHandle},
 };
 
-use super::{BUFFER, KcpConfig, Mode, driver};
+use super::{KcpConfig, Mode, driver};
 
 type Flush = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
@@ -42,7 +42,8 @@ impl KcpStream {
         mode: Mode,
         incoming: Option<mpsc::Receiver<Vec<u8>>>,
     ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
-        let (io, transport) = tokio::io::duplex(BUFFER);
+        config.validate().map_err(io::Error::other)?;
+        let (io, transport) = tokio::io::duplex(config.buffer_size);
         let (ack_tx, acknowledged) = watch::channel((0, false));
         let (error_tx, error) = watch::channel(None);
         let (ready_tx, ready) = oneshot::channel();

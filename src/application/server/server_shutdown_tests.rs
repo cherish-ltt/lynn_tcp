@@ -105,6 +105,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             )),
             identity.clone(),
             0,
+            64,
             tasks.clone(),
         );
         let response_tx = user.response_sender();
@@ -160,6 +161,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             session,
             1,
             0,
+            16384,
         ));
         let outcome = timeout(
             Duration::from_secs(2),

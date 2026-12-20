@@ -68,6 +68,8 @@ pub(crate) struct ReactorParams {
     pub(crate) acceptor: Arc<StreamAcceptor>,
     pub(crate) read_timeout_secs: u64,
     pub(crate) write_timeout_secs: u64,
+    pub(crate) max_receive_bytes_size: usize,
+    pub(crate) system_channel_size: usize,
 }
 
 /// Event-driven dispatcher for accepted sockets and queued handler tasks.
@@ -96,6 +98,8 @@ impl EventManager {
             acceptor: stream_acceptor,
             read_timeout_secs,
             write_timeout_secs,
+            max_receive_bytes_size,
+            system_channel_size,
         } = params;
         let setup_slots = Arc::new(Semaphore::new(taskpool_size));
         let exec_slots = Arc::new(Semaphore::new(taskpool_size));
@@ -112,7 +116,7 @@ impl EventManager {
                         }
                         #[cfg(feature = "tls")]
                         let isolate_handshake =
-                            matches!(stream_acceptor.as_ref(), StreamAcceptor::Tls(_));
+                            matches!(stream_acceptor.as_ref(), StreamAcceptor::Tls { .. });
                         #[cfg(not(feature = "tls"))]
                         let isolate_handshake = false;
                         let setup_permit = if isolate_handshake {
@@ -150,6 +154,7 @@ impl EventManager {
                                 last_active.clone(),
                                 permit,
                                 write_timeout_secs,
+                                system_channel_size,
                                 setup_tasks.clone(),
                                 (message_header_mark, message_tail_mark),
                             )
@@ -172,6 +177,7 @@ impl EventManager {
                                 session,
                                 process_limit,
                                 read_timeout_secs,
+                                max_receive_bytes_size,
                             ));
                         };
                         if isolate_handshake {

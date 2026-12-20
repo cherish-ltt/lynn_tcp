@@ -5,10 +5,6 @@ pub(crate) mod stream;
 
 pub use config::SpateConfig;
 
-const STREAM_ID: u64 = 1;
-#[cfg(feature = "server")]
-const SPATE_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
-
 /// Wire mode of a Spate session. Plaintext and TLS peers never interoperate.
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {

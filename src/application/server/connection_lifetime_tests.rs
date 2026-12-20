@@ -196,6 +196,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
             observation: None,
         },
         0,
+        64,
         tasks.clone(),
         (9177, 7719),
     )
@@ -224,6 +225,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         session,
         1,
         0,
+        16384,
     ));
     timeout(Duration::from_secs(3), destroying)
         .await

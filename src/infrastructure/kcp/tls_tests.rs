@@ -1,4 +1,4 @@
-use super::{KcpConfig, Mode, PACKETS, stream::KcpStream};
+use super::{KcpConfig, Mode, stream::KcpStream};
 use crate::infrastructure::tls::{
     tls_config::{TlsClientConfig, TlsServerConfig},
     tls_provider::{build_client_tls_mode, build_server_acceptor_mode},
@@ -86,7 +86,7 @@ async fn pair() -> (KcpStream, KcpStream, [Weak<UdpSocket>; 2]) {
     let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let sockets = [Arc::downgrade(&a), Arc::downgrade(&b)];
     a.connect(b.local_addr().unwrap()).await.unwrap();
-    let (tx, rx) = mpsc::channel(PACKETS);
+    let (tx, rx) = mpsc::channel(KcpConfig::default().packet_queue_size);
     let (left, ready) = KcpStream::start(
         a.clone(),
         b.local_addr().unwrap(),

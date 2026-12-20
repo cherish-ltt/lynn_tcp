@@ -218,6 +218,8 @@ impl<'a> LynnServer<'a> {
     /// Creates a `LynnServer` bound to the given address.
     pub async fn new_with_addr<T: ToSocketAddrs>(addr: T) -> Self {
         let mut config = LynnServerConfig::default();
+        // `new_with_addr` returns `Self` for compatibility; an invalid address fails fast at startup.
+        // ast-grep-ignore: rust-no-panicking-fallback
         config.server_addr = resolve_socket_addr(addr).unwrap_or_else(|e| panic!("{e}"));
         Self::new_with_config(config).await
     }
@@ -401,6 +403,16 @@ impl<'a> LynnServer<'a> {
                 "server taskpool size must be greater than zero",
             ));
         }
+        if *self.lynn_config.max_receive_bytes_size == 0 {
+            return Err(crate::LynnError::config(
+                "server max_receive_bytes_size must be greater than zero",
+            ));
+        }
+        if *self.lynn_config.server_system_channel_size == 0 {
+            return Err(crate::LynnError::config(
+                "server system channel size must be greater than zero",
+            ));
+        }
         // Binds the selected transport to the local address.
         let listener =
             crate::infrastructure::tcp::listener::TransportListener::bind(&self.lynn_config)
@@ -453,10 +465,10 @@ impl<'a> LynnServer<'a> {
                 if secure_spate {
                     Arc::new(StreamAcceptor::SpateTls(acceptor))
                 } else {
-                    tls_acceptor_variant(acceptor, secure_kcp)
+                    tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
                 }
                 #[cfg(not(feature = "spate-tls"))]
-                tls_acceptor_variant(acceptor, secure_kcp)
+                tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
             },
             None => Arc::new(StreamAcceptor::Plain),
         };
@@ -479,6 +491,8 @@ impl<'a> LynnServer<'a> {
                     acceptor: stream_acceptor,
                     read_timeout_secs: tcp_config.read_timeout_secs,
                     write_timeout_secs: tcp_config.write_timeout_secs,
+                    max_receive_bytes_size: *self.lynn_config.max_receive_bytes_size,
+                    system_channel_size: *self.lynn_config.server_system_channel_size,
                 },
                 listener,
                 self.lynn_config.server_max_connections,
@@ -528,13 +542,20 @@ impl<'a> LynnServer<'a> {
 fn tls_acceptor_variant(
     acceptor: Arc<tokio_rustls::TlsAcceptor>,
     secure_kcp: bool,
+    handshake_timeout_secs: u64,
 ) -> Arc<StreamAcceptor> {
     #[cfg(feature = "kcp-tls")]
     if secure_kcp {
-        return Arc::new(StreamAcceptor::KcpTls(acceptor));
+        return Arc::new(StreamAcceptor::KcpTls {
+            acceptor,
+            handshake_timeout_secs,
+        });
     }
-    let _ = secure_kcp;
-    Arc::new(StreamAcceptor::Tls(acceptor))
+    let _ = (secure_kcp, handshake_timeout_secs);
+    Arc::new(StreamAcceptor::Tls {
+        acceptor,
+        handshake_timeout_secs,
+    })
 }
 
 /// Human-readable note about the TLS state for the startup log line.

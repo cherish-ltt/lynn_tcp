@@ -23,6 +23,8 @@ pub struct LynnServerConfig<'a> {
     pub(crate) write_timeout_secs: &'a u64,
     pub(crate) recv_buffer_size: &'a usize,
     pub(crate) send_buffer_size: &'a usize,
+    pub(crate) max_receive_bytes_size: &'a usize,
+    pub(crate) server_system_channel_size: &'a usize,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<crate::infrastructure::tls::tls_config::TlsServerConfig>,
     #[cfg(feature = "kcp")]
@@ -51,6 +53,8 @@ impl<'a> LynnServerConfig<'a> {
             write_timeout_secs: &DEFAULT_WRITE_TIMEOUT_SECS,
             recv_buffer_size: &DEFAULT_RECV_BUFFER_SIZE,
             send_buffer_size: &DEFAULT_SEND_BUFFER_SIZE,
+            max_receive_bytes_size: &DEFAULT_MAX_RECEIVE_BYTES_SIZE,
+            server_system_channel_size: &DEFAULT_SYSTEM_CHANNEL_SIZE,
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "kcp")]
@@ -107,6 +111,10 @@ server_setters!(
     fn with_write_timeout_secs(write_timeout_secs: &'a u64),
     fn with_recv_buffer_size(recv_buffer_size: &'a usize),
     fn with_send_buffer_size(send_buffer_size: &'a usize),
+    /// Sets the per-read socket buffer size in bytes; zero is rejected by `LynnServer::start()`.
+    fn with_max_receive_bytes_size(max_receive_bytes_size: &'a usize),
+    /// Sets the per-connection response channel capacity; zero is rejected by `LynnServer::start()`.
+    fn with_server_system_channel_size(server_system_channel_size: &'a usize),
 );
 
 impl<'a> LynnServerConfigBuilder<'a> {
@@ -196,6 +204,8 @@ mod tests {
     static WRITE_TO: u64 = 19;
     static RECV_BUF: usize = 20;
     static SEND_BUF: usize = 21;
+    static MAX_RECEIVE: usize = 22;
+    static SYSTEM_CHANNEL: usize = 23;
 
     #[test]
     fn builder_sets_every_field() {
@@ -218,6 +228,8 @@ mod tests {
             .with_write_timeout_secs(&WRITE_TO)
             .with_recv_buffer_size(&RECV_BUF)
             .with_send_buffer_size(&SEND_BUF)
+            .with_max_receive_bytes_size(&MAX_RECEIVE)
+            .with_server_system_channel_size(&SYSTEM_CHANNEL)
             .build();
 
         assert_eq!(cfg.server_addr.to_string(), "127.0.0.1:9999");
@@ -237,6 +249,8 @@ mod tests {
         assert_eq!(cfg.write_timeout_secs, &WRITE_TO);
         assert_eq!(cfg.recv_buffer_size, &RECV_BUF);
         assert_eq!(cfg.send_buffer_size, &SEND_BUF);
+        assert_eq!(cfg.max_receive_bytes_size, &MAX_RECEIVE);
+        assert_eq!(cfg.server_system_channel_size, &SYSTEM_CHANNEL);
     }
 
     #[test]

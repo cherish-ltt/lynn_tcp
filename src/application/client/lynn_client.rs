@@ -125,15 +125,14 @@ impl<'a> LynnClient<'a> {
         self.tx_write = None;
         self.rx_read = None;
         self.connection_state = None;
+        // A bad configuration (e.g. zero channel size or TLS cert files) fails
+        // fast, before any channel allocation or connect attempt.
+        let params = ConnectionParams::from_config(&self.lynn_client_config)?;
         let channel_size = *self.lynn_client_config.client_single_channel_size;
         let (tx_read, rx_read) = mpsc::channel::<InputBufVO>(channel_size);
         let (tx_write, rx_write) = mpsc::channel::<HandlerResult>(channel_size);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Reconnecting { generation: 0 });
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
-
-        // A bad configuration (e.g. TLS cert files) fails fast, before any
-        // connect attempt.
-        let params = ConnectionParams::from_config(&self.lynn_client_config)?;
         self.supervisor_join_handle = Some(tokio::spawn(connection_supervisor(
             params,
             tx_read,

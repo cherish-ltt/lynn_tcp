@@ -263,7 +263,10 @@ async fn draining_without_owner_cancellation_reclaims_unauthenticated_driver_and
         Some(1),
         Some(limiter.clone()),
         queue.clone(),
-        Arc::new(StreamAcceptor::KcpTls(Arc::new(acceptor))),
+        Arc::new(StreamAcceptor::KcpTls {
+            acceptor: Arc::new(acceptor),
+            handshake_timeout_secs: 10,
+        }),
         tasks.clone(),
         1,
     ));

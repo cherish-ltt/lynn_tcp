@@ -229,8 +229,13 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::new(0, 1));
         let permit = limiter.acquire(addr.ip()).await;
         let global = Arc::new(AtomicUsize::new(1));
-        let (user, writer, closed) =
-            LynnUser::new(write_half, time.clone(), write_timeout_secs, tasks.clone());
+        let (user, writer, closed) = LynnUser::new(
+            write_half,
+            time.clone(),
+            write_timeout_secs,
+            64,
+            tasks.clone(),
+        );
         let send = user.send_response(&bytes::Bytes::from_static(b"response"));
         let response_tx = user.response_sender();
         clients.insert(addr, user);
@@ -264,6 +269,7 @@ mod tests {
             session,
             1,
             0,
+            16384,
         ));
         send.await;
         timeout(Duration::from_secs(2), async {
@@ -289,6 +295,7 @@ mod tests {
             Box::new(tokio::io::sink()),
             old_time.clone(),
             0,
+            64,
             tasks.clone(),
         );
         clients.insert(addr, old_user);
@@ -308,7 +315,7 @@ mod tests {
         };
         let new_permit = limiter.acquire(addr.ip()).await;
         let (new_user, new_writer, _) =
-            LynnUser::new(Box::new(tokio::io::sink()), new_last_active(), 0, tasks);
+            LynnUser::new(Box::new(tokio::io::sink()), new_last_active(), 0, 64, tasks);
         clients.insert(addr, new_user);
         drop(session);
         assert!(clients.contains_key(&addr));
@@ -326,7 +333,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
         let (transport, _peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks);
         let response = bytes::Bytes::from_static(b"pending");
         user.send_response(&response).await;
         tokio::task::yield_now().await;

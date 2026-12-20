@@ -140,7 +140,7 @@ async fn cancelling_client_start_in_spate_or_tls_handshake_releases_udp_socket()
                 .unwrap()
                 .unwrap();
             let peer = connection.peer_addr();
-            let mut stream = SpateStream::accept(connection, config.flush_timeout, Mode::Tls)
+            let mut stream = SpateStream::accept(connection, &config, Mode::Tls)
                 .await
                 .unwrap();
             timeout(Duration::from_secs(2), stream.read_exact(&mut [0; 5]))
@@ -219,7 +219,7 @@ async fn client_state_waits_for_encrypted_confirmation_and_ends_on_owner_drop() 
         .unwrap()
         .unwrap();
     let peer = connection.peer_addr();
-    let stream = super::SpateStream::accept(connection, config.flush_timeout, Mode::Tls)
+    let stream = super::SpateStream::accept(connection, &config, Mode::Tls)
         .await
         .unwrap();
     let mut stream = timeout(Duration::from_secs(2), acceptor.accept(stream))
@@ -311,7 +311,7 @@ async fn client_connect_deadline_is_shared_by_spate_tls_and_confirmation() {
     resume();
     assert!(!start.is_finished());
 
-    let stream = SpateStream::accept(connection, config.flush_timeout, Mode::Tls)
+    let stream = SpateStream::accept(connection, &config, Mode::Tls)
         .await
         .unwrap();
     let mut stream = BufReader::new(stream);

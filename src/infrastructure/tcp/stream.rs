@@ -21,8 +21,6 @@ use tokio::{
 };
 use tracing::warn;
 
-use crate::const_config::TLS_HANDSHAKE_TIMEOUT_SECS;
-
 /// A boxed dynamic write half used by `LynnUser`, so the clients map does not
 /// depend on the concrete transport type.
 pub(crate) type BoxedWriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
@@ -221,14 +219,38 @@ pub(crate) enum StreamAcceptor {
     Plain,
     /// Accept connections after a TLS 1.3 handshake.
     #[cfg(feature = "tls")]
-    Tls(Arc<tokio_rustls::TlsAcceptor>),
+    Tls {
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
+        handshake_timeout_secs: u64,
+    },
     #[cfg(feature = "kcp-tls")]
-    KcpTls(Arc<tokio_rustls::TlsAcceptor>),
+    KcpTls {
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
+        handshake_timeout_secs: u64,
+    },
     #[cfg(feature = "spate-tls")]
     SpateTls(Arc<tokio_rustls::TlsAcceptor>),
 }
 
 impl StreamAcceptor {
+    /// Returns the configured TLS handshake deadline in seconds.
+    #[cfg(feature = "tls")]
+    pub(crate) fn handshake_timeout_secs(&self) -> u64 {
+        match self {
+            #[cfg(feature = "tls")]
+            Self::Tls {
+                handshake_timeout_secs,
+                ..
+            } => *handshake_timeout_secs,
+            #[cfg(feature = "kcp-tls")]
+            Self::KcpTls {
+                handshake_timeout_secs,
+                ..
+            } => *handshake_timeout_secs,
+            _ => crate::infrastructure::tls::tls_config::DEFAULT_HANDSHAKE_TIMEOUT_SECS,
+        }
+    }
+
     /// Wraps the given raw TCP stream, returning the ready-to-use transport.
     ///
     /// Returns `None` when the TLS handshake failed or timed out; the caller
@@ -237,7 +259,7 @@ impl StreamAcceptor {
         match self {
             Self::Plain => Some(stream),
             #[cfg(feature = "kcp-tls")]
-            Self::KcpTls(acceptor) => match stream {
+            Self::KcpTls { acceptor, .. } => match stream {
                 LynnStream::Kcp(stream) => match acceptor.accept(stream).await {
                     Ok(mut stream) => {
                         use tokio::io::AsyncWriteExt;
@@ -291,13 +313,16 @@ impl StreamAcceptor {
                 _ => None,
             },
             #[cfg(feature = "tls")]
-            Self::Tls(acceptor) => {
+            Self::Tls {
+                acceptor,
+                handshake_timeout_secs,
+            } => {
                 let LynnStream::Plain(stream) = stream else {
                     warn!("TLS requires TCP");
                     return None;
                 };
                 let handshake = time::timeout(
-                    Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+                    Duration::from_secs(*handshake_timeout_secs),
                     acceptor.accept(stream),
                 );
                 match handshake.await {
@@ -312,7 +337,7 @@ impl StreamAcceptor {
                     Err(_) => {
                         warn!(
                             "TLS handshake with {} timed out after {}s, closing connection",
-                            addr, TLS_HANDSHAKE_TIMEOUT_SECS
+                            addr, handshake_timeout_secs
                         );
                         None
                     },

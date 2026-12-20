@@ -3,8 +3,14 @@
 pub struct KcpConfig {
     /// Maximum silence without a valid peer packet; must be nonzero.
     pub idle_timeout_secs: u64,
-    /// Low-level KCP settings. Message mode and MTU 1400 are required by this adapter.
+    /// Low-level KCP settings. Message mode is required by this adapter.
     pub protocol: kcp_ovo::KcpConfig,
+    /// Maximum bytes read from the local stream per KCP message; must be nonzero.
+    pub chunk_size: usize,
+    /// Capacity in bytes of the in-memory stream duplex buffer; must be nonzero.
+    pub buffer_size: usize,
+    /// Capacity of the listener's per-session datagram queue; must be nonzero.
+    pub packet_queue_size: usize,
 }
 
 impl Default for KcpConfig {
@@ -15,6 +21,9 @@ impl Default for KcpConfig {
                 interval: 10,
                 ..kcp_ovo::KcpConfig::fast_mode()
             },
+            chunk_size: 16 * 1024,
+            buffer_size: 64 * 1024,
+            packet_queue_size: 128,
         }
     }
 }
@@ -37,15 +46,60 @@ impl KcpConfig {
                 "KCP stream_mode removes message boundaries required by the Lynn session envelope",
             ));
         }
-        if self.protocol.mtu != 1400
-            || !(1..=5000).contains(&self.protocol.interval)
-            || self.protocol.fastresend < 0
-            || self.protocol.snd_wnd == 0
-            || usize::from(self.protocol.rcv_wnd) < (super::CHUNK + 1).div_ceil(1372)
-        {
+        if self.chunk_size == 0 {
             return Err(crate::LynnError::config(
-                "KCP requires MTU 1400, interval 1..=5000 ms, fastresend >= 0, snd_wnd > 0 and rcv_wnd >= 12",
+                "KCP chunk_size must be greater than zero",
             ));
+        }
+        if self.buffer_size == 0 {
+            return Err(crate::LynnError::config(
+                "KCP buffer_size must be greater than zero",
+            ));
+        }
+        if self.packet_queue_size == 0 {
+            return Err(crate::LynnError::config(
+                "KCP packet_queue_size must be greater than zero",
+            ));
+        }
+        let mtu = self.protocol.mtu;
+        if !(29..=65507).contains(&mtu) {
+            return Err(crate::LynnError::config(
+                "KCP mtu must be in 29..=65507 (28-byte KCP header plus UDP payload limit)",
+            ));
+        }
+        if self.protocol.interval == 0 {
+            return Err(crate::LynnError::config(
+                "KCP interval must be greater than zero milliseconds",
+            ));
+        }
+        if self.protocol.fastresend < 0 {
+            return Err(crate::LynnError::config(
+                "KCP fastresend must be zero or greater (0 disables fast retransmit)",
+            ));
+        }
+        if self.protocol.snd_wnd == 0 {
+            return Err(crate::LynnError::config(
+                "KCP snd_wnd must be greater than zero",
+            ));
+        }
+        if self.protocol.rcv_wnd == 0 {
+            return Err(crate::LynnError::config(
+                "KCP rcv_wnd must be greater than zero",
+            ));
+        }
+        let mss = (mtu - 28) as usize;
+        let fragments = (self.chunk_size as u128 + 1).div_ceil(mss as u128);
+        if fragments > 255 {
+            return Err(crate::LynnError::config(format!(
+                "KCP chunk_size {} with mtu {mtu} needs {fragments} fragments; maximum is 255 (increase mtu or reduce chunk_size)",
+                self.chunk_size
+            )));
+        }
+        if usize::from(self.protocol.rcv_wnd) < fragments as usize {
+            return Err(crate::LynnError::config(format!(
+                "KCP rcv_wnd must be at least {fragments} to receive one {}-byte chunk at mtu {mtu}",
+                self.chunk_size
+            )));
         }
         Ok(())
     }
@@ -62,29 +116,44 @@ mod tests {
         assert_eq!(fast.protocol.interval, 10);
         assert_eq!(fast.protocol.fastresend, 2);
         assert!(!fast.protocol.stream_mode);
+        assert_eq!(fast.chunk_size, 16 * 1024);
+        assert_eq!(fast.buffer_size, 64 * 1024);
+        assert_eq!(fast.packet_queue_size, 128);
         fast.validate().unwrap();
         let normal = KcpConfig::normal_mode();
         assert!(!normal.protocol.nodelay && !normal.protocol.nocwnd);
         assert_eq!(normal.protocol.interval, 100);
         assert_eq!(normal.protocol.fastresend, 0);
         normal.validate().unwrap();
-        for field in 0..7 {
+        for field in 0..12 {
             let mut config = fast.clone();
             match field {
                 0 => config.protocol.stream_mode = true,
                 1 => config.protocol.interval = 0,
-                2 => config.protocol.interval = 5001,
-                3 => config.protocol.mtu = 1500,
+                2 => config.protocol.mtu = 28,
+                3 => config.protocol.mtu = 65508,
                 4 => config.protocol.fastresend = -1,
                 5 => config.protocol.snd_wnd = 0,
-                _ => config.protocol.rcv_wnd = 11,
+                6 => config.protocol.rcv_wnd = 0,
+                7 => config.protocol.rcv_wnd = 11,
+                8 => config.chunk_size = 0,
+                9 => config.buffer_size = 0,
+                10 => config.packet_queue_size = 0,
+                _ => config.protocol.mtu = 29,
             }
-            assert!(config.validate().is_err());
+            assert!(config.validate().is_err(), "field {field} must be rejected");
         }
         let mut custom = fast;
-        custom.protocol.interval = 1;
-        custom.protocol.snd_wnd = 256;
-        custom.protocol.rcv_wnd = 256;
+        custom.protocol.mtu = 1500;
+        custom.protocol.interval = 6000;
+        custom.protocol.fastresend = 0;
+        custom.protocol.snd_wnd = 1;
+        custom.protocol.rcv_wnd = 12;
         custom.validate().unwrap();
+        let mut small_chunk = KcpConfig::default();
+        small_chunk.protocol.mtu = 1500;
+        small_chunk.protocol.rcv_wnd = 1;
+        small_chunk.chunk_size = 1000;
+        small_chunk.validate().unwrap();
     }
 }

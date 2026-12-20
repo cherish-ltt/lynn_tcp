@@ -2,8 +2,8 @@ use std::net::{SocketAddr, ToSocketAddrs};
 
 use crate::const_config::{
     DEFAULT_ADDR, DEFAULT_CHECK_HEART_INTERVAL, DEFAULT_CONNECT_TIMEOUT_SECS,
-    DEFAULT_MESSAGE_HEADER_MARK, DEFAULT_MESSAGE_TAIL_MARK, DEFAULT_RECONNECT_INTERVAL_SECS,
-    DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_SYSTEM_CHANNEL_SIZE,
+    DEFAULT_MAX_RECEIVE_BYTES_SIZE, DEFAULT_MESSAGE_HEADER_MARK, DEFAULT_MESSAGE_TAIL_MARK,
+    DEFAULT_RECONNECT_INTERVAL_SECS, DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_SYSTEM_CHANNEL_SIZE,
 };
 use crate::{LynnError, Result};
 
@@ -18,6 +18,7 @@ pub struct LynnClientConfig<'a> {
     pub(crate) reconnect_max_attempts: &'a usize,
     pub(crate) reconnect_interval_secs: &'a u64,
     pub(crate) connect_timeout_secs: &'a u64,
+    pub(crate) max_receive_bytes_size: &'a usize,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<crate::infrastructure::tls::tls_config::TlsClientConfig>,
     #[cfg(feature = "kcp")]
@@ -37,6 +38,7 @@ impl<'a> LynnClientConfig<'a> {
             reconnect_max_attempts: &DEFAULT_RECONNECT_MAX_ATTEMPTS,
             reconnect_interval_secs: &DEFAULT_RECONNECT_INTERVAL_SECS,
             connect_timeout_secs: &DEFAULT_CONNECT_TIMEOUT_SECS,
+            max_receive_bytes_size: &DEFAULT_MAX_RECEIVE_BYTES_SIZE,
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "kcp")]
@@ -81,6 +83,7 @@ client_setters!(
     with_reconnect_max_attempts(reconnect_max_attempts: &'a usize),
     with_reconnect_interval_secs(reconnect_interval_secs: &'a u64),
     with_connect_timeout_secs(connect_timeout_secs: &'a u64),
+    with_max_receive_bytes_size(max_receive_bytes_size: &'a usize),
 );
 
 impl<'a> LynnClientConfigBuilder<'a> {
@@ -140,6 +143,7 @@ mod tests {
     static ATTEMPTS: usize = 5;
     static INTERVAL: u64 = 7;
     static CONNECT_TIMEOUT: u64 = 9;
+    static MAX_RECEIVE: usize = 10;
 
     #[test]
     fn builder_sets_every_field() {
@@ -153,6 +157,7 @@ mod tests {
             .with_reconnect_max_attempts(&ATTEMPTS)
             .with_reconnect_interval_secs(&INTERVAL)
             .with_connect_timeout_secs(&CONNECT_TIMEOUT)
+            .with_max_receive_bytes_size(&MAX_RECEIVE)
             .build();
 
         assert_eq!(cfg.server_addr.to_string(), "127.0.0.1:9999");
@@ -163,6 +168,7 @@ mod tests {
         assert_eq!(cfg.reconnect_max_attempts, &ATTEMPTS);
         assert_eq!(cfg.reconnect_interval_secs, &INTERVAL);
         assert_eq!(cfg.connect_timeout_secs, &CONNECT_TIMEOUT);
+        assert_eq!(cfg.max_receive_bytes_size, &MAX_RECEIVE);
     }
 
     #[test]
