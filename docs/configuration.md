@@ -54,6 +54,8 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_write_timeout_secs()` | 单次响应写入及关闭超时（秒，0=禁用） | `0` |
 | `with_recv_buffer_size()` | 接收缓冲区（字节） | `8192` |
 | `with_send_buffer_size()` | 发送缓冲区（字节） | `8192` |
+| `with_max_receive_bytes_size()` | 单次读取缓冲大小（字节，同时作为接收缓冲上限的增量）；零值由 `start()` 以配置错误拒绝 | `16384` |
+| `with_server_system_channel_size()` | 每连接响应写通道容量；零值由 `start()` 以配置错误拒绝 | `64` |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](kcp.md)） | 关闭 |
 | `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsServerConfig` 开启 TLS 1.3 | 关闭 |
@@ -70,6 +72,7 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_reconnect_max_attempts()` | 每轮连接尝试次数（初始连接与每次重连） | `3` |
 | `with_reconnect_interval_secs()` | 两次尝试的间隔（秒） | `1` |
 | `with_connect_timeout_secs()` | 单次连接/TLS 握手超时（秒） | `3` |
+| `with_max_receive_bytes_size()` | 单次读取缓冲大小（字节）；零值在连接前返回配置错误 | `16384` |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](kcp.md)） | 关闭 |
 | `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsClientConfig` 开启 TLS 1.3（CA、SNI、mTLS） | 关闭 |
@@ -83,6 +86,12 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 ### metrics HTTP 端点
 
 metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达。请求行必须在 1024 字节内以 CRLF 结束，并在 5 秒内收齐；超长或不完整的请求会关闭连接。未知路径仍返回 HTTP 404。
+
+### 配置校验与底层参数
+
+服务端 `max_receive_bytes_size` 与 `server_system_channel_size` 为零时，`LynnServer::start()` 在绑定监听前返回 `LynnError::Config`；客户端 `server_single_channel_size` 或 `max_receive_bytes_size` 为零时，连接任务在创建通道前返回配置错误，不会 panic。`max_receive_bytes_size` 是 `BigBufReader` 的单次读取上限，接收缓冲总上限为 `10 MiB + 10 + max_receive_bytes_size`，不改变 10 MiB 帧体上限。
+
+KCP、Spate 与 TLS 的全部可配置字段、默认值、取值范围和必须保留的限制分别见 [KCP 指南](kcp.md)、[Spate 指南](spate.md)、[TLS 配置](tls.md)、[KCP + TLS](kcp-tls.md) 与 [Spate + TLS](spate-tls.md)。服务端 TLS 握手总期限默认 10 秒，由 `TlsServerConfig.handshake_timeout_secs` 配置；Spate+TLS 取 `SpateConfig.handshake_timeout_secs` 与该值的较小值。非法参数在传输初始化或启动阶段显式报错，不会静默忽略或回退。
 
 ### 自动传输指标
 

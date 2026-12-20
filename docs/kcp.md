@@ -2,7 +2,7 @@
 
 ## 概述
 
-适用 lynn_tcp **v2.9.0**，锁定 kcp-ovo **0.11.0**；v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；当前升级证据见 [0.11.0 验证](kcp-v0.11.0-validation.md)，v2.4.2 的 [0.8.0 验证](kcp-v0.8.0-validation.md) 以及 [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)、[0.5.2 复测](kcp-v0.5.2-validation.md) 保留为历史证据。新的 [KCP/TCP+TLS/KCP+TLS 对照](kcp-tls-performance.md) 采样于 v2.5.0 开发快照，存档保留原版本与哈希；v2.7.x/v2.8.0/v2.9.0 的集成和版本更新不代表重新测量。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
+适用 lynn_tcp **v2.9.1**，锁定 kcp-ovo **0.11.0**；v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；当前升级证据见 [0.11.0 验证](kcp-v0.11.0-validation.md)，v2.4.2 的 [0.8.0 验证](kcp-v0.8.0-validation.md) 以及 [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)、[0.5.2 复测](kcp-v0.5.2-validation.md) 保留为历史证据。新的 [KCP/TCP+TLS/KCP+TLS 对照](kcp-tls-performance.md) 采样于 v2.5.0 开发快照，存档保留原版本与哈希；v2.7.x/v2.8.0/v2.9.0 的集成和版本更新不代表重新测量。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
 
 ## 配置与用法
 
@@ -21,7 +21,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.9.0", features = ["kcp"] }
+lynn_tcp = { version = "=2.9.1", features = ["kcp"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -62,7 +62,7 @@ fn main() -> lynn_tcp::Result<()> {
 
 先保持默认参数，用真实 payload/并发、目标 RTT/带宽和丢包分布比较 TCP/fast/normal；同时记录吞吐、尾延迟、请求/回复差值、连接错误及资源占用，而非只看响应/s。该历史研究采用固定顺序短时测试，0.6.0 配对复测交错新旧顺序；两者均不是统计显著性或容量上限证明。
 
-确有带宽时延积/发送窗口瓶颈时再逐步增大 `snd_wnd/rcv_wnd`；每连接仅一个在途小请求时，增大窗口通常不能解决调度或 ACK 等待成本。interval 更小会增加唤醒与 CPU 成本，且本地 fast 已即时驱动新数据/ACK，不应盲目改成 1 ms。MTU 必须保持 1400；不得以放大队列、关闭 ACK 等待或启用原生流模式来换取跑分。
+确有带宽时延积/发送窗口瓶颈时再逐步增大 `snd_wnd/rcv_wnd`；每连接仅一个在途小请求时，增大窗口通常不能解决调度或 ACK 等待成本。interval 更小会增加唤醒与 CPU 成本，且本地 fast 已即时驱动新数据/ACK，不应盲目改成 1 ms。MTU 默认为 1400，可在合法范围内配置（见下表），但增大 MTU 可能触发路径分片或丢包，且会同时改变分片数与 `rcv_wnd` 下限；除非已验证链路路径 MTU，不建议偏离 1400。不得以放大队列、关闭 ACK 等待或启用原生流模式来换取跑分。
 
 让 `idle_timeout_secs` 覆盖预期心跳/调度间隔及弱网停顿，并一起检查框架心跳、读写和客户端连接超时；只增大 KCP idle 不能阻止更短的框架超时先关闭连接。缩短 idle 可加快消失对端回收，但会增加暂时断网时的误断。normal/custom 也不提供自动安全或交付保证。
 
@@ -99,18 +99,50 @@ let normal = KcpConfig::normal_mode();
 let custom = KcpConfig {
     idle_timeout_secs: 60,
     protocol: KcpOptions {
-        interval: 10,
+        mtu: 1500,
+        interval: 20,
+        fastresend: 2,
         snd_wnd: 128,
         rcv_wnd: 128,
         ..KcpOptions::fast_mode()
     },
+    chunk_size: 4096,
+    buffer_size: 32 * 1024,
+    packet_queue_size: 8,
 };
 // Pass the chosen value to both endpoint builders' with_kcp(...).
 ```
 
-验证约束：MTU 固定 1400，interval 为 1..=5000 ms，fastresend 非负，snd_wnd 非零，rcv_wnd 至少 12（保证完整 16 KiB 块可重组）。接收窗口不是吞吐开关的替代品，增大会按段数增加内存和在途流量。旧版 PR 的 `KcpConfig { idle_timeout_secs: n }` 字面量须增加 `..KcpConfig::default()`。
+### 全部可配置字段与限制
 
-本适配必须 `stream_mode=false`：HELLO、DATA、EOF 是 KCP 消息封装；直接打开上游流模式会合并/拆分这些边界。因此两端均在启动前**拒绝** stream_mode=true，而非静默忽略。应用仍获得 AsyncRead/AsyncWrite 字节流；将来若采用原生 KCP 流模式，需要单独版本化并实现有界会话封装解析，不能仅翻转 bool。
+`KcpConfig` 透传 `kcp_ovo::KcpConfig`（以 `KcpOptions` 重导出）全部字段，并新增适配层队列与分块参数。`KcpConfig::default()` 使用自定义 fast；`normal_mode()` 使用上游 normal 预设，其余字段仍取默认值。
+
+| 字段 | 默认值 | 取值范围与限制原因 |
+|---|---|---|
+| `idle_timeout_secs` | `60` | 必须大于 0；有效同 conv 数据报进展时续期 |
+| `protocol.mtu` | `1400` | 合法范围 `29..=65507`；下限由 28 字节 KCP 头加至少 1 字节载荷决定，上限由 UDP 载荷 65507 字节决定（`mss = mtu - 28`） |
+| `protocol.interval` | `10`（normal 为 `100`） | 必须大于 0 毫秒；tokio 定时器不接受零间隔 |
+| `protocol.nodelay` | `true`（normal 为 `false`） | 布尔值；fast 立即驱动新数据/ACK，normal 保留周期输出 |
+| `protocol.fastresend` | `2`（normal 为 `0`） | 必须 `>= 0`；`0` 关闭快速重传 |
+| `protocol.nocwnd` | `true`（normal 为 `false`） | 布尔值；关闭拥塞窗口约束，可能降低公平性 |
+| `protocol.snd_wnd` | `32` | 必须大于 0；发送窗口为 0 时上游无法发送 |
+| `protocol.rcv_wnd` | `128` | 必须大于 0，且不小于当前 `chunk_size`/`mtu` 所需分片数，否则一个完整 DATA 块无法重组 |
+| `protocol.stream_mode` | `false` | 必须为 `false`；Lynn 以 HELLO/DATA/EOF 作为 KCP 消息边界，流模式会合并或拆分这些边界 |
+| `chunk_size` | `16384` | 必须大于 0；按最多 `chunk_size + 1` 字节（另加 1 字节 DATA 类型）分片，`ceil((chunk_size + 1) / (mtu - 28))` 不得超过 `255`（上游分片字段 `frg` 为 `u8`） |
+| `buffer_size` | `65536` | 必须大于 0；每方向本地 duplex 字节流缓冲容量 |
+| `packet_queue_size` | `128` | 必须大于 0；服务端每会话 UDP 接收队列容量，满时丢弃数据报并由 KCP 重传恢复 |
+
+校验在服务端绑定和客户端首次连接前执行，错误保留为 `LynnError::Config`：
+
+- `stream_mode=true`：`KCP stream_mode removes message boundaries required by the Lynn session envelope`。
+- `mtu` 不在 `29..=65507`：`KCP mtu must be in 29..=65507 (28-byte KCP header plus UDP payload limit)`。
+- `interval == 0`、`fastresend < 0`、`snd_wnd == 0`、`rcv_wnd == 0`、`chunk_size == 0`、`buffer_size == 0` 或 `packet_queue_size == 0` 分别返回对应的 `must be greater than zero` / `zero or greater` 配置错误。
+- 分片数超过 255：`KCP chunk_size {chunk_size} with mtu {mtu} needs {fragments} fragments; maximum is 255 (increase mtu or reduce chunk_size)`。
+- `rcv_wnd < fragments`：`KCP rcv_wnd must be at least {fragments} to receive one {chunk_size}-byte chunk at mtu {mtu}`。
+
+接收窗口不是吞吐开关的替代品，增大会按段数增加内存和在途流量。旧版 PR 的 `KcpConfig { idle_timeout_secs: n }` 字面量须增加 `..KcpConfig::default()`。
+
+应用仍获得 AsyncRead/AsyncWrite 字节流；将来若采用原生 KCP 流模式，需要单独版本化并实现有界会话封装解析，不能仅翻转 bool。
 
 历史性能根因见 [KCP 性能研究](kcp-performance.md)，当前依赖兼容验收见 [0.11.0 验证](kcp-v0.11.0-validation.md)，0.8.0 API 迁移见 [0.8.0 验证](kcp-v0.8.0-validation.md)，历史配对测量见 [0.5.2/0.6.0 复测](kcp-v0.6.0-validation.md)。已报告的 [kcp-ovo #38](https://github.com/cherish-ltt/kcp-ovo/issues/38) 在 0.5.2 修复并关闭，0.11.0 保留该策略；本项目验证 normal 累加 max、fast 累加半个 RTO，以及使用新 RTO 安排下次重传。未在下游私改算法；不能把上游微基准或旧版数据当本适配端到端性能保证。
 
@@ -127,15 +159,15 @@ kcp-ovo 使用自有 28 字节大端 KCP 头，不兼容原版 24 字节 KCP。�
 - 服务端首先校验单个数据报长度、非零 conv、Push/sn=0/frg=0 和首消息，再获取现有总连接/每 IP/速率许可，之后才创建 driver 和分派任务。首次握手数据报可能因网络丢失被重传。
 - 同一地址当前只允许一个 conv；不同 conv 不会顶替仍存活会话，地址重用须等待旧会话关闭/空闲回收。关闭的映射会在收到数据报或 100 ms 清理周期移除。其他地址独立会话不受影响。
 - 每条连接的 LynnStream 持有 driver JoinHandle；释放或取消 owner 会中止 driver，克隆业务 sender 不延长连接生命周期。服务端释放后 listener 通道关闭，driver 与配额随后回收。
-- 明文客户端须收到对端可靠首消息后才进入 connected；KCP+TLS 还须完成 TLS 握手并收到加密的服务端认证确认。安全会话在认证前不进入业务在线表或 Handler。客户端单次连接期限覆盖全部阶段，服务端从握手准入开始沿用 10 秒总期限并在 worker 外限并发；地址绑定错误通过服务端 `start()` 返回。
+- 明文客户端须收到对端可靠首消息后才进入 connected；KCP+TLS 还须完成 TLS 握手并收到加密的服务端认证确认。安全会话在认证前不进入业务在线表或 Handler。客户端单次连接期限覆盖全部阶段，服务端 TLS 握手从准入开始使用 `TlsServerConfig.handshake_timeout_secs`（默认 10 秒，零值拒绝）总期限并在 worker 外限并发；地址绑定错误通过服务端 `start()` 返回。
 - `idle_timeout_secs` 默认 60，非零，按有效同 conv 数据报进展续期；UDP 不能立即感知远端 Drop。框架原有读/写超时、心跳、配额及每连接处理许可继续生效。请让 KCP idle timeout 大于预期心跳和调度间隔。
 - 传输错误保留到流上；不以 EOF 掩盖错误。普通远端 EOF 仍走现有响应排空路径；强制取消不排空。
 
 ### 长度、背压与交付
 
-- 框架完整 body 上限仍为 10 MiB（业务 payload 最大 10 MiB - 5）；适配把字节流按最多 16 KiB 分块，每块另加 1 字节 DATA 类型，远小于上游分片/接收窗口上限。
-- 固定 MTU 1400，默认 send/receive window 为 32/128，10 ms tick，自定义 fast 启用 nodelay/fastresend=2/nocwnd。发送 backlog 达到配置 snd_wnd 时暂停读取本地流；单次分块允许最多额外 12 段，队列不会随用户输入无界增长。
-- 双向本地 duplex 各最多 64 KiB；服务端每会话 UDP 队列最多 128 包、每包不超过 1400 字节。队列满时丢弃 UDP 包并由 KCP 重传恢复，不 detach 无限发送。接收重组受窗口及分片数校验限制，再进入原有有界帧解析器。
+- 框架完整 body 上限仍为 10 MiB（业务 payload 最大 10 MiB - 5）；适配把字节流按最多 `chunk_size`（默认 16 KiB）分块，每块另加 1 字节 DATA 类型，分片数须不超过 255 且被 `rcv_wnd` 容纳。
+- MTU 默认 1400，默认 send/receive window 为 32/128，10 ms tick，自定义 fast 启用 nodelay/fastresend=2/nocwnd；这些值均可在上表约束内配置。发送 backlog 达到配置 `snd_wnd` 时暂停读取本地流；单次分块允许的分片数随 `mtu` 与 `chunk_size` 变化，队列不会随用户输入无界增长。
+- 双向本地 duplex 各最多 `buffer_size`（默认 64 KiB）；服务端每会话 UDP 队列最多 `packet_queue_size`（默认 128）包、每包不超过 `protocol.mtu` 字节。队列满时丢弃 UDP 包并由 KCP 重传恢复，不 detach 无限发送。接收重组受窗口及分片数校验限制，再进入原有有界帧解析器。
 - `send_data()` 仅表示业务队列入队；AsyncWrite 成功仅表示适配缓冲接收字节；`flush()` 等待之前写入字节全部获得对端 KCP ACK；ACK 不等价于对端 handler 成功或持久化。
 - 明文 `shutdown()` 在 flush 后发送可靠有序 EOF 并等待其确认；KCP+TLS 先发送 TLS close_notify，再推进底层 EOF。缺少 close_notify 的 TLS 截断必须报错。Drop 不保证执行 shutdown。丢失最后 ACK 的对端可能仍等重传/idle timeout，因此不承诺双方同时释放。
 - TLS 指标计量解密后的框架字节；KCP 指标同样只计框架适配读写，不含 UDP/KCP 头、握手、ACK 或重传。发送帧指标在 ACK flush 后才增加；收到响应后立刻 Drop 可能让服务端尚未记录 sent，应用验收应区分收到响应和对方完成 flush。
@@ -155,7 +187,7 @@ LYNN_BENCH_TRANSPORT=kcp cargo bench --features kcp --bench benchmark -- --model
 LYNN_BENCH_TRANSPORT=kcp LYNN_BENCH_KCP_MODE=normal cargo bench --features kcp --bench benchmark -- --model 1 --clients 32,128
 ```
 
-测试包括空/边界/大帧、路由和 AppState、同地址 conv 隔离、总连接/每 IP 配额回收、重连、owner 取消、协议错误关闭、非读取对端背压、半关闭及 user-space UDP 代理丢包/重复/延迟/乱序。独立服务进程黑盒使用公开 LynnClient，验证两种传输同一 handler 的内容一致性；不同 feature 的测试须串行执行或使用不同 target 目录，避免子进程可执行文件被另一构建替换。
+测试包括空/边界/大帧、路由和 AppState、同地址 conv 隔离、总连接/每 IP 配额回收、重连、owner 取消、协议错误关闭、非读取对端背压、半关闭及 user-space UDP 代理丢包/重复/延迟/乱序；`tests/configurable_transport_config.rs` 覆盖自定义 MTU/窗口/分块/队列的真实往返与非法参数启动拒绝。独立服务进程黑盒使用公开 LynnClient，验证两种传输同一 handler 的内容一致性；不同 feature 的测试须串行执行或使用不同 target 目录，避免子进程可执行文件被另一构建替换。
 
 压力结果不能预设 KCP 比 TCP 快；同条件比较需要相同进程拓扑、负载、硬件和计时窗口。回环、用户态弱网仿真及 Linux CI 不代表公网、Windows、长期稳定性或生产安全验收。
 

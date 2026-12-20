@@ -55,7 +55,7 @@ let client = LynnClientConfigBuilder::new()
 5. mTLS 在服务端使用 `with_client_ca("client_ca.pem")`；客户端通过现有 TLS builder 同时配置证书和私钥。只有一项、错误链、过期证书、错误 CA/名称均导致失败。
 6. 先取得 `server.startup_handle()`，再启动服务并等待真实绑定地址；处理 `start() -> Result<()>`。客户端仍沿用 `start()` 与连接状态 API，配置或认证失败不会开放可用 sender。builder 构造成功不代表证书已加载或认证成功。
 
-安全模式拒绝 `danger_accept_invalid_certs=true`（错误为 `TLS over UDP requires certificate verification`）；既有 TCP+TLS 的开发专用开关不变。密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
+安全模式拒绝 `danger_accept_invalid_certs=true`（错误为 `TLS over UDP requires certificate verification`）；既有 TCP+TLS 的开发专用开关不变。TLS 配置字段与默认值见 [TLS 配置](tls.md#可配置项)：`alpn_protocols`、`max_fragment_size`、`ignore_client_order`、`enable_sni` 等在安全模式下照常生效；安全模式拒绝 `enable_early_data=true`、`session_resumption=Some(true)`、`send_tls13_tickets > 0`、`max_tls13_tickets > 0`、`max_early_data_size > 0` 与 `send_half_rtt_data=true`，并强制关闭会话恢复、tickets、0-RTT 与 half-RTT 应用数据。TLS-over-Spate 只能承载一条 TLS 字节流，`SpateConfig` 必须保持 `max_concurrent_streams = 1` 且只使用一个 stream id（`stream_routes` 为空或全部映射到该 `stream_id`），否则启动或连接前返回 `LynnError::Config`；明文 Spate 的多流配置见 [Spate 指南](spate.md#多-stream-与按方法路由)。密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
 
 ### 认证、期限与资源所有权
 
@@ -65,9 +65,9 @@ let client = LynnClientConfigBuilder::new()
 
 `subscribe_connection_state()` 的首次 `Connected { generation: 1 }` 也必须等待加密确认。已建立连接中断后先进入 `Reconnecting`，再次完成全部认证后发布递增代次的 `Connected`；重试耗尽发布 `Stopped` 并关闭用户通道。订阅只保留最新快照，可能合并中间变化；未启动或首次认证失败没有订阅，owner 释放后订阅关闭，缓存的 `Connected` 不代表仍然在线。
 
-服务端先限制同时握手数（配置的 worker 数），再保留全局/每 IP/速率配额与 `ServerTasks::try_admit()`，使用受 owner 取消信号管理的任务执行握手，业务 worker 持续处理已认证连接。从安全会话准入开始的总期限为 10 秒，收到数据不会为 TLS 握手续期。认证完成前，连接不会进入可广播的在线表，不执行 Handler。错误、超时或取消会归还配额并释放流，进而取消 Spate `ConnectionActor` 并回收 UDP 路由。
+服务端先限制同时握手数（配置的 worker 数），再保留全局/每 IP/速率配额与 `ServerTasks::try_admit()`，使用受 owner 取消信号管理的任务执行握手，业务 worker 持续处理已认证连接。从安全会话准入开始的总期限取 `SpateConfig.handshake_timeout_secs` 与 `TlsServerConfig.handshake_timeout_secs` 的较小值（两者默认均为 10 秒，零值拒绝），收到数据不会为 TLS 握手续期。认证完成前，连接不会进入可广播的在线表，不执行 Handler。错误、超时或取消会归还配额并释放流，进而取消 Spate `ConnectionActor` 并回收 UDP 路由。
 
-`startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。Spate 没有关闭帧确认：服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不会向对端发送 FIN/close；对端在 `idle_timeout` 到期前可能继续发送迟到数据报。由于上游 `spate-udp` 对未知/已关闭 CID 的合法数据报会重新创建入站路由并触发新连接与握手（Spate 原生边界，受准入配额与 10 秒握手期限约束），迟到数据报可能短暂占用一个连接/握手名额；客户端应主动释放连接，服务端应按实际容量配置配额。这不构成身份认证或抗 DoS 保证。
+`startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。Spate 没有关闭帧确认：服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不会向对端发送 FIN/close；对端在 `idle_timeout` 到期前可能继续发送迟到数据报。由于上游 `spate-udp` 对未知/已关闭 CID 的合法数据报会重新创建入站路由并触发新连接与握手（Spate 原生边界，受准入配额与握手期限约束），迟到数据报可能短暂占用一个连接/握手名额；客户端应主动释放连接，服务端应按实际容量配置配额。这不构成身份认证或抗 DoS 保证。
 
 ## 行为与边界
 
@@ -120,7 +120,7 @@ cargo check --locked --no-default-features --features client,spate-tls --all-tar
 cargo check --locked --no-default-features --features server,spate-tls --all-targets
 ```
 
-回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝与模式不匹配、TLS 1.3/full handshake、密文篡改与跨连接重放、close_notify/异常截断、丢包/重复/乱序/延迟代理、客户端加密确认/状态代次/重试耗尽/owner 取消、慢握手与总期限、服务端排空（含待决半握手取消、缺失响应 ACK 超时、observer/驱动释放）及原会话私发隔离。CI 保留不启用 `spate-tls` 的 `client,server,spate,tls` 拒绝分支，并分别构建默认、全 feature 和 `spate-tls` 独立角色组合。
+回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝与模式不匹配、TLS 1.3/full handshake、密文篡改与跨连接重放、close_notify/异常截断、丢包/重复/乱序/延迟代理、客户端加密确认/状态代次/重试耗尽/owner 取消、慢握手与总期限、服务端排空（含待决半握手取消、缺失响应 ACK 超时、observer/驱动释放）及原会话私发隔离；`tests/configurable_transport_config.rs` 覆盖 Spate+TLS 多流配置显式拒绝。CI 保留不启用 `spate-tls` 的 `client,server,spate,tls` 拒绝分支，并分别构建默认、全 feature 和 `spate-tls` 独立角色组合。
 
 本功能未附独立进程性能对照；上述回归与回环测试不能证明公网、Windows、长期压力或抗 DoS 能力，也不能作为 Spate+TLS 相对 TCP+TLS/KCP+TLS 的性能结论。
 

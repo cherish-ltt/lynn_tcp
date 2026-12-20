@@ -8,7 +8,7 @@ TLS **默认关闭**。启用 `tls` feature 并配置证书即手动开启 —�
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.9.0", features = ["tls"] }
+lynn_tcp = { version = "=2.9.1", features = ["tls"] }
 ```
 
 ```rust
@@ -37,9 +37,42 @@ let config = LynnClientConfigBuilder::new()
     .build();
 ```
 
+### 可配置项
+
+服务端 `TlsServerConfig`（`with_tls_cert_paths` 等价于 `TlsServerConfig::new` 的默认配置）：
+
+| 字段 / 方法 | 默认值 | 取值范围与说明 |
+|---|---|---|
+| `cert_path` / `key_path` | 必填 | PEM 证书链与匹配私钥；缺失、不可读或不配对在启动时报错 |
+| `client_ca_path` / `with_client_ca()` | `None` | 设置后启用双向 mTLS，客户端必须提供由该 CA 签发的证书 |
+| `handshake_timeout_secs` / `with_handshake_timeout_secs()` | `10` | 必须大于 0；服务端 TLS 握手总期限（TCP+TLS 与 KCP+TLS 直接使用；Spate+TLS 取与 `SpateConfig.handshake_timeout_secs` 的较小值）；零值启动时报错 |
+| `alpn_protocols` / `with_alpn_protocols()` | 空 | 服务端通告的 ALPN 协议列表；两端不匹配时握手失败 |
+| `max_fragment_size` / `with_max_fragment_size()` | `None` | `None` 使用 rustls 默认；显式值必须在 `32..=16389`，越界在启动时报错 |
+| `ignore_client_order` / `with_ignore_client_order()` | `false` | 忽略客户端密码套件偏好顺序 |
+| `send_tls13_tickets` / `with_tls13_tickets()` | `None` | `None` 保留 rustls 默认（2）；`0` 禁用；kcp-tls/spate-tls 安全模式拒绝大于 0 的值 |
+| `max_tls13_tickets` / `with_max_tls13_tickets()` | `None` | `None` 保留 rustls 默认；kcp-tls/spate-tls 安全模式拒绝大于 0 的值 |
+| `max_early_data_size` / `with_max_early_data_size()` | `0` | `0` 禁用 0-RTT；kcp-tls/spate-tls 安全模式拒绝大于 0 的值 |
+| `send_half_rtt_data` / `with_half_rtt_data()` | `false` | 是否在客户端 Finished 前发送应用数据（0.5-RTT）；kcp-tls/spate-tls 安全模式拒绝 `true` |
+
+客户端 `TlsClientConfig`（通过 `TlsClientConfigBuilder` 构造）：
+
+| 字段 / 方法 | 默认值 | 取值范围与说明 |
+|---|---|---|
+| `ca_cert_path` / `with_ca_cert_path()` | `None` | 默认必须配置 CA 信任锚；仅 `danger_accept_invalid_certs` 可跳过校验 |
+| `server_name` / `with_server_name()` | `None` | 未设置时从服务器 SocketAddr 提取 IPv4/IPv6 IP SAN；显式名称优先 |
+| `client_cert_path` / `client_key_path` / `with_client_auth()` | `None` | 双向 mTLS 身份，必须成对提供 |
+| `danger_accept_invalid_certs` / `with_danger_accept_invalid_certs()` | `false` | 仅限本地开发；跳过服务端证书校验并告警；kcp-tls/spate-tls 安全模式拒绝 `true` |
+| `alpn_protocols` / `with_alpn_protocols()` | 空 | 客户端提供的 ALPN 列表 |
+| `max_fragment_size` / `with_max_fragment_size()` | `None` | `None` 使用 rustls 默认；显式值必须在 `32..=16389`，越界在连接前报错 |
+| `enable_sni` / `with_enable_sni()` | `true` | 是否在握手时发送 SNI |
+| `enable_early_data` / `with_early_data()` | `false` | 是否启用 TLS 1.3 0-RTT；kcp-tls/spate-tls 安全模式拒绝 `true` |
+| `session_resumption` / `with_session_resumption()` | `None` | `None` 保留 rustls 默认（启用）；`Some(false)` 禁用；kcp-tls/spate-tls 安全模式拒绝 `Some(true)` 并强制禁用 |
+
+安全模式（`kcp-tls` 与 `spate-tls`）除拒绝 `danger_accept_invalid_certs` 外，还拒绝 0-RTT、会话恢复、TLS 1.3 tickets 与 half-RTT 应用数据，并强制关闭这些能力；TCP+TLS 保留上述可配置项，0-RTT 与 half-RTT 默认关闭，`session_resumption = None` 沿用 rustls 默认（启用），可用 `Some(false)` 显式关闭，开启相关能力前需自行评估重放与安全风险。
+
 ## 行为与边界
 
-TLS 配置错误（文件缺失、证书私钥不配对）会在启动时立即报错；握手失败的连接会被直接关闭。
+TLS 配置错误（文件缺失、证书私钥不配对、`handshake_timeout_secs = 0`、`max_fragment_size` 越界）会在启动或连接前立即报错；握手失败的连接会被直接关闭。服务端握手总期限从连接准入开始计算，超时或取消会关闭连接并归还配额；TCP+TLS、KCP+TLS 与 Spate+TLS 的并发上限均为配置的 worker 数。
 
 显式配置的 mTLS 客户端身份在仅供开发的 `danger_accept_invalid_certs` 模式下仍会保留。客户端证书与私钥必须同时提供；残缺或无效身份会使配置失败，不会静默关闭 mTLS。
 
