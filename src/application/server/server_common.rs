@@ -482,6 +482,7 @@ pub(crate) async fn add_client(
     last_communicate_time: LastActive,
     mut permit: ConnectionPermits,
     write_timeout_secs: u64,
+    system_channel_size: usize,
     tasks: ServerTasks,
     marks: (u16, u16),
 ) -> Option<(BoxedReadHalf, Sender<LynnUserSignal>, ConnectionSession)> {
@@ -494,6 +495,7 @@ pub(crate) async fn add_client(
         write_half,
         last_communicate_time.clone(),
         write_timeout_secs,
+        system_channel_size,
         tasks.clone(),
     );
     let response_tx = lynn_user.response_sender();
@@ -532,10 +534,15 @@ pub(crate) async fn read_connection(
     mut session: ConnectionSession,
     process_limit: usize,
     read_timeout_secs: u64,
+    max_receive_bytes_size: usize,
 ) {
     let tasks = session.tasks.clone();
     let read = async {
-        let mut big_buf = BigBufReader::new(message_header_mark, message_tail_mark);
+        let mut big_buf = BigBufReader::with_max_receive_bytes_size(
+            message_header_mark,
+            message_tail_mark,
+            max_receive_bytes_size,
+        );
         let mut encode_buf = BytesMut::with_capacity(8192);
 
         'read_loop: loop {

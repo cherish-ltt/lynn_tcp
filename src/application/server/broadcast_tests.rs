@@ -22,7 +22,7 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
     );
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
     let (full, blocked_writer, _) =
-        LynnUser::new(Box::new(blocked), new_last_active(), 0, tasks.clone());
+        LynnUser::new(Box::new(blocked), new_last_active(), 0, 64, tasks.clone());
     full.send_response(&Bytes::from_static(b"blocked")).await;
     tokio::task::yield_now().await;
     for _ in 0..DEFAULT_SYSTEM_CHANNEL_SIZE {
@@ -32,12 +32,13 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
         Box::new(tokio::io::sink()),
         new_last_active(),
         0,
+        64,
         tasks.clone(),
     );
     closed_writer.abort();
     assert!(closed_writer.await.unwrap_err().is_cancelled());
     let (healthy, mut peer) = tokio::io::duplex(128);
-    let (good, good_writer, _) = LynnUser::new(Box::new(healthy), new_last_active(), 0, tasks);
+    let (good, good_writer, _) = LynnUser::new(Box::new(healthy), new_last_active(), 0, 64, tasks);
     clients.insert("127.0.0.1:1".parse().unwrap(), full);
     clients.insert("127.0.0.1:2".parse().unwrap(), closed);
     clients.insert("127.0.0.1:3".parse().unwrap(), good);
@@ -78,12 +79,13 @@ async fn snapshot_sender_cannot_redirect_to_replacement_at_same_address() {
         Box::new(tokio::io::sink()),
         new_last_active(),
         0,
+        64,
         tasks.clone(),
     );
     clients.insert(addr, old);
     let snapshot = clients.get(&addr).unwrap().response_sender();
     let (new, new_writer, _) =
-        LynnUser::new(Box::new(tokio::io::sink()), new_last_active(), 0, tasks);
+        LynnUser::new(Box::new(tokio::io::sink()), new_last_active(), 0, 64, tasks);
     clients.insert(addr, new);
     old_writer.abort();
     let _ = old_writer.await;

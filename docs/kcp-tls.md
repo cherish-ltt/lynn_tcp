@@ -55,7 +55,7 @@ let client = LynnClientConfigBuilder::new()
 5. mTLS 在服务端使用 `with_client_ca("client_ca.pem")`；客户端通过现有 TLS builder 同时配置证书和私钥。只有一项、错误链、过期证书、错误 CA/名称均导致失败。
 6. 先取得 `server.startup_handle()`，再启动服务并等待真实绑定地址；处理 `start() -> Result<()>`。客户端仍沿用 `start()` 与连接状态 API，配置或认证失败不会开放可用 sender。builder 构造成功不代表证书已加载或认证成功。
 
-安全模式拒绝 `danger_accept_invalid_certs=true`；既有 TCP+TLS 的开发专用开关不变。密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
+安全模式拒绝 `danger_accept_invalid_certs=true`；既有 TCP+TLS 的开发专用开关不变。TLS 配置字段与默认值见 [TLS 配置](tls.md#可配置项)：`alpn_protocols`、`max_fragment_size`、`ignore_client_order`、`enable_sni` 等在安全模式下照常生效；安全模式拒绝 `enable_early_data=true`、`session_resumption=Some(true)`、`send_tls13_tickets > 0`、`max_tls13_tickets > 0`、`max_early_data_size > 0` 与 `send_half_rtt_data=true`，并强制关闭会话恢复、tickets、0-RTT 与 half-RTT 应用数据。密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
 
 ### 认证、期限与资源所有权
 
@@ -65,7 +65,7 @@ let client = LynnClientConfigBuilder::new()
 
 `subscribe_connection_state()` 的首次 `Connected { generation: 1 }` 也必须等待加密确认。已建立连接中断后先进入 `Reconnecting`，再次完成全部认证后发布递增代次的 `Connected`；重试耗尽发布 `Stopped` 并关闭用户通道。订阅只保留最新快照，可能合并中间变化；未启动或首次认证失败没有订阅，owner 释放后订阅关闭，缓存的 `Connected` 不代表仍然在线。
 
-服务端先限制同时握手数（配置的 worker 数），再保留全局/每 IP 配额，使用受 owner 取消信号管理的任务执行握手，业务 worker 持续处理已认证连接。从安全会话准入开始的总期限为 10 秒，收到数据不会为 TLS 握手续期。认证完成前，连接不会进入可广播的在线表，不执行 Handler。错误、超时或取消会归还配额并释放流，进而取消 KCP driver。
+服务端先限制同时握手数（配置的 worker 数），再保留全局/每 IP 配额，使用受 owner 取消信号管理的任务执行握手，业务 worker 持续处理已认证连接。从安全会话准入开始的总期限由 `TlsServerConfig.handshake_timeout_secs` 配置（默认 10 秒，零值拒绝），收到数据不会为 TLS 握手续期。认证完成前，连接不会进入可广播的在线表，不执行 Handler。错误、超时或取消会归还配额并释放流，进而取消 KCP driver。
 
 `startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。UDP 不能立即发现远端 Drop，存活会话还受 KCP idle、框架读写/心跳期限约束；配置应覆盖预期网络延迟和调度停顿。
 
@@ -73,13 +73,13 @@ let client = LynnClientConfigBuilder::new()
 
 ### 数据预算、刷新与关闭
 
-TLS 记录位于 KCP 字节流之上，可跨多个 DATA 消息和 UDP 包，不把整条 TLS record 直接当作 UDP 数据报。应用 body 上限保持 10 MiB（payload 最大 10 MiB - 5），UDP/KCP 数据报保持最多 1400 字节。
+TLS 记录位于 KCP 字节流之上，可跨多个 DATA 消息和 UDP 包，不把整条 TLS record 直接当作 UDP 数据报。应用 body 上限保持 10 MiB（payload 最大 10 MiB - 5），KCP 数据报默认最多 1400 字节（由 `KcpConfig.protocol.mtu` 配置，合法范围见 [KCP 指南](kcp.md)）。
 
 | 缓冲来源 | 边界与计量口径 |
 |---|---|
-| KCP 本地 duplex | 每方向最多 64 KiB |
-| 每会话 UDP 接收队列 | 最多 128 包，每包最多 1400 字节 |
-| KCP 分块与窗口 | DATA 分块最多 16 KiB；backlog 达发送窗口后背压，单块最多额外 12 段；接收重组受窗口限制 |
+| KCP 本地 duplex | 每方向最多 `KcpConfig.buffer_size`（默认 64 KiB） |
+| 每会话 UDP 接收队列 | 最多 `KcpConfig.packet_queue_size`（默认 128）包，每包最多 `protocol.mtu`（默认 1400）字节 |
+| KCP 分块与窗口 | DATA 分块最多 `KcpConfig.chunk_size`（默认 16 KiB）；分片数不超过 255 且不超过 `rcv_wnd`；backlog 达 `snd_wnd` 后背压；接收重组受窗口限制 |
 | rustls 发送缓冲 | 锁定版本对待发明文、待发 TLS 数据分别默认设置 64 KiB 限制；不调用无界 `set_buffer_limit(None)` |
 | TLS 接收和握手状态 | 额外记录、握手、证书链和密码状态；不计入上述 64 KiB，实际分配还取决于证书与读写进度 |
 | 业务帧与队列 | 保留原帧解析、发送队列及 handler 持有的数据；10 MiB 是帧边界，不是连接总内存上限 |
@@ -112,7 +112,7 @@ cargo check --locked --no-default-features --features client,kcp-tls --all-targe
 cargo check --locked --no-default-features --features server,kcp-tls --all-targets
 ```
 
-回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝、TLS 1.3/full handshake、密文篡改与跨连接重放、慢读背压、close_notify/异常截断及丢包/重复/乱序/延迟代理。客户端状态回归覆盖加密确认、真实服务重启、代次递增、重试耗尽与 owner 释放；会话回归覆盖 mTLS 私发隔离、正常关闭及 owner 取消，并独立验证观察器等待 KCP driver。CI 保留不启用安全组合的拒绝分支，并分别构建默认、全 feature 和独立角色。
+回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝、TLS 1.3/full handshake、密文篡改与跨连接重放、慢读背压、close_notify/异常截断及丢包/重复/乱序/延迟代理；`tests/configurable_transport_config.rs` 覆盖自定义 TLS 握手超时与 rustls 选项（ALPN、分片、tickets/会话恢复关闭）、非法选项启动拒绝，以及自定义 KCP 协议/队列参数往返。客户端状态回归覆盖加密确认、真实服务重启、代次递增、重试耗尽与 owner 释放；会话回归覆盖 mTLS 私发隔离、正常关闭及 owner 取消，并独立验证观察器等待 KCP driver。CI 保留不启用安全组合的拒绝分支，并分别构建默认、全 feature 和独立角色。
 
 [独立进程性能对照](kcp-tls-performance.md) 记录三种传输的建连、分配、CPU
 和 RSS，并保留失败轮次。本机完整复测的 18 格请求与响应各 1,622,486 条，计数一致；

@@ -115,7 +115,7 @@ async fn pair() -> (SpateStream, SpateStream, Endpoint, SocketAddr) {
     let accept = async {
         let connection = server.accept().await.unwrap();
         let peer = connection.peer_addr();
-        let stream = SpateStream::accept(connection, config.flush_timeout, Mode::Tls)
+        let stream = SpateStream::accept(connection, &config, Mode::Tls)
             .await
             .unwrap();
         (stream, peer)

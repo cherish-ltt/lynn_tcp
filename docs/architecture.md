@@ -99,7 +99,7 @@ KCP+TLS 先发送 `close_notify` 再等待 KCP EOF 确认；Spate+TLS 先发送 
 
 ### TLS 握手隔离
 
-TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配置的 worker 数。超出握手并发限制时立即拒绝；每个握手仍持有全局/每 IP 连接许可，并保留原有 10 秒握手超时。明文 TCP 初始化路径不变。
+TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配置的 worker 数。超出握手并发限制时立即拒绝；每个握手仍持有全局/每 IP 连接许可，握手总期限默认 10 秒，由 `TlsServerConfig.handshake_timeout_secs` 配置（Spate+TLS 取与 `SpateConfig.handshake_timeout_secs` 的较小值）。明文 TCP 初始化路径不变。
 
 ## 示例与验证
 

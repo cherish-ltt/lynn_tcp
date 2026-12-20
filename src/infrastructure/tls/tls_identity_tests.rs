@@ -1,7 +1,13 @@
 use super::*;
 use crate::infrastructure::tls::tls_config::TlsClientConfigBuilder;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
 struct Certificates {
     directory: PathBuf,
@@ -14,8 +20,11 @@ struct Certificates {
 
 impl Certificates {
     fn new() -> Self {
-        let directory =
-            std::env::temp_dir().join(format!("lynn-mtls-identity-{}", std::process::id()));
+        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "lynn-mtls-identity-{}-{sequence}",
+            std::process::id()
+        ));
         std::fs::create_dir(&directory).unwrap();
         let mut ca = CertificateParams::new(vec![]).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -50,6 +59,72 @@ impl Drop for Certificates {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.directory).unwrap();
     }
+}
+
+#[tokio::test]
+async fn configurable_alpn_and_fragment_size_apply_to_handshakes() {
+    let certs = Certificates::new();
+    let server = build_server_acceptor(
+        &TlsServerConfig::new(&certs.server_cert, &certs.server_key)
+            .with_alpn_protocols(vec![b"lynn/1".to_vec()])
+            .with_max_fragment_size(512)
+            .with_ignore_client_order(true)
+            .with_tls13_tickets(0)
+            .with_max_tls13_tickets(0)
+            .with_max_early_data_size(0)
+            .with_half_rtt_data(false),
+    )
+    .unwrap();
+    let client_with_alpn = |alpn: &[u8]| {
+        build_client_tls(
+            &TlsClientConfigBuilder::new()
+                .with_ca_cert_path(&certs.ca)
+                .with_server_name("localhost")
+                .with_alpn_protocols(vec![alpn.to_vec()])
+                .with_max_fragment_size(512)
+                .with_session_resumption(false)
+                .build(),
+            "127.0.0.1:9177",
+        )
+        .unwrap()
+    };
+    let matching = client_with_alpn(b"lynn/1");
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (client, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            matching.connector.connect(matching.server_name, client_io),
+            server.accept(server_io)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        client.is_ok(),
+        "matching ALPN client failed: {:?}",
+        client.err()
+    );
+    assert!(
+        accepted.is_ok(),
+        "matching ALPN server failed: {:?}",
+        accepted.err()
+    );
+
+    let mismatched = client_with_alpn(b"other");
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (client, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            mismatched
+                .connector
+                .connect(mismatched.server_name, client_io),
+            server.accept(server_io)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        client.is_err() || accepted.is_err(),
+        "ALPN mismatch must fail the handshake"
+    );
 }
 
 #[tokio::test]

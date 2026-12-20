@@ -23,9 +23,7 @@ use tracing::error;
 use crate::application::server::server_tasks::ServerTasks;
 use crate::infrastructure::metrics::metrics::METRICS;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
-use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE, infrastructure::tcp::stream::BoxedWriteHalf,
-};
+use crate::infrastructure::tcp::stream::BoxedWriteHalf;
 
 pub(crate) type LastActive = Arc<AtomicU64>;
 
@@ -131,9 +129,10 @@ impl LynnUser {
         write_half: BoxedWriteHalf,
         last_communicate_time: LastActive,
         write_timeout_secs: u64,
+        channel_size: usize,
         tasks: ServerTasks,
     ) -> (Self, JoinHandle<std::io::Result<()>>, watch::Receiver<bool>) {
-        let (tx, mut rx) = channel(DEFAULT_SYSTEM_CHANNEL_SIZE);
+        let (tx, mut rx) = channel(channel_size);
         let (close, closed) = watch::channel(false);
         let writer_tasks = tasks.clone();
         let main_join_handle = tasks.track(async move {
@@ -315,7 +314,7 @@ mod tests {
             operation,
             written: written.clone(),
         };
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 1, tasks);
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 1, 64, tasks);
         user.send_response(&Bytes::from(vec![1; response_len]))
             .await;
         if matches!(operation, BlockedOperation::Shutdown) {
@@ -356,7 +355,7 @@ mod tests {
     async fn zero_write_timeout_preserves_backpressured_response() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks);
         user.send_response(&Bytes::from_static(b"response")).await;
         user.shutdown().await;
         sleep(Duration::from_millis(1300)).await;
@@ -374,7 +373,7 @@ mod tests {
     async fn shutdown_seals_and_drains_messages_already_queued_after_the_marker() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(64);
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, tasks);
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks);
         user.shutdown().await;
         user.send_response(&Bytes::from_static(b"accepted-before-seal"))
             .await;
@@ -386,5 +385,15 @@ mod tests {
         writer.await.unwrap().unwrap();
         assert_eq!(received, b"accepted-before-seal");
         assert!(user.response_sender().is_closed());
+    }
+
+    #[tokio::test]
+    async fn response_channel_uses_configured_capacity() {
+        let (_owner, tasks) = ServerTasks::new();
+        let (transport, _peer) = tokio::io::duplex(64);
+        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 3, tasks);
+        assert_eq!(user.response_sender().max_capacity(), 3);
+        drop(user);
+        let _ = writer.await;
     }
 }

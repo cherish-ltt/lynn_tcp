@@ -29,6 +29,7 @@ pub(super) struct ConnectionParams {
     reconnect_interval_secs: u64,
     message_header_mark: u16,
     message_tail_mark: u16,
+    max_receive_bytes_size: usize,
     #[cfg(feature = "tls")]
     tls: Option<crate::infrastructure::tls::tls_provider::ClientTls>,
 }
@@ -37,6 +38,16 @@ impl ConnectionParams {
     /// Builds owned connection parameters from the client configuration.
     /// Invalid transport configuration fails before any connect attempt.
     pub(super) fn from_config(config: &LynnClientConfig<'_>) -> Result<Self, LynnError> {
+        if *config.client_single_channel_size == 0 {
+            return Err(LynnError::config(
+                "client channel size must be greater than zero",
+            ));
+        }
+        if *config.max_receive_bytes_size == 0 {
+            return Err(LynnError::config(
+                "client max_receive_bytes_size must be greater than zero",
+            ));
+        }
         #[cfg(feature = "spate")]
         if let Some(spate) = &config.spate {
             spate.validate()?;
@@ -47,6 +58,10 @@ impl ConnectionParams {
             #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
             if config.tls.is_some() {
                 return Err(LynnError::config("Spate cannot be combined with TLS"));
+            }
+            #[cfg(feature = "spate-tls")]
+            if config.tls.is_some() {
+                spate.validate_tls()?;
             }
         }
         #[cfg(feature = "kcp")]
@@ -69,6 +84,7 @@ impl ConnectionParams {
             reconnect_interval_secs: *config.reconnect_interval_secs,
             message_header_mark: *config.message_header_mark,
             message_tail_mark: *config.message_tail_mark,
+            max_receive_bytes_size: *config.max_receive_bytes_size,
             #[cfg(feature = "tls")]
             tls: match config.tls.as_ref() {
                 Some(tls_config) => Some(
@@ -256,6 +272,7 @@ pub(super) async fn connection_supervisor(
                     stream,
                     params.message_header_mark,
                     params.message_tail_mark,
+                    params.max_receive_bytes_size,
                     tx_read.clone(),
                     &mut rx_write,
                 )
@@ -311,7 +328,7 @@ mod spate_config_tests {
     fn validates_spate_configuration_before_connecting() {
         let invalid = SpateConfig {
             endpoint: EndpointConfig {
-                max_concurrent_streams: 2,
+                max_connections: 0,
                 ..EndpointConfig::default()
             },
             ..SpateConfig::default()
@@ -324,6 +341,46 @@ mod spate_config_tests {
         assert!(matches!(
             ConnectionParams::from_config(&config),
             Err(LynnError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_zero_channel_and_receive_sizes() {
+        static ZERO: usize = 0;
+        let zero_channel = LynnClientConfigBuilder::new()
+            .with_server_addr("127.0.0.1:9177")
+            .unwrap()
+            .with_server_single_channel_size(&ZERO)
+            .build();
+        assert!(matches!(
+            ConnectionParams::from_config(&zero_channel),
+            Err(LynnError::Config(message)) if message == "client channel size must be greater than zero"
+        ));
+        let zero_receive = LynnClientConfigBuilder::new()
+            .with_server_addr("127.0.0.1:9177")
+            .unwrap()
+            .with_max_receive_bytes_size(&ZERO)
+            .build();
+        assert!(matches!(
+            ConnectionParams::from_config(&zero_receive),
+            Err(LynnError::Config(message)) if message == "client max_receive_bytes_size must be greater than zero"
+        ));
+    }
+
+    #[cfg(all(feature = "spate-tls", feature = "tls"))]
+    #[test]
+    fn rejects_spate_tls_multi_stream_configuration() {
+        let mut spate = SpateConfig::default();
+        spate.endpoint.max_concurrent_streams = 2;
+        let config = LynnClientConfigBuilder::new()
+            .with_server_addr("127.0.0.1:9177")
+            .unwrap()
+            .with_spate(spate)
+            .with_tls(crate::infrastructure::tls::tls_config::TlsClientConfigBuilder::new().build())
+            .build();
+        assert!(matches!(
+            ConnectionParams::from_config(&config),
+            Err(LynnError::Config(message)) if message == "TLS over Spate requires max_concurrent_streams = 1 and a single stream id"
         ));
     }
 

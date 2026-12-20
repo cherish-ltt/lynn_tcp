@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     future::Future,
     io,
     net::SocketAddr,
@@ -7,20 +8,317 @@ use std::{
     time::Duration,
 };
 
+use bytes::{Buf, BytesMut};
 use spate_udp::{Connection, Endpoint, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
 };
 
-use super::{Mode, STREAM_ID, SpateConfig};
+use super::{Mode, SpateConfig};
+use crate::domain::model::message_validation::{MAX_MESSAGE_SIZE, validate_message_length};
 
 type Flush = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+type AcceptFuture = Pin<Box<dyn Future<Output = Option<Stream>> + Send>>;
+type OpenFuture = Pin<Box<dyn Future<Output = io::Result<Stream>> + Send>>;
+
+const READ_CHUNK_SIZE: usize = 16 * 1024;
+const READ_OUT_BUDGET: usize = 64 * 1024;
+const MAX_PENDING_BYTES: usize = MAX_MESSAGE_SIZE + 10 + 64 * 1024;
+
+enum Inner {
+    Single(Stream),
+    Mux(Box<MuxState>),
+}
+
+enum Opening {
+    Open { id: u64, future: OpenFuture },
+    Accept { id: u64 },
+}
+
+enum Dispatch {
+    Drained,
+    NeedMore,
+}
+
+struct MuxPeer {
+    stream: Stream,
+    buffer: BytesMut,
+    read_eof: bool,
+    fin_sent: bool,
+}
+
+impl MuxPeer {
+    fn new(stream: Stream) -> Self {
+        Self {
+            stream,
+            buffer: BytesMut::new(),
+            read_eof: false,
+            fin_sent: false,
+        }
+    }
+}
+
+struct MuxState {
+    streams: BTreeMap<u64, MuxPeer>,
+    accept: Option<AcceptFuture>,
+    accept_closed: bool,
+    opening: Option<Opening>,
+    routes: BTreeMap<u16, u64>,
+    default_stream_id: u64,
+    pending: BytesMut,
+    write_offset: usize,
+    out: BytesMut,
+    scratch: Vec<u8>,
+    last_read: Option<u64>,
+}
+
+impl MuxState {
+    fn new(initial: Stream, config: &SpateConfig) -> Self {
+        let mut streams = BTreeMap::new();
+        streams.insert(config.stream_id, MuxPeer::new(initial));
+        Self {
+            streams,
+            accept: None,
+            accept_closed: false,
+            opening: None,
+            routes: config.stream_routes.clone(),
+            default_stream_id: config.stream_id,
+            pending: BytesMut::new(),
+            write_offset: 0,
+            out: BytesMut::new(),
+            scratch: vec![0; READ_CHUNK_SIZE],
+            last_read: None,
+        }
+    }
+}
+
+fn use_mux(config: &SpateConfig) -> bool {
+    config.endpoint.max_concurrent_streams > 1
+        || config
+            .stream_routes
+            .values()
+            .any(|&id| id != config.stream_id)
+}
+
+fn poll_accept(
+    cx: &mut Context<'_>,
+    connection: &Connection,
+    mux: &mut MuxState,
+) -> Poll<Option<Stream>> {
+    if mux.accept_closed {
+        return Poll::Ready(None);
+    }
+    if mux.accept.is_none() {
+        let connection = connection.clone();
+        mux.accept = Some(Box::pin(async move { connection.accept_stream().await }));
+    }
+    let result = mux
+        .accept
+        .as_mut()
+        .expect("accept future is initialized")
+        .as_mut()
+        .poll(cx);
+    if result.is_ready() {
+        mux.accept = None;
+        if matches!(result, Poll::Ready(None)) {
+            mux.accept_closed = true;
+        }
+    }
+    result
+}
+
+fn ensure_stream(
+    cx: &mut Context<'_>,
+    connection: &Connection,
+    mux: &mut MuxState,
+    id: u64,
+) -> Poll<io::Result<()>> {
+    loop {
+        if mux.streams.contains_key(&id) {
+            return Poll::Ready(Ok(()));
+        }
+        match mux.opening.take() {
+            None => {
+                let connection = connection.clone();
+                mux.opening = Some(Opening::Open {
+                    id,
+                    future: Box::pin(async move { connection.open_stream(id).await }),
+                });
+            },
+            Some(Opening::Open {
+                id: opening_id,
+                mut future,
+            }) => match future.as_mut().poll(cx) {
+                Poll::Ready(Ok(stream)) => {
+                    mux.streams
+                        .entry(opening_id)
+                        .or_insert_with(|| MuxPeer::new(stream));
+                    if opening_id == id {
+                        return Poll::Ready(Ok(()));
+                    }
+                },
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    // The peer opened this stream concurrently; it is queued for accept.
+                    mux.opening = Some(Opening::Accept { id: opening_id });
+                },
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {
+                    mux.opening = Some(Opening::Open {
+                        id: opening_id,
+                        future,
+                    });
+                    return Poll::Pending;
+                },
+            },
+            Some(Opening::Accept { id: accepting_id }) => match poll_accept(cx, connection, mux) {
+                Poll::Ready(Some(stream)) => {
+                    let stream_id = stream.stream_id();
+                    mux.streams
+                        .entry(stream_id)
+                        .or_insert_with(|| MuxPeer::new(stream));
+                    if stream_id != accepting_id {
+                        mux.opening = Some(Opening::Accept { id: accepting_id });
+                    }
+                },
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Spate connection closed while opening stream",
+                    )));
+                },
+                Poll::Pending => {
+                    mux.opening = Some(Opening::Accept { id: accepting_id });
+                    return Poll::Pending;
+                },
+            },
+        }
+    }
+}
+
+fn dispatch(
+    cx: &mut Context<'_>,
+    connection: &Connection,
+    mux: &mut MuxState,
+) -> Poll<io::Result<Dispatch>> {
+    loop {
+        if mux.pending.is_empty() {
+            mux.write_offset = 0;
+            return Poll::Ready(Ok(Dispatch::Drained));
+        }
+        if mux.pending.len() < 10 {
+            return Poll::Ready(Ok(Dispatch::NeedMore));
+        }
+        let length = u64::from_le_bytes(mux.pending[2..10].try_into().unwrap());
+        let length = validate_message_length(length)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        if length < 5 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Spate frame must include metadata and trailer",
+            )));
+        }
+        let frame_len = 10 + length;
+        if mux.pending.len() < frame_len {
+            return Poll::Ready(Ok(Dispatch::NeedMore));
+        }
+        let method_id = u16::from_le_bytes(mux.pending[11..13].try_into().unwrap());
+        let target = mux
+            .routes
+            .get(&method_id)
+            .copied()
+            .unwrap_or(mux.default_stream_id);
+        match ensure_stream(cx, connection, mux, target) {
+            Poll::Ready(Ok(())) => {},
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        let peer = mux
+            .streams
+            .get_mut(&target)
+            .expect("stream ensured before dispatch");
+        match Pin::new(&mut peer.stream).poll_write(cx, &mux.pending[mux.write_offset..frame_len]) {
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "Spate stream write returned zero",
+                )));
+            },
+            Poll::Ready(Ok(written)) => {
+                mux.write_offset += written;
+                if mux.write_offset == frame_len {
+                    mux.pending.advance(frame_len);
+                    mux.write_offset = 0;
+                }
+            },
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
+}
+
+fn parse_frames(buffer: &mut BytesMut, out: &mut BytesMut) -> io::Result<()> {
+    loop {
+        if buffer.len() < 10 {
+            return Ok(());
+        }
+        let length = u64::from_le_bytes(buffer[2..10].try_into().unwrap());
+        let length = validate_message_length(length)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        if length < 5 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Spate frame must include metadata and trailer",
+            ));
+        }
+        let frame_len = 10 + length;
+        if buffer.len() < frame_len {
+            return Ok(());
+        }
+        let frame = buffer.split_to(frame_len);
+        out.extend_from_slice(&frame);
+    }
+}
+
+fn drain_peer(
+    cx: &mut Context<'_>,
+    peer: &mut MuxPeer,
+    out: &mut BytesMut,
+    scratch: &mut [u8],
+) -> io::Result<()> {
+    if peer.read_eof {
+        return Ok(());
+    }
+    while out.len() < READ_OUT_BUDGET {
+        let mut read_buf = ReadBuf::new(scratch);
+        match Pin::new(&mut peer.stream).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    peer.read_eof = true;
+                    parse_frames(&mut peer.buffer, out)?;
+                    if !peer.buffer.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Spate stream ended with incomplete frame",
+                        ));
+                    }
+                    break;
+                }
+                peer.buffer.extend_from_slice(filled);
+                parse_frames(&mut peer.buffer, out)?;
+            },
+            Poll::Ready(Err(error)) => return Err(error),
+            Poll::Pending => break,
+        }
+    }
+    Ok(())
+}
 
 pub(crate) struct SpateStream {
     flush: Option<Flush>,
     shutdown_flush: Option<Flush>,
-    stream: Stream,
+    inner: Inner,
     connection: Connection,
     _endpoint: Option<Endpoint>,
     completion: watch::Sender<()>,
@@ -33,16 +331,21 @@ impl SpateStream {
         stream: Stream,
         connection: Connection,
         endpoint: Option<Endpoint>,
-        flush_timeout: Option<Duration>,
+        config: &SpateConfig,
     ) -> Self {
+        let inner = if use_mux(config) {
+            Inner::Mux(Box::new(MuxState::new(stream, config)))
+        } else {
+            Inner::Single(stream)
+        };
         Self {
             flush: None,
             shutdown_flush: None,
-            stream,
+            inner,
             connection,
             _endpoint: endpoint,
             completion: watch::channel(()).0,
-            flush_timeout,
+            flush_timeout: config.flush_timeout,
             shutdown_done: false,
         }
     }
@@ -50,7 +353,7 @@ impl SpateStream {
     #[cfg(feature = "server")]
     pub(crate) async fn accept(
         connection: Connection,
-        flush_timeout: Option<Duration>,
+        config: &SpateConfig,
         mode: Mode,
     ) -> io::Result<Self> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -61,7 +364,7 @@ impl SpateStream {
                 "Spate connection closed before stream",
             ));
         };
-        if stream.stream_id() != STREAM_ID {
+        if stream.stream_id() != config.stream_id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected Spate stream id",
@@ -78,7 +381,7 @@ impl SpateStream {
         }
         stream.write_all(expected).await?;
         connection.flush().await?;
-        Ok(Self::new(stream, connection, None, flush_timeout))
+        Ok(Self::new(stream, connection, None, config))
     }
 
     #[cfg(feature = "client")]
@@ -105,7 +408,7 @@ impl SpateStream {
             hasher.finish().max(1)
         };
         let connection = endpoint.connect(peer, cid).await?;
-        let mut stream = connection.open_stream(STREAM_ID).await?;
+        let mut stream = connection.open_stream(config.stream_id).await?;
         let expected = mode.hello();
         stream.write_all(expected).await?;
         connection.flush().await?;
@@ -117,12 +420,7 @@ impl SpateStream {
                 "invalid Spate HELLO echo",
             ));
         }
-        Ok(Self::new(
-            stream,
-            connection,
-            Some(endpoint),
-            config.flush_timeout,
-        ))
+        Ok(Self::new(stream, connection, Some(endpoint), config))
     }
 
     #[cfg(feature = "server")]
@@ -149,29 +447,144 @@ impl SpateStream {
 
 impl AsyncRead for SpateStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        match &mut this.inner {
+            Inner::Single(stream) => Pin::new(stream).poll_read(cx, buf),
+            Inner::Mux(mux) => {
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                if !mux.out.is_empty() {
+                    let copied = buf.remaining().min(mux.out.len());
+                    buf.put_slice(&mux.out[..copied]);
+                    mux.out.advance(copied);
+                    return Poll::Ready(Ok(()));
+                }
+                while let Poll::Ready(Some(stream)) = poll_accept(cx, &this.connection, mux) {
+                    let id = stream.stream_id();
+                    mux.streams
+                        .entry(id)
+                        .or_insert_with(|| MuxPeer::new(stream));
+                }
+                let MuxState {
+                    streams,
+                    out,
+                    scratch,
+                    last_read,
+                    ..
+                } = mux.as_mut();
+                let last = *last_read;
+                let mut processed = None;
+                if let Some(last) = last {
+                    for (&id, peer) in streams
+                        .range_mut((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
+                    {
+                        if out.len() >= READ_OUT_BUDGET {
+                            break;
+                        }
+                        drain_peer(cx, peer, out, scratch)?;
+                        processed = Some(id);
+                    }
+                    if out.len() < READ_OUT_BUDGET {
+                        for (&id, peer) in streams.range_mut((
+                            std::ops::Bound::Unbounded,
+                            std::ops::Bound::Included(last),
+                        )) {
+                            if out.len() >= READ_OUT_BUDGET {
+                                break;
+                            }
+                            drain_peer(cx, peer, out, scratch)?;
+                            processed = Some(id);
+                        }
+                    }
+                } else {
+                    for (&id, peer) in streams.iter_mut() {
+                        if out.len() >= READ_OUT_BUDGET {
+                            break;
+                        }
+                        drain_peer(cx, peer, out, scratch)?;
+                        processed = Some(id);
+                    }
+                }
+                if processed.is_some() {
+                    *last_read = processed;
+                }
+                if !out.is_empty() {
+                    let copied = buf.remaining().min(out.len());
+                    buf.put_slice(&out[..copied]);
+                    out.advance(copied);
+                    return Poll::Ready(Ok(()));
+                }
+                if !streams.is_empty() && streams.values().all(|peer| peer.read_eof) {
+                    return Poll::Ready(Ok(()));
+                }
+                if streams.is_empty() && mux.accept_closed {
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending
+            },
+        }
     }
 }
 
 impl AsyncWrite for SpateStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(written)) if written > 0) {
-            self.flush = None;
+        let this = self.get_mut();
+        match &mut this.inner {
+            Inner::Single(stream) => {
+                let result = Pin::new(stream).poll_write(cx, buf);
+                if matches!(result, Poll::Ready(Ok(written)) if written > 0) {
+                    this.flush = None;
+                }
+                result
+            },
+            Inner::Mux(mux) => {
+                match dispatch(cx, &this.connection, mux) {
+                    Poll::Ready(Ok(_)) => {},
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let space = MAX_PENDING_BYTES.saturating_sub(mux.pending.len());
+                if space == 0 {
+                    return Poll::Pending;
+                }
+                let accepted = buf.len().min(space);
+                mux.pending.extend_from_slice(&buf[..accepted]);
+                if let Poll::Ready(Err(error)) = dispatch(cx, &this.connection, mux) {
+                    return Poll::Ready(Err(error));
+                }
+                this.flush = None;
+                Poll::Ready(Ok(accepted))
+            },
         }
-        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Inner::Mux(mux) = &mut this.inner {
+            match dispatch(cx, &this.connection, mux) {
+                Poll::Ready(Ok(Dispatch::Drained)) => {},
+                Poll::Ready(Ok(Dispatch::NeedMore)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "incomplete Spate frame before flush",
+                    )));
+                },
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
         if this.flush.is_none() {
             this.flush = Some(Self::flush_future(&this.connection, this.flush_timeout));
         }
@@ -182,12 +595,42 @@ impl AsyncWrite for SpateStream {
         result
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_done {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.shutdown_done {
             return Poll::Ready(Ok(()));
         }
-        std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
-        let this = self.get_mut();
+        match &mut this.inner {
+            Inner::Single(stream) => {
+                std::task::ready!(Pin::new(stream).poll_shutdown(cx))?;
+            },
+            Inner::Mux(mux) => {
+                match dispatch(cx, &this.connection, mux) {
+                    Poll::Ready(Ok(Dispatch::Drained)) => {},
+                    Poll::Ready(Ok(Dispatch::NeedMore)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incomplete Spate frame before shutdown",
+                        )));
+                    },
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+                while let Poll::Ready(Some(stream)) = poll_accept(cx, &this.connection, mux) {
+                    let id = stream.stream_id();
+                    mux.streams
+                        .entry(id)
+                        .or_insert_with(|| MuxPeer::new(stream));
+                }
+                for peer in mux.streams.values_mut() {
+                    if peer.fin_sent {
+                        continue;
+                    }
+                    std::task::ready!(Pin::new(&mut peer.stream).poll_shutdown(cx))?;
+                    peer.fin_sent = true;
+                }
+            },
+        }
         this.flush = None;
         if this.shutdown_flush.is_none() {
             this.shutdown_flush = Some(Self::flush_future(&this.connection, this.flush_timeout));

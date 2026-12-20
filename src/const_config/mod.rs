@@ -48,6 +48,3 @@ pub(crate) const DEFAULT_RECONNECT_MAX_ATTEMPTS: usize = 3;
 pub(crate) const DEFAULT_RECONNECT_INTERVAL_SECS: u64 = 1;
 /// The default connect (and TLS handshake) timeout for the client in seconds.
 pub(crate) const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 3;
-/// The maximum time in seconds a server-side TLS handshake may take before
-/// the connection is dropped.
-pub(crate) const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 10;

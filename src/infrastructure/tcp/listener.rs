@@ -42,10 +42,24 @@ impl TransportListener {
             } else {
                 mode
             };
+            #[cfg(not(feature = "spate-tls"))]
+            let spate = spate.clone();
+            #[cfg(feature = "spate-tls")]
+            let spate = {
+                let mut spate = spate.clone();
+                if matches!(mode, crate::infrastructure::spate::Mode::Tls) {
+                    spate.validate_tls()?;
+                    if let Some(tls) = &config.tls {
+                        spate.handshake_timeout_secs =
+                            spate.handshake_timeout_secs.min(tls.handshake_timeout_secs);
+                    }
+                }
+                spate
+            };
             return Ok(Self::Spate(
                 crate::infrastructure::spate::listener::SpateListener::bind(
                     &config.server_addr.to_string(),
-                    spate.clone(),
+                    spate,
                     config.server_max_connections.copied(),
                     mode,
                 )

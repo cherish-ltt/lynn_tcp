@@ -32,6 +32,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         Box::new(transport),
         new_last_active(),
         0,
+        64,
         manager.tasks.clone(),
     );
     timeout(Duration::from_secs(3), async {
@@ -69,6 +70,8 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         acceptor: Arc::new(StreamAcceptor::Plain),
         read_timeout_secs: 0,
         write_timeout_secs: 0,
+        max_receive_bytes_size: 16384,
+        system_channel_size: 64,
     });
     manager
         .get_global_queue()
@@ -145,6 +148,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         Box::new(tokio::io::sink()),
         new_last_active(),
         0,
+        64,
         tasks.clone(),
     );
     let old_handle = SessionHandle::new(
@@ -193,7 +197,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
     let (new_user, new_writer, new_removed) =
-        LynnUser::new(Box::new(transport), new_last_active(), 0, tasks.clone());
+        LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks.clone());
     let new_handle = SessionHandle::new(&new_user, new_observer, new_removed, tasks, (9177, 7719));
     clients.insert(addr, new_user);
     drop(old_completion);

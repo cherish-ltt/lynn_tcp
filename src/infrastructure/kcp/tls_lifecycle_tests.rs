@@ -32,7 +32,10 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
         Some(1),
         Some(limiter.clone()),
         queue.clone(),
-        Arc::new(StreamAcceptor::KcpTls(Arc::new(acceptor))),
+        Arc::new(StreamAcceptor::KcpTls {
+            acceptor: Arc::new(acceptor),
+            handshake_timeout_secs: 10,
+        }),
         tasks.clone(),
         1,
     ));
@@ -121,9 +124,8 @@ async fn accept_kcp(
     peer: std::net::SocketAddr,
     first_packet: Vec<u8>,
 ) -> (KcpStream, tokio::task::JoinHandle<()>) {
-    use super::PACKETS;
     let (header, _) = KcpPacketHeader::from_bytes(&mut first_packet.as_slice()).unwrap();
-    let (tx, rx) = tokio::sync::mpsc::channel(PACKETS);
+    let (tx, rx) = tokio::sync::mpsc::channel(KcpConfig::default().packet_queue_size);
     tx.send(first_packet).await.unwrap();
     let (stream, ready) = KcpStream::start(
         socket.clone(),

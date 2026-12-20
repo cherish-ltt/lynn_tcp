@@ -8,7 +8,7 @@ use tokio::{
     time::{Instant, interval},
 };
 
-use super::{CHUNK, KcpConfig, Mode};
+use super::{KcpConfig, Mode};
 
 pub(crate) struct Driver {
     kcp: Kcp,
@@ -16,6 +16,9 @@ pub(crate) struct Driver {
     incoming: Option<mpsc::Receiver<Vec<u8>>>,
     idle: Duration,
     mode: Mode,
+    mtu: usize,
+    chunk_size: usize,
+    max_fragments: usize,
 }
 
 impl Driver {
@@ -32,6 +35,9 @@ impl Driver {
         incoming: Option<mpsc::Receiver<Vec<u8>>>,
     ) -> io::Result<Self> {
         config.validate().map_err(io::Error::other)?;
+        let mtu = config.protocol.mtu as usize;
+        let chunk_size = config.chunk_size;
+        let max_fragments = (chunk_size + 1).div_ceil(mtu - 28);
         let mut kcp = Kcp::new(conv, config.protocol).map_err(io::Error::other)?;
         let output = socket.clone();
         let connected = incoming.is_none();
@@ -51,6 +57,9 @@ impl Driver {
             socket,
             incoming,
             idle: Duration::from_secs(config.idle_timeout_secs),
+            mtu,
+            chunk_size,
+            max_fragments,
         })
     }
 
@@ -75,7 +84,7 @@ impl Driver {
         let mut tick = interval(Duration::from_millis(self.kcp.interval));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut input = vec![0; 65536];
-        let mut data = vec![0; CHUNK];
+        let mut data = vec![0; self.chunk_size];
         if client {
             self.kcp.send(self.mode.hello()).map_err(io::Error::other)?;
         }
@@ -139,7 +148,7 @@ impl Driver {
                     let packet = packet?;
                     let (header, payload) = KcpPacketHeader::from_bytes(&mut packet.as_slice()).map_err(io::Error::other)?;
                     if header.conv != self.kcp.conv { continue; }
-                    if header.len as usize != payload.len() || packet.len() > 1400 || header.frg as usize >= (CHUNK + 1).div_ceil(1372) { return Err(io::Error::other("invalid KCP datagram length or fragmentation")); }
+                    if header.len as usize != payload.len() || packet.len() > self.mtu || header.frg as usize >= self.max_fragments { return Err(io::Error::other("invalid KCP datagram length or fragmentation")); }
                     self.kcp.current = start.elapsed().as_millis() as u64;
                     self.kcp.input(&packet).map_err(io::Error::other)?;
                     output_ready = true;

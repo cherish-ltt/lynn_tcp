@@ -9,28 +9,51 @@ use tokio::{
 use super::{HELLO, Mode, SpateConfig};
 
 #[test]
-fn defaults_and_validation_cover_single_stream_and_bounded_flush() {
+fn defaults_and_validation_cover_stream_routing_and_bounded_flush() {
     let config = SpateConfig::default();
     assert_eq!(config.endpoint.max_concurrent_streams, 1);
     assert!(!config.endpoint.log_migrations);
     assert_eq!(config.endpoint.idle_timeout, Some(Duration::from_secs(60)));
     assert_eq!(config.flush_timeout, Some(Duration::from_secs(30)));
+    assert_eq!(config.stream_id, 1);
+    assert!(config.stream_routes.is_empty());
+    assert_eq!(config.handshake_timeout_secs, 10);
     config.validate().unwrap();
 
-    let invalid_streams = SpateConfig {
+    let multi_stream = SpateConfig {
         endpoint: EndpointConfig {
             max_concurrent_streams: 2,
             ..EndpointConfig::default()
         },
         ..SpateConfig::default()
     };
-    assert!(invalid_streams.validate().is_err());
+    multi_stream.validate().unwrap();
+
+    let routed = multi_stream.clone().with_stream_route(7, 2);
+    routed.validate().unwrap();
+
+    let too_many_streams = SpateConfig {
+        endpoint: EndpointConfig {
+            max_concurrent_streams: 2,
+            ..EndpointConfig::default()
+        },
+        ..SpateConfig::default()
+    }
+    .with_stream_route(7, 2)
+    .with_stream_route(8, 3);
+    assert!(too_many_streams.validate().is_err());
+
+    let route_exceeds_single_stream = SpateConfig::default().with_stream_route(7, 2);
+    assert!(route_exceeds_single_stream.validate().is_err());
 
     let zero_flush = SpateConfig {
         flush_timeout: Some(Duration::ZERO),
         ..SpateConfig::default()
     };
     assert!(zero_flush.validate().is_err());
+
+    let zero_handshake = SpateConfig::default().with_handshake_timeout_secs(0);
+    assert!(zero_handshake.validate().is_err());
 
     let invalid_endpoint = SpateConfig {
         endpoint: EndpointConfig {
@@ -59,10 +82,11 @@ async fn pair_with(
     let config = SpateConfig {
         endpoint: client_config,
         flush_timeout,
+        ..SpateConfig::default()
     };
     let accept = async {
         let connection = server_endpoint.accept().await.unwrap();
-        super::stream::SpateStream::accept(connection, flush_timeout, Mode::Plain)
+        super::stream::SpateStream::accept(connection, &config, Mode::Plain)
             .await
             .unwrap()
     };
@@ -154,6 +178,7 @@ async fn unreachable_peer_flush_and_shutdown_time_out() {
     let filter_allow = allow.clone();
     let filter: OutboundFilter = Arc::new(move |_, _| filter_allow.load(Ordering::Acquire));
     let client_config = EndpointConfig {
+        max_concurrent_streams: 1,
         ack_delay: Duration::from_millis(1),
         outbound_filter: Some(filter),
         ..EndpointConfig::default()
@@ -193,6 +218,7 @@ async fn connect_rejects_invalid_echo_and_bad_client_hello() {
     let config = SpateConfig {
         endpoint: fast_config(),
         flush_timeout: Some(Duration::from_secs(2)),
+        ..SpateConfig::default()
     };
     let server = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
         .await
@@ -236,7 +262,7 @@ async fn connect_rejects_invalid_echo_and_bad_client_hello() {
     };
     let accept = async {
         let connection = server.accept().await.unwrap();
-        SpateStream::accept(connection, config.flush_timeout, Mode::Plain).await
+        SpateStream::accept(connection, &config, Mode::Plain).await
     };
     let (result, ()) = timeout(Duration::from_secs(2), async {
         tokio::join!(accept, bad_hello)
@@ -260,6 +286,7 @@ async fn connect_times_out_when_peer_never_echoes_hello() {
     let config = SpateConfig {
         endpoint: fast_config(),
         flush_timeout: Some(Duration::from_secs(2)),
+        ..SpateConfig::default()
     };
     let result = timeout(
         Duration::from_millis(120),
@@ -303,6 +330,7 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
     let config = SpateConfig {
         endpoint: fast_config(),
         flush_timeout: Some(Duration::from_secs(2)),
+        ..SpateConfig::default()
     };
     let listener = SpateListener::bind("127.0.0.1:0", config, Some(1), Mode::Plain)
         .await

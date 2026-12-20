@@ -16,7 +16,7 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (transport, _blocked_peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (user, writer, removed) =
-        LynnUser::new(Box::new(write), new_last_active(), 0, tasks.clone());
+        LynnUser::new(Box::new(write), new_last_active(), 0, 64, tasks.clone());
     let handle = SessionHandle::new(&user, observer, removed, tasks.clone(), (9177, 7719));
     assert_eq!(
         handle.try_send(1, "blocked".into()).unwrap(),
@@ -39,7 +39,7 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (healthy_read, write) =
         tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (healthy, healthy_writer, removed) =
-        LynnUser::new(Box::new(write), new_last_active(), 0, tasks.clone());
+        LynnUser::new(Box::new(write), new_last_active(), 0, 64, tasks.clone());
     let healthy_handle =
         SessionHandle::new(&healthy, observer, removed, tasks.clone(), (0xABCD, 0x1234));
     assert_eq!(
@@ -106,7 +106,7 @@ async fn owner_cancellation_rejects_enqueue_before_transport_teardown() {
     let (transport, _peer) = tokio::io::duplex(64);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (user, writer, removed) =
-        LynnUser::new(Box::new(write), new_last_active(), 0, tasks.clone());
+        LynnUser::new(Box::new(write), new_last_active(), 0, 64, tasks.clone());
     let handle = SessionHandle::new(&user, observer, removed, tasks, (9177, 7719));
     drop(owner);
     assert_eq!(

@@ -23,6 +23,7 @@ pub(super) async fn run_connection_pumps(
     stream: LynnStream,
     message_header_mark: u16,
     message_tail_mark: u16,
+    max_receive_bytes_size: usize,
     tx_read: Sender<InputBufVO>,
     rx_write: &mut mpsc::Receiver<HandlerResult>,
 ) {
@@ -34,14 +35,14 @@ pub(super) async fn run_connection_pumps(
         let (read_half, write_half) = tcp.into_split();
         tokio::select! {
             () = write_pump(write_half, message_header_mark, message_tail_mark, rx_write) => {},
-            () = read_pump(read_half, message_header_mark, message_tail_mark, tx_read) => {},
+            () = read_pump(read_half, message_header_mark, message_tail_mark, max_receive_bytes_size, tx_read) => {},
         }
         return;
     }
     let (read_half, write_half) = tokio::io::split(stream);
     tokio::select! {
         () = write_pump(write_half, message_header_mark, message_tail_mark, rx_write) => {},
-        () = read_pump(read_half, message_header_mark, message_tail_mark, tx_read) => {},
+        () = read_pump(read_half, message_header_mark, message_tail_mark, max_receive_bytes_size, tx_read) => {},
     }
 }
 
@@ -50,9 +51,14 @@ async fn read_pump<R: tokio::io::AsyncRead + Unpin>(
     mut read_half: R,
     message_header_mark: u16,
     message_tail_mark: u16,
+    max_receive_bytes_size: usize,
     tx_read: Sender<InputBufVO>,
 ) {
-    let mut big_buf = BigBufReader::new(message_header_mark, message_tail_mark);
+    let mut big_buf = BigBufReader::with_max_receive_bytes_size(
+        message_header_mark,
+        message_tail_mark,
+        max_receive_bytes_size,
+    );
     'read_loop: loop {
         match big_buf.read_from(&mut read_half).await {
             Ok(0) => {

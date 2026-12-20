@@ -8,7 +8,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{HELLO, KcpConfig, Mode, PACKETS, stream::KcpStream};
+use super::{HELLO, KcpConfig, Mode, stream::KcpStream};
 
 async fn pair() -> (KcpStream, KcpStream) {
     pair_with_config(KcpConfig::default()).await
@@ -17,7 +17,7 @@ async fn pair() -> (KcpStream, KcpStream) {
 async fn pair_with_config(config: KcpConfig) -> (KcpStream, KcpStream) {
     let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let (tx, rx) = mpsc::channel(PACKETS);
+    let (tx, rx) = mpsc::channel(config.packet_queue_size);
     let source = a.local_addr().unwrap();
     let conv = 42;
     a.connect(b.local_addr().unwrap()).await.unwrap();
@@ -79,7 +79,7 @@ async fn client_state_waits_for_kcp_handshake_and_ends_on_owner_drop() {
         "sending HELLO alone must not complete client startup"
     );
 
-    let (tx, rx) = mpsc::channel(PACKETS);
+    let (tx, rx) = mpsc::channel(KcpConfig::default().packet_queue_size);
     let (mut peer, ready) = KcpStream::start(
         socket.clone(),
         addr,
@@ -328,7 +328,10 @@ async fn idle_timeout_and_cancelled_connect_release_socket() {
 #[test]
 fn adapter_chunks_fit_upstream_message_and_receive_window_limits() {
     let mut kcp = Kcp::new(1, kcp_ovo::KcpConfig::default()).unwrap();
-    assert!(kcp.send(&vec![0; super::CHUNK + 1]).is_ok());
+    assert!(
+        kcp.send(&vec![0; KcpConfig::default().chunk_size + 1])
+            .is_ok()
+    );
     assert!(kcp.waitsnd() < kcp.rcv_wnd as usize);
     assert!(
         KcpConfig {

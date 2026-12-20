@@ -49,6 +49,21 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring_provider::default_provider())
 }
 
+const MIN_FRAGMENT_SIZE: usize = 32;
+const MAX_FRAGMENT_SIZE: usize = 16389;
+
+/// Validates the optional TLS record fragment size against rustls' bounds.
+fn validate_max_fragment_size(size: Option<usize>) -> Result<()> {
+    if let Some(size) = size
+        && !(MIN_FRAGMENT_SIZE..=MAX_FRAGMENT_SIZE).contains(&size)
+    {
+        return Err(LynnError::config(format!(
+            "TLS max_fragment_size must be in {MIN_FRAGMENT_SIZE}..={MAX_FRAGMENT_SIZE}, got {size}"
+        )));
+    }
+    Ok(())
+}
+
 /// Builds a TLS 1.3 only server acceptor from the given configuration.
 #[cfg(test)]
 pub(crate) fn build_server_acceptor(config: &TlsServerConfig) -> Result<TlsAcceptor> {
@@ -59,6 +74,35 @@ pub(crate) fn build_server_acceptor_mode(
     config: &TlsServerConfig,
     secure_transport: bool,
 ) -> Result<TlsAcceptor> {
+    if config.handshake_timeout_secs == 0 {
+        return Err(LynnError::config(
+            "TLS handshake_timeout_secs must be greater than zero",
+        ));
+    }
+    validate_max_fragment_size(config.max_fragment_size)?;
+    if secure_transport {
+        if config.max_early_data_size > 0 {
+            return Err(LynnError::config(
+                "TLS over UDP disables early data (max_early_data_size must be 0)",
+            ));
+        }
+        if config.send_half_rtt_data {
+            return Err(LynnError::config(
+                "TLS over UDP disables 0.5-RTT data (send_half_rtt_data must be false)",
+            ));
+        }
+        if config.send_tls13_tickets.is_some_and(|tickets| tickets > 0) {
+            return Err(LynnError::config(
+                "TLS over UDP disables TLS 1.3 session tickets (send_tls13_tickets must be 0)",
+            ));
+        }
+        if config.max_tls13_tickets.is_some_and(|tickets| tickets > 0) {
+            return Err(LynnError::config(
+                "TLS over UDP disables TLS 1.3 session tickets (max_tls13_tickets must be 0)",
+            ));
+        }
+    }
+
     let certs = load_certs(&config.cert_path)?;
     let key = load_private_key(&config.key_path)?;
 
@@ -80,6 +124,18 @@ pub(crate) fn build_server_acceptor_mode(
     let mut server_config = builder
         .with_single_cert(certs, key)
         .map_err(|e| LynnError::tls(format!("invalid server certificate/key pair: {e}")))?;
+
+    server_config.alpn_protocols = config.alpn_protocols.clone();
+    server_config.max_fragment_size = config.max_fragment_size;
+    server_config.ignore_client_order = config.ignore_client_order;
+    if let Some(tickets) = config.send_tls13_tickets {
+        server_config.send_tls13_tickets = tickets;
+    }
+    if let Some(tickets) = config.max_tls13_tickets {
+        server_config.max_tls13_tickets = tickets;
+    }
+    server_config.max_early_data_size = config.max_early_data_size;
+    server_config.send_half_rtt_data = config.send_half_rtt_data;
 
     if secure_transport {
         server_config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -110,10 +166,23 @@ pub(crate) fn build_client_tls_mode(
     fallback_addr: &str,
     secure_transport: bool,
 ) -> Result<ClientTls> {
-    if secure_transport && config.danger_accept_invalid_certs {
-        return Err(LynnError::config(
-            "TLS over UDP requires certificate verification",
-        ));
+    validate_max_fragment_size(config.max_fragment_size)?;
+    if secure_transport {
+        if config.danger_accept_invalid_certs {
+            return Err(LynnError::config(
+                "TLS over UDP requires certificate verification",
+            ));
+        }
+        if config.enable_early_data {
+            return Err(LynnError::config(
+                "TLS over UDP disables early data (enable_early_data must be false)",
+            ));
+        }
+        if config.session_resumption == Some(true) {
+            return Err(LynnError::config(
+                "TLS over UDP disables session resumption",
+            ));
+        }
     }
     let server_name = resolve_server_name(config, fallback_addr)?;
 
@@ -148,6 +217,18 @@ pub(crate) fn build_client_tls_mode(
             ));
         },
     };
+
+    client_config.alpn_protocols = config.alpn_protocols.clone();
+    client_config.max_fragment_size = config.max_fragment_size;
+    client_config.enable_sni = config.enable_sni;
+    if let Some(enabled) = config.session_resumption {
+        client_config.resumption = if enabled {
+            rustls::client::Resumption::default()
+        } else {
+            rustls::client::Resumption::disabled()
+        };
+    }
+    client_config.enable_early_data = config.enable_early_data;
 
     if secure_transport {
         client_config.resumption = rustls::client::Resumption::disabled();
@@ -310,5 +391,55 @@ mod tests {
             .build();
         let err = expect_tls_err(build_client_tls(&cfg, "127.0.0.1:9177"));
         assert!(err.to_string().contains("server name"), "got: {err}");
+    }
+
+    #[test]
+    fn handshake_timeout_and_fragment_bounds_are_validated_before_loading_files() {
+        let base = TlsServerConfig::new("/nonexistent/cert.pem", "/nonexistent/key.pem");
+        let err = expect_tls_err(build_server_acceptor_mode(
+            &base.clone().with_handshake_timeout_secs(0),
+            false,
+        ));
+        assert!(matches!(err, LynnError::Config(_)), "got: {err}");
+        assert!(
+            err.to_string().contains("handshake_timeout_secs"),
+            "got: {err}"
+        );
+        for size in [0, 31, 16390] {
+            let err = expect_tls_err(build_server_acceptor_mode(
+                &base.clone().with_max_fragment_size(size),
+                false,
+            ));
+            assert!(matches!(err, LynnError::Config(_)), "got: {err}");
+            assert!(err.to_string().contains("max_fragment_size"), "got: {err}");
+            let cfg = TlsClientConfigBuilder::new()
+                .with_max_fragment_size(size)
+                .build();
+            let err = expect_tls_err(build_client_tls_mode(&cfg, "127.0.0.1:9177", false));
+            assert!(matches!(err, LynnError::Config(_)), "got: {err}");
+            assert!(err.to_string().contains("max_fragment_size"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn secure_transport_rejects_disabled_session_features() {
+        let base = TlsServerConfig::new("/nonexistent/cert.pem", "/nonexistent/key.pem");
+        for cfg in [
+            base.clone().with_half_rtt_data(true),
+            base.clone().with_tls13_tickets(1),
+            base.clone().with_max_tls13_tickets(1),
+            base.clone().with_max_early_data_size(1),
+        ] {
+            let err = expect_tls_err(build_server_acceptor_mode(&cfg, true));
+            assert!(matches!(err, LynnError::Config(_)), "got: {err}");
+        }
+        let base_client = TlsClientConfigBuilder::new();
+        for cfg in [
+            base_client.clone().with_early_data(true).build(),
+            base_client.clone().with_session_resumption(true).build(),
+        ] {
+            let err = expect_tls_err(build_client_tls_mode(&cfg, "127.0.0.1:9177", true));
+            assert!(matches!(err, LynnError::Config(_)), "got: {err}");
+        }
     }
 }

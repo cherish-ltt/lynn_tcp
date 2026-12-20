@@ -214,8 +214,10 @@ async fn invalid_config_and_udp_bind_errors_are_explicit() {
     assert!(
         matches!(LynnServer::new_with_config(config).await.start().await, Err(lynn_tcp::LynnError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse)
     );
-    let mut invalid = SpateConfig::default();
-    invalid.endpoint.max_concurrent_streams = 2;
+    let invalid = SpateConfig {
+        handshake_timeout_secs: 0,
+        ..SpateConfig::default()
+    };
     let config = LynnServerConfigBuilder::new()
         .with_addr("127.0.0.1:0")
         .unwrap()

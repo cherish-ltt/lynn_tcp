@@ -14,7 +14,7 @@ use crate::{
 
 #[cfg(test)]
 use super::HELLO;
-use super::{KcpConfig, Mode, PACKETS, stream::KcpStream};
+use super::{KcpConfig, Mode, stream::KcpStream};
 
 #[cfg(test)]
 #[path = "listener_tests.rs"]
@@ -79,7 +79,10 @@ impl KcpListener {
             let Ok((header, payload)) = KcpPacketHeader::from_bytes(&mut cursor) else {
                 continue;
             };
-            if header.conv == 0 || n > 1400 || header.len as usize != payload.len() {
+            if header.conv == 0
+                || n > self.config.protocol.mtu as usize
+                || header.len as usize != payload.len()
+            {
                 continue;
             }
             if sessions.get(&addr).is_some_and(|(_, tx)| tx.is_closed()) {
@@ -142,7 +145,7 @@ impl KcpListener {
             let Some(_admission) = tasks.try_admit() else {
                 continue;
             };
-            let (tx, rx) = mpsc::channel(PACKETS);
+            let (tx, rx) = mpsc::channel(self.config.packet_queue_size);
             let mut stream = match KcpStream::start(
                 self.socket.clone(),
                 addr,
@@ -167,10 +170,10 @@ impl KcpListener {
                 let acceptor = acceptor.clone();
                 let queue = queue.clone();
                 let setup_tasks = tasks.clone();
+                let handshake_timeout_secs = acceptor.handshake_timeout_secs();
                 tasks.spawn(async move {
                     let _handshake_permit = handshake_permit;
-                    let deadline = admission
-                        + Duration::from_secs(crate::const_config::TLS_HANDSHAKE_TIMEOUT_SECS);
+                    let deadline = admission + Duration::from_secs(handshake_timeout_secs);
                     let handshake = tokio::select! {
                         biased;
                         _ = setup_tasks.draining() => return,
