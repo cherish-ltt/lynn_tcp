@@ -1,5 +1,27 @@
 # Version Note
 
+### v2.10.0
+
+#### v2.10.0
+
+Release notes dated 2026-12-20. This minor release removes non-protocol hardcoded limits across Spate/KCP/TLS/TCP, exposes underlying configuration and builders, and adds Spate multi-stream routing while keeping default behavior, security baselines, and pinned dependencies unchanged. See the [full changelog](update_logs/v2.10.0.md).
+
+1.feat — configurable transport parameters and Spate multi-stream
+
+- Spate: passthrough all `spate_udp::EndpointConfig` fields, remove `max_concurrent_streams == 1`/fixed `STREAM_ID` restrictions, and add `stream_id`, `stream_routes`, `handshake_timeout_secs` builders; route frames by `method_id`, reassemble per stream and rotate reads to avoid half-frame/slow-stream blocking; TLS-over-Spate still requires one stream and takes the smaller handshake timeout.
+- KCP: passthrough all `kcp_ovo::KcpConfig` fields and add `chunk_size`/`buffer_size`/`packet_queue_size` defaults (16 KiB/64 KiB/128); keep only protocol/envelope validation (`stream_mode = false`, MTU `29..=65507`, nonzero windows/queues, fragment count <= 255 and <= `rcv_wnd`).
+- TLS: expose `handshake_timeout_secs` (default 10, zero rejected) and rustls options for ALPN, max fragment size, client order, TLS 1.3 tickets, early data, half-RTT data, SNI, and session resumption; secure UDP modes reject unsafe session features and keep the TLS 1.3 verification baseline.
+- TCP/general: add `with_max_receive_bytes_size` and `with_server_system_channel_size` builders; zero values return config errors before bind/channel creation; `BigBufReader` and response channel capacities follow configuration.
+
+2.test / docs — regressions and documentation
+
+- Add `tests/configurable_transport_config.rs` and unit tests for defaults/validation, real transport roundtrips, raw Spate per-method routing and read-side isolation, TLS option validation and handshake timeout, and invalid configuration rejection.
+- Update `docs/configuration.md`, `docs/spate.md`, `docs/kcp.md`, `docs/tls.md`, `docs/kcp-tls.md`, `docs/spate-tls.md`, `docs/architecture.md`, `AGENTS.md` (§10.38/§10.39), bilingual READMEs and `docs/quickstart.md` for `=2.10.0`.
+
+3.compatibility and verification
+
+- Defaults remain compatible; `KcpConfig` struct literals need the new fields or `..KcpConfig::default()`. Toolchain and pinned dependencies are unchanged.
+
 ### v2.9.1
 
 #### v2.9.1

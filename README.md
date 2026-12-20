@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-最新版本：v2.9.1 — 升级 `spate-udp` 至 `=0.1.2026122000`，修复高 RTT（> 32ms）公网连接超时活锁（#111），详见 [v2.9.1 变更日志](docs/update_logs/v2.9.1.md) 与 [版本历史](docs/version.md)。
+最新版本：v2.10.0 — 支持自由配置 Spate/KCP/TLS/TCP 底层参数与 Spate 多流路由（#113），详见 [v2.10.0 变更日志](docs/update_logs/v2.10.0.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -50,7 +50,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.9.1"
+lynn_tcp = "=2.10.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
