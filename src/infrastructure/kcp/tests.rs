@@ -353,3 +353,31 @@ async fn malformed_framework_frame_is_delivered_unchanged_for_shared_parser_reje
     parser.extend_from_slice(&bytes).unwrap();
     assert!(parser.next_frame().is_err());
 }
+
+#[tokio::test]
+async fn connection_flush_hands_bytes_to_transport_without_waiting_for_ack() {
+    use crate::infrastructure::tcp::stream::{FlushToTransport, LynnStream};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use tokio::io::AsyncWrite;
+
+    let (mut client, _server) = pair().await;
+    client.write_all(b"data").await.unwrap();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(
+        Pin::new(&mut client).poll_flush_buffered(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        Pin::new(&mut client).poll_flush(&mut cx),
+        Poll::Pending
+    ));
+    let mut stream = LynnStream::Kcp(client);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+}

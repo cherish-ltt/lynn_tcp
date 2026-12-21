@@ -154,9 +154,10 @@ async fn tls_pair(
     acceptor: &tokio_rustls::TlsAcceptor,
 ) -> (
     tokio_rustls::client::TlsStream<RecordingIo>,
-    tokio_rustls::server::TlsStream<KcpStream>,
+    tokio_rustls::server::TlsStream<crate::infrastructure::tcp::stream::TransportFlush<KcpStream>>,
     [Weak<UdpSocket>; 2],
 ) {
+    use crate::infrastructure::tcp::stream::TransportFlush;
     let (left, right, sockets) = pair().await;
     let (left, right) = timeout(Duration::from_secs(3), async {
         tokio::join!(
@@ -168,7 +169,7 @@ async fn tls_pair(
                     corrupt: false,
                 }
             ),
-            acceptor.accept(right)
+            acceptor.accept(TransportFlush(right))
         )
     })
     .await

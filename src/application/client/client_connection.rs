@@ -133,9 +133,10 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
                     .await?;
             #[cfg(feature = "spate-tls")]
             if let Some(tls) = &params.tls {
+                use crate::infrastructure::tcp::stream::TransportFlush;
                 let mut stream = tls
                     .connector
-                    .connect(tls.server_name.clone(), stream)
+                    .connect(tls.server_name.clone(), TransportFlush(stream))
                     .await
                     .map_err(|e| LynnError::tls(format!("Spate TLS handshake failed: {e}")))?;
                 use tokio::io::AsyncReadExt;
@@ -172,9 +173,10 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
             let stream = KcpStream::connect(peer, config.clone(), mode).await?;
             #[cfg(feature = "kcp-tls")]
             if let Some(tls) = &params.tls {
+                use crate::infrastructure::tcp::stream::TransportFlush;
                 let mut stream = tls
                     .connector
-                    .connect(tls.server_name.clone(), stream)
+                    .connect(tls.server_name.clone(), TransportFlush(stream))
                     .await
                     .map_err(|e| LynnError::tls(format!("KCP TLS handshake failed: {e}")))?;
                 use tokio::io::AsyncReadExt;

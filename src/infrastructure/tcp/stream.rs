@@ -28,6 +28,63 @@ pub(crate) type BoxedWriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
 /// A boxed dynamic read half handed to the per-connection read loop.
 pub(crate) type BoxedReadHalf = Box<dyn AsyncRead + Send + Unpin>;
 
+/// Hands buffered transport bytes to the transport's own outbound queue without
+/// waiting for peer acknowledgement.
+pub(crate) trait FlushToTransport {
+    fn poll_flush_buffered(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
+impl FlushToTransport for TcpStream {
+    fn poll_flush_buffered(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut()).poll_flush(cx)
+    }
+}
+
+/// Wraps a transport so TLS record flushing stops at the transport buffer.
+pub(crate) struct TransportFlush<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for TransportFlush<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for TransportFlush<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TransportFlush<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + FlushToTransport + Unpin> AsyncWrite for TransportFlush<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush_buffered(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
 /// The transport stream of a single connection.
 pub(crate) enum LynnStream {
     /// Plain TCP stream (default, TLS feature disabled or not configured).
@@ -35,11 +92,19 @@ pub(crate) enum LynnStream {
     #[cfg(feature = "kcp")]
     Kcp(crate::infrastructure::kcp::stream::KcpStream),
     #[cfg(feature = "kcp-tls")]
-    KcpTls(Box<tokio_rustls::TlsStream<crate::infrastructure::kcp::stream::KcpStream>>),
+    KcpTls(
+        Box<tokio_rustls::TlsStream<TransportFlush<crate::infrastructure::kcp::stream::KcpStream>>>,
+    ),
     #[cfg(feature = "spate")]
     Spate(crate::infrastructure::spate::stream::SpateStream),
     #[cfg(feature = "spate-tls")]
-    SpateTls(Box<tokio_rustls::TlsStream<crate::infrastructure::spate::stream::SpateStream>>),
+    SpateTls(
+        Box<
+            tokio_rustls::TlsStream<
+                TransportFlush<crate::infrastructure::spate::stream::SpateStream>,
+            >,
+        >,
+    ),
     /// TLS 1.3 wrapped stream (requires the `tls` feature). Boxed because
     /// the TLS session state is large compared to a plain socket.
     #[cfg(feature = "tls")]
@@ -84,7 +149,19 @@ impl AsyncWrite for LynnStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        delegate_stream!(self, poll_flush(cx))
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush_buffered(cx),
+            #[cfg(feature = "kcp")]
+            Self::Kcp(s) => Pin::new(s).poll_flush_buffered(cx),
+            #[cfg(feature = "spate")]
+            Self::Spate(s) => Pin::new(s).poll_flush_buffered(cx),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            #[cfg(feature = "kcp-tls")]
+            Self::KcpTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            #[cfg(feature = "spate-tls")]
+            Self::SpateTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -260,7 +337,7 @@ impl StreamAcceptor {
             Self::Plain => Some(stream),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls { acceptor, .. } => match stream {
-                LynnStream::Kcp(stream) => match acceptor.accept(stream).await {
+                LynnStream::Kcp(stream) => match acceptor.accept(TransportFlush(stream)).await {
                     Ok(mut stream) => {
                         use tokio::io::AsyncWriteExt;
                         // TLS 1.3 clients need proof that the server accepted their final flight.
@@ -287,7 +364,7 @@ impl StreamAcceptor {
             },
             #[cfg(feature = "spate-tls")]
             Self::SpateTls(acceptor) => match stream {
-                LynnStream::Spate(stream) => match acceptor.accept(stream).await {
+                LynnStream::Spate(stream) => match acceptor.accept(TransportFlush(stream)).await {
                     Ok(mut stream) => {
                         use tokio::io::AsyncWriteExt;
                         // TLS 1.3 clients need proof that the server accepted their final flight.

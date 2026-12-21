@@ -168,9 +168,9 @@ kcp-ovo 使用自有 28 字节大端 KCP 头，不兼容原版 24 字节 KCP。�
 - 框架完整 body 上限仍为 10 MiB（业务 payload 最大 10 MiB - 5）；适配把字节流按最多 `chunk_size`（默认 16 KiB）分块，每块另加 1 字节 DATA 类型，分片数须不超过 255 且被 `rcv_wnd` 容纳。
 - MTU 默认 1400，默认 send/receive window 为 32/128，10 ms tick，自定义 fast 启用 nodelay/fastresend=2/nocwnd；这些值均可在上表约束内配置。发送 backlog 达到配置 `snd_wnd` 时暂停读取本地流；单次分块允许的分片数随 `mtu` 与 `chunk_size` 变化，队列不会随用户输入无界增长。
 - 双向本地 duplex 各最多 `buffer_size`（默认 64 KiB）；服务端每会话 UDP 队列最多 `packet_queue_size`（默认 128）包、每包不超过 `protocol.mtu` 字节。队列满时丢弃 UDP 包并由 KCP 重传恢复，不 detach 无限发送。接收重组受窗口及分片数校验限制，再进入原有有界帧解析器。
-- `send_data()` 仅表示业务队列入队；AsyncWrite 成功仅表示适配缓冲接收字节；`flush()` 等待之前写入字节全部获得对端 KCP ACK；ACK 不等价于对端 handler 成功或持久化。
+- `send_data()` 仅表示业务队列入队；AsyncWrite 成功仅表示适配缓冲接收字节；连接写路径的 `flush()` 只把数据交给传输层发送队列/窗口，不逐帧等待对端 KCP ACK；底层适配流 `flush()` 仍保留等待之前写入字节全部获得对端 KCP ACK 的语义，供显式确认使用；ACK 不等价于对端 handler 成功或持久化。连续帧由 KCP 发送窗口与重传机制流水线处理，对端不可达/丢 ACK 的失败感知会推迟到写背压、driver 错误、idle timeout、心跳或关闭阶段。
 - 明文 `shutdown()` 在 flush 后发送可靠有序 EOF 并等待其确认；KCP+TLS 先发送 TLS close_notify，再推进底层 EOF。缺少 close_notify 的 TLS 截断必须报错。Drop 不保证执行 shutdown。丢失最后 ACK 的对端可能仍等重传/idle timeout，因此不承诺双方同时释放。
-- TLS 指标计量解密后的框架字节；KCP 指标同样只计框架适配读写，不含 UDP/KCP 头、握手、ACK 或重传。发送帧指标在 ACK flush 后才增加；收到响应后立刻 Drop 可能让服务端尚未记录 sent，应用验收应区分收到响应和对方完成 flush。
+- TLS 指标计量解密后的框架字节；KCP 指标同样只计框架适配读写，不含 UDP/KCP 头、握手、ACK 或重传。发送帧指标在服务端完整写入传输层缓冲并完成缓冲刷出后增加，不等待 ACK；收到响应后立刻 Drop 可能让服务端尚未记录 sent，应用验收应区分收到响应与传输层 ACK/业务交付。
 
 ## 示例与验证
 

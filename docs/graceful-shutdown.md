@@ -38,7 +38,7 @@
 | `ShutdownOutcome::TimedOut` | 同一总期限耗尽，转入强制取消；不承诺剩余请求或响应已完成 |
 | `Err(LynnError)` | 启动失败，保留实际错误类型 |
 
-Handler、发送队列背压、逐帧写入/flush、TLS 关闭、KCP ACK 及任务退出共享一个总预算，
+Handler、发送队列背压、写入及缓冲刷出、TLS 关闭、KCP/Spate 关闭确认及任务退出共享一个总预算，
 不会因数据进展或进入下一阶段重置。`Duration::ZERO` 明确请求强制取消并返回 `TimedOut`。
 更短的现有单次 I/O 超时仍生效，发生在排空期间的错误返回 `Incomplete`。
 
@@ -47,7 +47,7 @@ Handler、发送队列背压、逐帧写入/flush、TLS 关闭、KCP ACK 及任�
 Tokio 仅支持协作式取消。期限到达会立即发起取消，等待任务释放可能有调度延迟；永不让出执行权
 的同步 Handler 或阻塞析构无法被 API 抢占。应用仍应避免在异步任务中同步阻塞。
 
-`Drained` 不是业务交付确认。TCP/TLS 写出不代表对端已处理；KCP ACK 只表示传输层收到。
+正常响应写入只把数据交给传输层缓冲，不逐帧等待对端确认；关闭阶段仍等待 TLS close_notify、KCP EOF/ACK 或 Spate FIN/ACK。`Drained` 不是业务交付确认。TCP/TLS 写出不代表对端已处理；KCP ACK 只表示传输层收到。
 副作用不会回滚，超时不会自动重试可能已经部分写出的帧。
 
 `start()`、Drop、取消 `start()` 或取消 `start_with_shutdown()` future 保留立即取消语义，

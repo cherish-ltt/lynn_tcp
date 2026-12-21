@@ -384,7 +384,7 @@ docs/
 - 读写操作属于监督任务的子 future，不得 detach；任一传输方向结束时释放另一方向，阻塞 I/O 与重连等待必须可取消。
 - Drop 是异步取消，不保证排空发送队列或 TLS 优雅关闭；需要确认交付的业务必须在释放前完成协议交互。
 - TLS Drop 回归保留关闭总期限及 sender 释放断言；未发送 close_notify 的传输可表现为 EOF 或 ConnectionReset，不限定单一系统错误。
-- 客户端逐帧执行写入与刷新；刷新失败终止当前连接，阻塞刷新必须可取消，不重试可能已部分发送的帧。
+- 客户端按帧顺序写入并刷出到传输层缓冲，不逐帧等待传输层 ACK；写入或缓冲刷出失败终止当前连接，阻塞写入/刷出必须可取消，不重试可能已部分发送的帧；关闭连接时 `shutdown` 仍等待传输层 ACK/FIN/close_notify。
 
 - 重连间隔须覆盖连接失败及已建立连接结束两条路径，首次连接立即尝试；零值禁用等待，等待仍随 owner 取消。
 
@@ -414,8 +414,8 @@ docs/
 ### 10.11 服务端 I/O 超时
 
 - 读写超时配置必须传入明文与 TLS 共用的实际异步 I/O；零值禁用，读取有进展即续期，不作为完整帧总期限。
-- 写入期限覆盖单次响应及刷新，不得遗留 TLS 小响应缓冲；最终关闭另计期限，超时必须显式报错并回收会话，不得重试可能已部分写出的响应。
-- 回归覆盖空闲读取、半帧停滞、读取续期、部分写入、刷新和关闭阻塞，以及零值兼容性。
+- 写入期限覆盖单次响应写入及缓冲刷出（含 TLS 小响应刷出与 Spate 多流缓冲派发），不等待对端确认；最终关闭另计期限并等待传输层 ACK/FIN/close_notify，超时必须显式报错并回收会话，不得重试可能已部分写出的响应。
+- 回归覆盖空闲读取、半帧停滞、读取续期、部分写入、缓冲刷出/刷新和关闭阻塞，以及零值兼容性。
 
 ### 10.16 全局连接准入
 
@@ -441,7 +441,7 @@ docs/
 ### 10.20 服务端传输指标
 
 - 自动指标仅采集服务端，连接观测所有权随准入许可转移，所有终止路径恰好关闭一次；TCP/TLS 初始化失败不得泄漏 active。
-- 网络字节按成功读写的实际长度统计，消息发送计数须在完整写入及刷新后增加；TLS 统计框架字节，不冒充线路流量或确认交付。
+- 网络字节按成功读写的实际长度统计，消息发送计数须在完整写入传输层缓冲并完成缓冲刷出后增加，不等待传输层 ACK；TLS 统计框架字节，不冒充线路流量或确认交付。
 - 内置自动采集和手工业务指标必须区分；禁止在示例中伪造内存/连接数据，取消时未排空队列的丢弃统计限制须明确。
 - 指标回归须隔离全局指标污染，覆盖真实 TCP/TLS、异常关闭、并发连接和精确字节差值。
 
@@ -517,7 +517,7 @@ docs/
 - `kcp-tls` 默认关闭，复用现有 `kcp`、`tls` 依赖；双端必须同时配置 KCP/TLS，使用独立 `\0lynn-kcp/2` HELLO，不回退明文或 TCP，不更改旧明文线路。
 - 只启用 TLS 1.3，强制 CA 与名称校验，保留可选 mTLS 的成对身份校验；拒绝 `danger_accept_invalid_certs`，禁用 0-RTT、恢复、tickets 和 half-RTT 应用数据。
 - 客户端总期限覆盖 KCP、TLS 及加密的服务端认证确认，确认前不得报告 Connected。服务端按 worker 数限制握手并发，先取得许可再创建任务，10 秒总期限从准入开始；认证前不得进入 Handler 或广播在线表。
-- 逐帧刷新 TLS 记录及底层 KCP ACK；正常关闭先 close_notify 再有序 EOF，异常截断报错，Drop/abort 仍为强制取消。握手、背压与 owner 取消须回收 driver、AppState、任务和连接许可。
+- 逐帧把 TLS 记录刷出到传输层缓冲（KCP 队列），不逐帧等待底层 KCP ACK；正常关闭先 close_notify 再有序 EOF 及 ACK 等待，异常截断报错，Drop/abort 仍为强制取消。握手、背压与 owner 取消须回收 driver、AppState、任务和连接许可。
 - 原会话观察必须同时等待 TLS 读写两端及底层 KCP driver 释放；定向发送复用已认证会话，不跳过认证确认或向重连后的新会话转发。
 - TLS 只保护完整 Lynn 业务字节流，KCP 控制字段及 ACK 仍不认证，不承诺抗伪造/放大/DoS 或业务交付；指标只计框架明文字节，不计 TLS 确认、握手、记录开销或重传。
 - 保留 1400 字节 UDP 上限、10 MiB body、KCP 既有有界队列并记录 TLS 额外缓冲。回归覆盖证书负例、IPv4/IPv6、模式不匹配、密文修改/重放、弱网、慢握手隔离、关闭与取消。
@@ -581,8 +581,8 @@ docs/
 - 安全基线：复用 `build_client_tls_mode` / `build_server_acceptor_mode`，仅 TLS 1.3；强制 CA 与名称校验（默认从 SocketAddr 提取 IP SAN，显式 `server_name` 优先）；安全模式拒绝 `danger_accept_invalid_certs`（`TLS over UDP requires certificate verification`）；禁用恢复、tickets、0-RTT 与 half-RTT 应用数据；可选 mTLS 保留成对证书/私钥校验。
 - 客户端：一次 `try_connect` 的 `with_connect_timeout_secs` 总期限覆盖 Spate 绑定/HELLO、TLS 握手与加密确认；`ConnectionState` 仅在确认后发布 `Connected`，重试使用新 UDP socket/CID 与全新 TLS 会话。取消/失败释放临时 UDP socket、上游 `ConnectionActor` 与许可。
 - 服务端准入：`SpateListener` 保持握手信号量上限为 `server_max_reactor_taskpool_size`、全局/每 IP/速率许可与 `try_admit`，10 秒总期限从准入开始，draining 期间取消待决握手并丢弃新连接；TLS 模式下 `SpateStream::accept` 校验 `\0lynn-spate/2` 后交给 `StreamAcceptor::SpateTls`，整个流程受同一期限约束。失败/超时/取消释放所有许可与 Spate 路由。
-- 刷新/关闭：`SpateStream::poll_flush` 包装 `Connection::flush()` 受 `flush_timeout`（默认 30s，零值拒绝，`None` 无限）约束，超时 `Spate flush timed out`；`poll_shutdown` 先入队 FIN 再等待同期限 ACK。TLS 正常关闭先 `close_notify` 再 FIN/ACK；缺 `close_notify` 的 EOF 是 TLS 截断错误；Drop/abort 为强制取消，不依赖不可靠的 `Connection::close`。
-- 观测与指标：`LynnStream::SpateTls(Box<TlsStream<SpateStream>>)`；`split_transport` 通过 `MeasuredIo` 统计解密后的框架明文字节，`SessionObserver` 关联 `SpateStream::completion()`（wrapper 析构时同步关闭；仅近似 wrapper 释放，不证明 actor 退出或对端 ACK）。`SessionHandle` 私发复用同一已认证连接。
+- 刷新/关闭：底层 `SpateStream::poll_flush` 包装 `Connection::flush()` 受 `flush_timeout`（默认 30s，零值拒绝，`None` 无限）约束，超时 `Spate flush timed out`；连接写路径只使用缓冲刷出（派发多流待发帧并交给上游写队列），不逐帧等待整条连接 ACK；`poll_shutdown` 先入队 FIN 再等待同期限 ACK。TLS 正常关闭先 `close_notify` 再 FIN/ACK；缺 `close_notify` 的 EOF 是 TLS 截断错误；Drop/abort 为强制取消，不依赖不可靠的 `Connection::close`。
+- 观测与指标：`LynnStream::SpateTls(Box<TlsStream<TransportFlush<SpateStream>>>)`（`TransportFlush` 将 TLS 记录刷出到传输层缓冲而不等待 ACK）；`split_transport` 通过 `MeasuredIo` 统计解密后的框架明文字节，`SessionObserver` 关联 `SpateStream::completion()`（wrapper 析构时同步关闭；仅近似 wrapper 释放，不证明 actor 退出或对端 ACK）。`SessionHandle` 私发复用同一已认证连接。
 - 原生边界如实披露：Spate CID/ACK/重传/HELLO/`TLS_READY` 不认证；无按序接收流控；迁移无路径校验；DPLPMTUD 不可关闭（数据报可大于 1400 字节）；`idle_timeout` 刷新语义；服务端丢弃 Connection 不发关闭帧，迟到数据报可让上游 demux 重新创建入站路由并占用配额直至握手完成或 10 秒期限（受准入约束）。文档见 `docs/spate-tls.md`，原生边界见 `docs/spate.md`。
 - 回归：`src/infrastructure/spate/tls_tests.rs`（真实 TLS 1.3/full handshake、小刷新/干净关闭/截断 EOF、密文篡改/跨连接重放、安全配置禁用 tickets/拒绝无验证/残缺身份、取消释放两端 UDP socket）；`tls_lifecycle_tests.rs`（10 秒半握手总期限与许可回收、客户端 Spate/TLS 握手取消释放 socket、加密确认前不 Connected、单次总期限共享、owner Drop 关闭订阅）；`tls_frame_tests.rs`（分片/粘包/非法帧关闭与单槽替换；需在发送非法帧前等待上一响应 ACK 到达，避免迟到 ACK 触发上游路由重建）；`tls_session_tests.rs`（observer 等待 TLS 两半与 Spate completion、mTLS 私发与关闭隔离）；`tls_draining_tests.rs`（mTLS 排空推送/响应/close、待决半握手取消、缺失响应 ACK 超时、未认证 driver/许可回收）；`tests/spate_tls_transport.rs`（路由/AppState/广播/大帧/明文指标、IP/DNS/mTLS 负例、中间证书链、客户端状态代次与重试、模式不匹配与 owner 取消、丢包/重复/乱序/延迟中继）；`tests/readme_spate_tls_config.rs` 校验双语 README 片段一致。
 - 示例/文档/CI：`examples/spate_tls_echo.rs`、`docs/spate-tls.md`、双语 README、`docs/spate.md`、`METRICS.md`、CI feature 矩阵新增 `spate-tls`、`client,spate-tls`、`server,spate-tls`、`client,server,spate-tls`，保留 `client,server,spate,tls` 验证未启用组合拒绝。功能分支阶段按用户确认保持 crate 版本 `2.8.0`、不新增 `docs/update_logs/`、不更新 `docs/version.md`、不打 tag；后续发布归入 v2.9.0，见 §10.36。不包含独立进程性能对照，不声明相对 TCP+TLS/KCP+TLS 的性能结论。
@@ -616,3 +616,11 @@ docs/
 - 将可配置传输与协议底层参数（Issue #113，§10.38）随 `v2.10.0` 发布并合入 `main`；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.10.0`，工具链与锁定依赖保持不变（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.11.0`、`spate-udp =0.1.2026122000`）。
 - 同步新增 `docs/update_logs/v2.10.0.md`，更新 `docs/version.md`、双语 README（v2.10.0 亮点与 `=2.10.0` 依赖片段）、`docs/configuration.md`、`docs/quickstart.md`、`docs/spate.md`、`docs/kcp.md`、`docs/tls.md` 与 `AGENTS.md`。
 - 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.10.0` tag 后触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。
+
+### 10.40 连接写路径缓冲刷出（Issue #116）
+
+- 客户端 `write_pump` 与服务端 `LynnUser` writer 不再逐帧等待传输层 ACK；KCP/KCP-TLS/Spate/Spate-TLS 连续帧交给传输层发送窗口流水线处理，发送窗口、重传与 ACK 由 KCP/Spate 控制，`lynn_tcp` 层不新增 flush 策略配置项。
+- 连接级 `LynnStream::poll_flush` 与 `FlushToTransport::poll_flush_buffered` 只做缓冲刷出：TCP 无额外动作，KCP 写入已进入 duplex 缓冲后直接完成，Spate 单流直接完成、多流驱动 `dispatch` 把完整帧派发到上游 stream；TLS-over-KCP/Spate 通过 `TransportFlush<T>` 包装内层流，TLS record 仍每帧刷出到传输层缓冲但不调用等待 ACK 的底层 flush。底层 `KcpStream::poll_flush` / `SpateStream::poll_flush` 保留等待传输 ACK 语义，`poll_shutdown` 仍等待 KCP ACK/EOF、Spate FIN/ACK 与 TLS close_notify；Drop/abort 仍为强制取消。
+- 服务端 `write_timeout_secs` 覆盖单次响应写入及缓冲刷出，不包含等待对端 ACK；最终关闭另计期限并等待传输层确认。`messages.sent_total` 在完整写入传输层缓冲并完成缓冲刷出后增加，不等待 ACK，不代表对端确认或业务交付。
+- 对端不可达/丢 ACK 的失败感知推迟到写背压、传输层错误、`idle_timeout`、心跳超时或关闭阶段；不重试可能已部分写出的帧。Spate 上游 `0.1.2026122109` 已修复 `spate#8`（仅当待发字节达到探测目标时才合并为 PMTU 探测包），本 PR 同步将 `spate-udp` 精确锁定升级至 `=0.1.2026122109`（RTO 默认 `70ms`、新增 `max_inflight_bytes` 默认 2 MiB、PMTU 探测退避与 TLP），未修改上游代码。
+- 回归：单元测试覆盖连接级缓冲刷出不等待 ACK（KCP/Spate）、Spate 不可达时 shutdown 仍等待 ACK、Spate 多流派发与 TLS 背压；集成测试 `tests/kcp_transport.rs`、`tests/kcp_tls_transport.rs`、`tests/spate_transport.rs`、`tests/spate_tls_transport.rs` 使用测试代码内置延迟 UDP 中继（`tests/support/delay_relay.rs`，不依赖系统 `tc`/`netem`）验证 5 条 1024B 连续 echo 不再按 N×RTT 增长。同步更新 `docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/kcp-tls.md`、`docs/spate-tls.md`、`docs/session-handles.md`、`docs/graceful-shutdown.md`、`docs/client-reconnect.md` 与 `METRICS.md`。
