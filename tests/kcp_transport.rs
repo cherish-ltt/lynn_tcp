@@ -17,6 +17,9 @@ use tokio::{
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[path = "support/delay_relay.rs"]
+mod delay_relay;
+
 async fn echo(input: InputBufVO, state: AppState<u8>) -> HandlerResult {
     assert_eq!(*state, 17);
     HandlerResult::new_with_send(
@@ -476,6 +479,41 @@ async fn ipv6_custom_marks_and_local_oversize_rejection_keep_connection_usable()
     );
     exchange(&mut peer, 1, b"still healthy".to_vec()).await;
     drop(peer);
+    server.abort();
+    let _ = server.await;
+    inactive().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_small_frames_use_transport_window_on_delayed_link() {
+    let _lock = LOCK.lock().await;
+    let (addr, server) = start_server(LynnServerConfigBuilder::new()).await;
+    let (relay_addr, relay) = delay_relay::start(addr, Duration::from_millis(60)).await;
+    let mut peer = client(relay_addr).await;
+    assert!(peer.is_connected());
+    exchange(&mut peer, 1, b"warmup".to_vec()).await;
+    let payloads: Vec<Vec<u8>> = (0..5).map(|index| vec![index as u8; 1024]).collect();
+    let started = std::time::Instant::now();
+    for payload in &payloads {
+        peer.send_data(HandlerResult::new_with_send_to_server(1, payload.clone().into()).unwrap())
+            .await
+            .unwrap();
+    }
+    for payload in &payloads {
+        let reply = timeout(Duration::from_secs(5), peer.get_receive_data())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.get_all_bytes().as_ref(), payload.as_slice());
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "five 1024B echo frames over a 120ms RTT link took {elapsed:?}; stop-and-wait would need about 600ms"
+    );
+    drop(peer);
+    relay.abort();
+    let _ = relay.await;
     server.abort();
     let _ = server.await;
     inactive().await;

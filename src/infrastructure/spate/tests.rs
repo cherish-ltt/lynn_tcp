@@ -426,3 +426,127 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
     task.abort();
     let _ = task.await;
 }
+
+#[cfg(all(feature = "client", feature = "server"))]
+#[tokio::test]
+async fn connection_flush_hands_bytes_to_transport_without_waiting_for_ack() {
+    use crate::infrastructure::tcp::stream::{FlushToTransport, LynnStream};
+    use spate_udp::OutboundFilter;
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Waker},
+    };
+    use tokio::io::AsyncWrite;
+
+    let allow = Arc::new(AtomicBool::new(true));
+    let filter_allow = allow.clone();
+    let filter: OutboundFilter = Arc::new(move |_, _| filter_allow.load(Ordering::Acquire));
+    let client_config = EndpointConfig {
+        max_concurrent_streams: 1,
+        ack_delay: Duration::from_millis(1),
+        outbound_filter: Some(filter),
+        ..EndpointConfig::default()
+    };
+    let (mut client, _server, _endpoint) = pair_with(
+        client_config,
+        fast_config(),
+        Some(Duration::from_millis(80)),
+    )
+    .await;
+    allow.store(false, Ordering::Release);
+    client.write_all(b"data").await.unwrap();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(
+        Pin::new(&mut client).poll_flush_buffered(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        Pin::new(&mut client).poll_flush(&mut cx),
+        Poll::Pending
+    ));
+    let mut stream = LynnStream::Spate(client);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let error = match timeout(Duration::from_secs(1), stream.shutdown())
+        .await
+        .unwrap()
+    {
+        Err(error) => error,
+        Ok(()) => panic!("shutdown must still wait for transport ACKs"),
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[cfg(all(feature = "client", feature = "server"))]
+#[tokio::test]
+async fn connection_flush_dispatches_mux_frames_without_waiting_for_ack() {
+    use crate::infrastructure::tcp::stream::LynnStream;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use tokio::io::AsyncWrite;
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = 9177u16.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(payload.len() as u64 + 5).to_le_bytes());
+        bytes.extend_from_slice(&[1, 1, 0]);
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&7719u16.to_le_bytes());
+        bytes
+    }
+
+    let endpoint = EndpointConfig {
+        max_concurrent_streams: 2,
+        log_migrations: false,
+        ack_delay: Duration::from_millis(1),
+        ..EndpointConfig::default()
+    };
+    let server_endpoint = spate_udp::Endpoint::bind_with_config("127.0.0.1:0", endpoint.clone())
+        .await
+        .unwrap();
+    let addr = server_endpoint.local_addr().unwrap();
+    let config = SpateConfig {
+        endpoint,
+        flush_timeout: Some(Duration::from_secs(2)),
+        ..SpateConfig::default()
+    };
+    let accept = async {
+        let connection = server_endpoint.accept().await.unwrap();
+        super::stream::SpateStream::accept(connection, &config, Mode::Plain)
+            .await
+            .unwrap()
+    };
+    let connect = async {
+        super::stream::SpateStream::connect(addr, &config, Mode::Plain)
+            .await
+            .unwrap()
+    };
+    let (mut server, client) = timeout(Duration::from_secs(3), async {
+        tokio::join!(accept, connect)
+    })
+    .await
+    .unwrap();
+    let mut stream = LynnStream::Spate(client);
+    let expected = frame(b"mux");
+    stream.write_all(&expected).await.unwrap();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let mut received = vec![0; expected.len()];
+    timeout(Duration::from_secs(2), server.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, expected);
+}

@@ -18,12 +18,13 @@ static ALLOCATOR: std::alloc::System = std::alloc::System;
 fn spate_dependency_defaults_and_validation_are_locked() {
     let config = EndpointConfig::default();
     assert_eq!(config.max_chunk_size, 1337);
-    assert_eq!(config.rto, Duration::from_millis(300));
+    assert_eq!(config.rto, Duration::from_millis(70));
     assert_eq!(config.ack_delay, Duration::from_millis(5));
     assert_eq!(config.ack_batch_threshold, 8);
     assert_eq!(config.initial_cwnd, 64);
     assert_eq!(config.min_cwnd, 8);
     assert_eq!(config.max_cwnd, 128);
+    assert_eq!(config.max_inflight_bytes, 2 * 1024 * 1024);
     assert_eq!(config.fast_loss_threshold, Some(3));
     assert_eq!(config.max_connections, 10_000);
     assert_eq!(config.max_concurrent_streams, 1024);
@@ -44,6 +45,13 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         (
             EndpointConfig {
                 min_cwnd: 0,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_inflight_bytes: 0,
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",

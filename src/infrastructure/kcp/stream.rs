@@ -155,6 +155,15 @@ impl AsyncRead for KcpStream {
     }
 }
 
+impl crate::infrastructure::tcp::stream::FlushToTransport for KcpStream {
+    fn poll_flush_buffered(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(error) = self.error.borrow().as_ref() {
+            return Poll::Ready(Err(io::Error::other(error.clone())));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl AsyncWrite for KcpStream {
     fn poll_write(
         self: Pin<&mut Self>,

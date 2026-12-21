@@ -531,6 +531,34 @@ impl AsyncRead for SpateStream {
     }
 }
 
+fn flush_mux_buffered(
+    cx: &mut Context<'_>,
+    connection: &Connection,
+    inner: &mut Inner,
+) -> Poll<io::Result<()>> {
+    if let Inner::Mux(mux) = inner {
+        match dispatch(cx, connection, mux) {
+            Poll::Ready(Ok(Dispatch::Drained)) => {},
+            Poll::Ready(Ok(Dispatch::NeedMore)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete Spate frame before flush",
+                )));
+            },
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+    }
+    Poll::Ready(Ok(()))
+}
+
+impl crate::infrastructure::tcp::stream::FlushToTransport for SpateStream {
+    fn poll_flush_buffered(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        flush_mux_buffered(cx, &this.connection, &mut this.inner)
+    }
+}
+
 impl AsyncWrite for SpateStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -572,19 +600,7 @@ impl AsyncWrite for SpateStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Inner::Mux(mux) = &mut this.inner {
-            match dispatch(cx, &this.connection, mux) {
-                Poll::Ready(Ok(Dispatch::Drained)) => {},
-                Poll::Ready(Ok(Dispatch::NeedMore)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "incomplete Spate frame before flush",
-                    )));
-                },
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        std::task::ready!(flush_mux_buffered(cx, &this.connection, &mut this.inner))?;
         if this.flush.is_none() {
             this.flush = Some(Self::flush_future(&this.connection, this.flush_timeout));
         }

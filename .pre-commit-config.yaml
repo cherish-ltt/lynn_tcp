@@ -48,7 +48,8 @@ repos:
   # ============================================================
   # 2. 密钥泄露检测（Betterleaks，使用本机已安装版本）
   # 官方仓库：https://github.com/betterleaks/betterleaks
-  # 版本：v1.8.1（2026-08-18 发布）
+  # 通过 brew install betterleaks 或 brew install betterleaks/tap/betterleaks 安装
+  # 版本：v2.x（本机 v2.0.3）
   # 说明：
   #   - Gitleaks 已进入仅安全补丁维护阶段，Betterleaks 为其官方继任者
   #   - 由 Gitleaks 原作者 Zach Rice 及原班人马维护
@@ -56,12 +57,14 @@ repos:
   #   - 检测 800+ 种密钥类型，支持 Expr 过滤、密钥有效性验证等高级功能
   #   - 改用 local + system，直接调用本机 PATH 中的 betterleaks，
   #     避免 prek 下载 Go 工具链并重新编译安装
+  #   - v2 移除了 git --pre-commit / --staged / --verbose（-v 在 v2 表示
+  #     凭据验证），改为将暂存区 diff 通过 stdin --git-diff 传入
   # ============================================================
   - repo: local
     hooks:
       - id: betterleaks
         name: 检测密钥泄露
-        entry: betterleaks git --pre-commit --staged --verbose
+        entry: bash -o pipefail -c 'git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | betterleaks stdin --git-diff --redact --validate=false --analyze=false "$@"' --
         language: system
         pass_filenames: false
 

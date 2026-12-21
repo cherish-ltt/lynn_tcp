@@ -28,6 +28,9 @@ mod certificates;
 use certificates::Certificates;
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[path = "support/delay_relay.rs"]
+mod delay_relay;
+
 fn spate_config(idle_timeout: Duration, flush_timeout: Duration) -> SpateConfig {
     let mut config = SpateConfig::default();
     config.endpoint.ack_delay = Duration::from_millis(1);
@@ -55,7 +58,20 @@ async fn server(
     lynn_tcp::lynn_server::BroadcastHandle,
     JoinHandle<lynn_tcp::Result<()>>,
 ) {
-    let config = LynnServerConfigBuilder::new()
+    server_with_heartbeat(addr, tls, calls, None).await
+}
+
+async fn server_with_heartbeat(
+    addr: impl std::net::ToSocketAddrs,
+    tls: Option<TlsServerConfig>,
+    calls: Arc<AtomicUsize>,
+    heartbeat: Option<(&'static u64, &'static u64)>,
+) -> (
+    SocketAddr,
+    lynn_tcp::lynn_server::BroadcastHandle,
+    JoinHandle<lynn_tcp::Result<()>>,
+) {
+    let mut config = LynnServerConfigBuilder::new()
         .with_addr(addr)
         .unwrap()
         .with_spate(spate_config(Duration::from_secs(2), Duration::from_secs(5)))
@@ -63,6 +79,11 @@ async fn server(
         .with_server_max_connections(Some(&4))
         .with_connection_rate_limit(&0)
         .with_max_connections_per_ip(&0);
+    if let Some((interval, timeout)) = heartbeat {
+        config = config
+            .with_server_check_heart_interval(interval)
+            .with_server_check_heart_timeout_time(timeout);
+    }
     let config = match tls {
         Some(tls) => config.with_tls(tls),
         None => config,
@@ -220,13 +241,15 @@ async fn ip_dns_and_mtls_authentication_failures_never_reach_handler_or_broadcas
     let other = Certificates::new();
     for ipv6 in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
-        let (addr, broadcast, task) = server(
+        let (addr, broadcast, task) = server_with_heartbeat(
             if ipv6 { "[::1]:0" } else { "127.0.0.1:0" },
             Some(
                 TlsServerConfig::new(&certs.server_cert, &certs.server_key)
-                    .with_client_ca(&certs.ca),
+                    .with_client_ca(&certs.ca)
+                    .with_handshake_timeout_secs(3),
             ),
             calls.clone(),
+            Some((&1, &1)),
         )
         .await;
         let mut valid = trusted(&certs);
@@ -299,7 +322,10 @@ async fn ip_dns_and_mtls_authentication_failures_never_reach_handler_or_broadcas
     let calls = Arc::new(AtomicUsize::new(0));
     let (addr, broadcast, task) = server(
         "127.0.0.1:0",
-        Some(TlsServerConfig::new(&certs.expired_cert, &certs.server_key)),
+        Some(
+            TlsServerConfig::new(&certs.expired_cert, &certs.server_key)
+                .with_handshake_timeout_secs(3),
+        ),
         calls.clone(),
     )
     .await;
@@ -605,5 +631,50 @@ async fn encrypted_udp_capture_with_loss_duplication_reordering_and_delay() {
     drop(peer);
     proxy.abort();
     let _ = proxy.await;
+    cleanup(task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_small_frames_use_transport_window_on_delayed_link() {
+    let _lock = LOCK.lock().await;
+    let certs = Certificates::new();
+    let (addr, _broadcast, task) = server(
+        "127.0.0.1:0",
+        Some(TlsServerConfig::new(&certs.server_cert, &certs.server_key)),
+        Arc::default(),
+    )
+    .await;
+    let (relay_addr, relay) = delay_relay::start(addr, Duration::from_millis(60)).await;
+    let mut peer = client_with(
+        relay_addr,
+        Some(trusted(&certs)),
+        spate_config(Duration::from_secs(5), Duration::from_secs(5)),
+        &3,
+    )
+    .await;
+    assert!(peer.is_connected());
+    exchange(&mut peer, 1, b"warmup".to_vec()).await;
+    let payloads: Vec<Vec<u8>> = (0..5).map(|index| vec![index as u8; 1024]).collect();
+    let started = std::time::Instant::now();
+    for payload in &payloads {
+        peer.send_data(HandlerResult::new_with_send_to_server(1, payload.clone().into()).unwrap())
+            .await
+            .unwrap();
+    }
+    for payload in &payloads {
+        let reply = timeout(Duration::from_secs(5), peer.get_receive_data())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.get_all_bytes().as_ref(), payload.as_slice());
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "five 1024B encrypted echo frames over a 120ms RTT link took {elapsed:?}; stop-and-wait would need about 600ms"
+    );
+    drop(peer);
+    relay.abort();
+    let _ = relay.await;
     cleanup(task).await;
 }
