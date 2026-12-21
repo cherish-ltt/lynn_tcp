@@ -624,3 +624,9 @@ docs/
 - 服务端 `write_timeout_secs` 覆盖单次响应写入及缓冲刷出，不包含等待对端 ACK；最终关闭另计期限并等待传输层确认。`messages.sent_total` 在完整写入传输层缓冲并完成缓冲刷出后增加，不等待 ACK，不代表对端确认或业务交付。
 - 对端不可达/丢 ACK 的失败感知推迟到写背压、传输层错误、`idle_timeout`、心跳超时或关闭阶段；不重试可能已部分写出的帧。Spate 上游 `0.1.2026122109` 已修复 `spate#8`（仅当待发字节达到探测目标时才合并为 PMTU 探测包），本 PR 同步将 `spate-udp` 精确锁定升级至 `=0.1.2026122109`（RTO 默认 `70ms`、新增 `max_inflight_bytes` 默认 2 MiB、PMTU 探测退避与 TLP），未修改上游代码。
 - 回归：单元测试覆盖连接级缓冲刷出不等待 ACK（KCP/Spate）、Spate 不可达时 shutdown 仍等待 ACK、Spate 多流派发与 TLS 背压；集成测试 `tests/kcp_transport.rs`、`tests/kcp_tls_transport.rs`、`tests/spate_transport.rs`、`tests/spate_tls_transport.rs` 使用测试代码内置延迟 UDP 中继（`tests/support/delay_relay.rs`，不依赖系统 `tc`/`netem`）验证 5 条 1024B 连续 echo 不再按 N×RTT 增长。同步更新 `docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/kcp-tls.md`、`docs/spate-tls.md`、`docs/session-handles.md`、`docs/graceful-shutdown.md`、`docs/client-reconnect.md` 与 `METRICS.md`。
+
+### 10.41 v2.10.1 发布记录
+
+- 将连接写路径缓冲刷出（Issue #116，§10.40）与 `spate-udp` 升级随 `v2.10.1` 发布并合入 `main`（PR #117 squash 合并为 `c03f2e2`）；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.10.1`，`spate-udp` 锁定 `=0.1.2026122109`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.11.0`）保持不变。
+- 同步新增 `docs/update_logs/v2.10.1.md`，更新 `docs/version.md`、双语 README（v2.10.1 亮点与 `=2.10.1` 依赖片段）、`docs/quickstart.md`、`docs/kcp.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
+- 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.10.1` tag 后触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。

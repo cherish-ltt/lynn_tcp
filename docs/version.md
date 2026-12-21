@@ -1,5 +1,33 @@
 # Version Note
 
+### v2.10.1
+
+#### v2.10.1
+
+Release notes dated 2026-12-21. This patch release fixes the connection write path waiting for a transport-layer ACK per frame (#116) by switching client and server writes to buffered flushing, and upgrades the optional `spate-udp` dependency to `=0.1.2026122109` (upstream fixes `spate#8`). No new public configuration options are added, and the toolchain and other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.10.1.md).
+
+1.fix — buffered connection write path (#116)
+
+- Stop waiting for a transport ACK on every frame in the client `write_pump` and server `LynnUser` writer. Connection-level `poll_flush` now only flushes buffered bytes: TCP has no extra work, KCP writes complete after entering the duplex buffer, Spate single-stream completes directly while multi-stream dispatches complete frames, and TLS-over-KCP/Spate flushes TLS records through `TransportFlush<T>` to the transport buffer.
+- Keep raw `KcpStream::poll_flush` / `SpateStream::poll_flush` waiting for transport ACKs; `poll_shutdown` still waits for KCP ACK/EOF, Spate FIN/ACK and TLS `close_notify`; Drop/abort remains forced cancellation.
+- Server `write_timeout_secs` covers the response write and buffered flush without waiting for peer confirmation; `messages.sent_total` increments after the full write and buffered flush, not after peer acknowledgment or business delivery. Sync `METRICS.md` and topic docs.
+- Add unit tests and delay-relay integration tests (code-only UDP relay, no `tc`/`netem`) for KCP/KCP-TLS/Spate/Spate-TLS pipelined frames.
+
+2.build — upgrade `spate-udp` to `=0.1.2026122109`
+
+- Bump `spate-udp` in `Cargo.toml` / `Cargo.lock` from `=0.1.2026122000` to `=0.1.2026122109`; upstream source is unmodified.
+- Upstream fixes `spate#8` (probe coalescing only when queued bytes reach the target), adds `EndpointConfig::max_inflight_bytes` (default 2 MiB), changes default RTO to `70ms`, and adds PMTU probe backoff and tail-loss probing; sync `tests/spate_dependency_contract.rs` and Spate docs.
+
+3.docs / chore
+
+- Sync `AGENTS.md` (§10.40/§10.41), `METRICS.md`, `docs/configuration.md`, `docs/kcp.md`, `docs/kcp-tls.md`, `docs/spate.md`, `docs/spate-tls.md`, `docs/session-handles.md`, `docs/graceful-shutdown.md`, `docs/client-reconnect.md`, `docs/quickstart.md`, bilingual READMEs and this version history.
+- Adapt `.pre-commit-config.yaml` to betterleaks v2 using `stdin --git-diff` for staged diffs.
+
+4.compatibility
+
+- No breaking public API or configuration changes. Write/flush no longer waits for peer ACKs; failure detection moves to write backpressure, transport errors, `idle_timeout`, heartbeat timeout or shutdown; `messages.sent_total` no longer implies peer acknowledgment.
+- `spate-udp` users constructing `EndpointConfig` literals must add `max_inflight_bytes` or use `..Default::default()`; default `rto` is now `70ms`. Toolchain and other pinned dependencies are unchanged.
+
 ### v2.10.0
 
 #### v2.10.0
