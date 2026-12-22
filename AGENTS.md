@@ -647,3 +647,8 @@ docs/
 - 指标：新增 `lynn_backpressure_wait_total`、`lynn_backpressure_timeout_disconnect_total`、`lynn_backpressure_timeout_drop_total`、`lynn_backpressure_wait_seconds`、`lynn_response_queue_bytes`、`lynn_response_queue_len`、`lynn_global_response_bytes`；不按连接地址或 IP 打标签，超时丢弃计入 `messages.dropped_total`。
 - 边界与不做项：接收侧每连接 `BigBufReader` 仍可按需增长至 `10 MiB + 10 + max_receive_bytes_size`，不计入响应字节预算，本次仅文档披露；不实现关键帧优先级/分类交付、线协议扩展、读缓冲全局预算或完全自动动态调整，不升级版本、不发布、不自动 commit/push。
 - 回归：`src/application/server/backpressure.rs` 单元测试、`tests/backpressure.rs` 集成回归（非法配置拒绝、Wait 突发无丢、心跳刷新、全局满超时丢响应保留连接、Drop 策略零许可立即丢弃），以及 `tests/kcp_transport.rs`/`tests/spate_transport.rs` 延迟中继高延迟突发等待测试；既有 `tests/connection_lifecycle.rs`、`tests/middleware_lifecycle.rs` 覆盖零许可等待与 Drop 兼容。文档同步更新 `docs/configuration.md`、`docs/background-broadcast.md`、`docs/session-handles.md`、`docs/graceful-shutdown.md`、`docs/architecture.md`、`docs/protocol-errors.md`、`METRICS.md`、双语 README 与本节。
+
+### 10.44 spate-udp 0.2.2026122208 升级（未发布）
+
+- 将可选依赖 `spate-udp` 从 `=0.2.2026122207` 升级至 `=0.2.2026122208`；同步 `Cargo.toml`、`Cargo.lock`、`tests/spate_dependency_contract.rs`、`docs/spate.md`、`docs/spate-tls.md` 与 `docs/configuration.md`。
+- `0.2.2026122208` 修复 `ConnectionActor` 释放时未调用 `terminate_actor()` 导致发送/接收预算未关闭、阻塞 writer 未唤醒的问题；上游默认值调整：`max_cwnd` 128→256、`max_concurrent_streams` 1024→256、`global_buffer_bytes` 1 GiB→256 MiB、`max_conn_recv_bytes`/`max_send_buffer_bytes` 4 MiB→2 MiB、`log_migrations` 默认 true→false。适配层仍显式覆盖 `max_concurrent_streams = 1`、`log_migrations = false`、`idle_timeout = Some(60s)`，公开 API 与线协议不变。

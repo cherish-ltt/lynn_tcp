@@ -23,18 +23,18 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.ack_batch_threshold, 8);
     assert_eq!(config.initial_cwnd, 64);
     assert_eq!(config.min_cwnd, 8);
-    assert_eq!(config.max_cwnd, 128);
+    assert_eq!(config.max_cwnd, 256);
     assert_eq!(config.max_inflight_bytes, 2 * 1024 * 1024);
     assert_eq!(config.fast_loss_threshold, Some(3));
     assert_eq!(config.max_connections, 1024);
-    assert_eq!(config.max_concurrent_streams, 1024);
-    assert_eq!(config.global_buffer_bytes, 1024 * 1024 * 1024);
+    assert_eq!(config.max_concurrent_streams, 256);
+    assert_eq!(config.global_buffer_bytes, 256 * 1024 * 1024);
     assert_eq!(config.send_budget_ratio, 50);
-    assert_eq!(config.max_conn_recv_bytes, 4 * 1024 * 1024);
-    assert_eq!(config.max_send_buffer_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.max_conn_recv_bytes, 2 * 1024 * 1024);
+    assert_eq!(config.max_send_buffer_bytes, 2 * 1024 * 1024);
     assert_eq!(config.max_accept_backlog, 1024);
     assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
-    assert!(config.log_migrations);
+    assert!(!config.log_migrations);
     assert!(config.outbound_filter.is_none());
     config.validate().unwrap();
 
