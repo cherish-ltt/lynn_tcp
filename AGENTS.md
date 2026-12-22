@@ -631,14 +631,14 @@ docs/
 - 同步新增 `docs/update_logs/v2.10.1.md`，更新 `docs/version.md`、双语 README（v2.10.1 亮点与 `=2.10.1` 依赖片段）、`docs/quickstart.md`、`docs/kcp.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
 - 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.10.1` tag 后触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。
 
-### 10.42 spate-udp 0.2.2026122207 升级（未发布）
+### 10.42 spate-udp 0.2.2026122207 升级（v2.11.0）
 
 - 将可选依赖 `spate-udp` 从 `=0.1.2026122109` 升级至 `=0.2.2026122207`；同步 `Cargo.toml`、`Cargo.lock`（新增 `rustc-hash 2.1.5`、`socket2 0.6.6`，`libc 0.2.192`）、`tests/spate_dependency_contract.rs`、`docs/spate.md`、`docs/spate-tls.md` 与 `docs/configuration.md`。
 - 上游 v0.2 变更：IPv4/IPv6 双栈统一监听；新增 `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` 控制帧与按字节接收窗口流控（线协议不兼容 `0.1.x` 对端）；`EndpointConfig` 新增 `global_buffer_bytes`、`send_budget_ratio`、`max_conn_recv_bytes`、`max_send_buffer_bytes`、`max_accept_backlog`，移除 `max_stream_ooo_bytes` 与 `max_stream_recv_bytes`，`max_connections` 默认由 `10_000` 降为 `1_024`；移除 `StreamRecvBuffer::with_max_ooo_bytes`；`EndpointConfig::validate()` 新增每连接 64 KiB 下限与全局预算分摊约束。适配层代码未改动公开 API，`SpateConfig` 仍透传 `EndpointConfig`。
 - `0.2.2026122207` 修复 `cherish-ltt/spate#23`：接收任务因致命错误退出时向 demux 发送 Fatal 信号并释放全部路由、终止既有连接；重传、纯 ACK 与流控探测不再刷新 `last_activity`。
 - 适配层调整：v0.2 的 `Stream` 体积增大触发 `clippy::large_enum_variant`，将 `SpateStream` 单流变体与 `LynnStream::Spate` 装箱，语义与公开 API 不变。单流 `SpateStream::poll_shutdown` 记录 FIN 是否已入队，等待 `flush` 期间不再重复调用上游 `poll_shutdown`，避免对端收到 FIN 后释放流回发 `StopSending` 被误判为关闭失败。
 
-### 10.43 背压安全闭环（Issue #118 / #119，未发布）
+### 10.43 背压安全闭环（Issue #118 / #119，v2.11.0）
 
 - 默认 `BackpressurePolicy::Wait`：处理许可、响应写通道槽位或响应字节配额不足时等待至 `backpressure_timeout_secs`（默认 30 秒，0 表示无限）；等待期间每秒刷新连接活跃时间，心跳清理不会误断等待中的连接。处理许可（含零许可）与单连接响应队列/字节上限等待超时断开慢连接；全局响应字节预算满超时只丢弃当前响应并保留连接。`BackpressurePolicy::Drop` 保留旧“满即丢”行为，旧 API 与调用代码无需修改即可编译。
 - 响应字节预算：`server_single_response_base_bytes`（默认 1 MiB）、`server_single_response_max_bytes`（默认 4 MiB）、`server_global_response_bytes`（默认 256 MiB）；全局占用低于 75% 时单连接可借用至硬顶，达到或超过 75% 后新响应每连接最多排到基准，已排队响应不驱逐，写出并缓冲刷出后释放额度。队列为空且单帧超过当前允许上限时允许放行这一帧，仍受全局预算与 10 MiB 帧上限约束。`server_system_channel_size`（默认 64）继续限制每连接响应队列条数。配置须满足 `0 < base <= hard <= global` 且 `global >= 10 MiB + 10`，非法配置由 `LynnServer::start()` 在绑定前返回 `LynnError::Config`。
@@ -648,7 +648,13 @@ docs/
 - 边界与不做项：接收侧每连接 `BigBufReader` 仍可按需增长至 `10 MiB + 10 + max_receive_bytes_size`，不计入响应字节预算，本次仅文档披露；不实现关键帧优先级/分类交付、线协议扩展、读缓冲全局预算或完全自动动态调整，不升级版本、不发布、不自动 commit/push。
 - 回归：`src/application/server/backpressure.rs` 单元测试、`tests/backpressure.rs` 集成回归（非法配置拒绝、Wait 突发无丢、心跳刷新、全局满超时丢响应保留连接、Drop 策略零许可立即丢弃），以及 `tests/kcp_transport.rs`/`tests/spate_transport.rs` 延迟中继高延迟突发等待测试；既有 `tests/connection_lifecycle.rs`、`tests/middleware_lifecycle.rs` 覆盖零许可等待与 Drop 兼容。文档同步更新 `docs/configuration.md`、`docs/background-broadcast.md`、`docs/session-handles.md`、`docs/graceful-shutdown.md`、`docs/architecture.md`、`docs/protocol-errors.md`、`METRICS.md`、双语 README 与本节。
 
-### 10.44 spate-udp 0.2.2026122208 升级（未发布）
+### 10.44 spate-udp 0.2.2026122208 升级（v2.11.0）
 
 - 将可选依赖 `spate-udp` 从 `=0.2.2026122207` 升级至 `=0.2.2026122208`；同步 `Cargo.toml`、`Cargo.lock`、`tests/spate_dependency_contract.rs`、`docs/spate.md`、`docs/spate-tls.md` 与 `docs/configuration.md`。
 - `0.2.2026122208` 修复 `ConnectionActor` 释放时未调用 `terminate_actor()` 导致发送/接收预算未关闭、阻塞 writer 未唤醒的问题；上游默认值调整：`max_cwnd` 128→256、`max_concurrent_streams` 1024→256、`global_buffer_bytes` 1 GiB→256 MiB、`max_conn_recv_bytes`/`max_send_buffer_bytes` 4 MiB→2 MiB、`log_migrations` 默认 true→false。适配层仍显式覆盖 `max_concurrent_streams = 1`、`log_migrations = false`、`idle_timeout = Some(60s)`，公开 API 与线协议不变。
+
+### 10.45 v2.11.0 发布记录
+
+- 将背压安全闭环与响应字节预算（Issue #118 / #119，§10.43）以及 `spate-udp` 0.2.2026122208 升级（§10.42 / §10.44）随 `v2.11.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.11.0`，`spate-udp` 锁定 `=0.2.2026122208`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.11.0`）保持不变。
+- 同步新增 `docs/update_logs/v2.11.0.md`，更新 `docs/version.md`、双语 README（v2.11.0 亮点与 `=2.11.0` 依赖片段）、`docs/quickstart.md`、`docs/kcp.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
+- 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.11.0` tag 触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。

@@ -2,7 +2,7 @@
 
 ## 概述
 
-适用 lynn_tcp **v2.10.1**，锁定 kcp-ovo **0.11.0**；v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；当前升级证据见 [0.11.0 验证](kcp-v0.11.0-validation.md)，v2.4.2 的 [0.8.0 验证](kcp-v0.8.0-validation.md) 以及 [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)、[0.5.2 复测](kcp-v0.5.2-validation.md) 保留为历史证据。新的 [KCP/TCP+TLS/KCP+TLS 对照](kcp-tls-performance.md) 采样于 v2.5.0 开发快照，存档保留原版本与哈希；v2.7.x/v2.8.0/v2.9.0 的集成和版本更新不代表重新测量。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
+适用 lynn_tcp **v2.11.0**，锁定 kcp-ovo **0.11.0**；v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；当前升级证据见 [0.11.0 验证](kcp-v0.11.0-validation.md)，v2.4.2 的 [0.8.0 验证](kcp-v0.8.0-validation.md) 以及 [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)、[0.5.2 复测](kcp-v0.5.2-validation.md) 保留为历史证据。新的 [KCP/TCP+TLS/KCP+TLS 对照](kcp-tls-performance.md) 采样于 v2.5.0 开发快照，存档保留原版本与哈希；v2.7.x/v2.8.0/v2.9.0 的集成和版本更新不代表重新测量。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
 
 ## 配置与用法
 
@@ -21,7 +21,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.10.1", features = ["kcp"] }
+lynn_tcp = { version = "=2.11.0", features = ["kcp"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 

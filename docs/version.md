@@ -1,5 +1,38 @@
 # Version Note
 
+### v2.11.0
+
+#### v2.11.0
+
+Release notes dated 2026-12-22. This minor release introduces a backpressure safety loop with response byte budgets (#118 / #119) and upgrades the optional `spate-udp` dependency to `=0.2.2026122208`. Public APIs are extended with wait APIs, a backpressure policy, and response byte budget configuration; existing `broadcast`/`try_send` stay non-waiting, and `BackpressurePolicy::Drop` restores the old drop-on-full behavior. The Spate wire protocol changed in 0.2 and is incompatible with 0.1.x peers. Toolchain and other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.11.0.md).
+
+1.feat — backpressure safety loop and response byte budgets (#118 / #119)
+
+- Default to `BackpressurePolicy::Wait`: wait up to `backpressure_timeout_secs` (default 30s, 0 = unlimited) when a processing permit, response channel slot, or response byte quota is unavailable; refresh connection activity every second while waiting so heartbeat cleanup does not drop waiting connections. Processing-permit (including zero-permit) and per-connection queue/byte-limit timeouts disconnect slow connections; global response-budget timeout only drops the current response and keeps the connection. `BackpressurePolicy::Drop` preserves the previous drop-on-full behavior.
+- Add response byte budgets: `server_single_response_base_bytes` (default 1 MiB), `server_single_response_max_bytes` (default 4 MiB), and `server_global_response_bytes` (default 256 MiB); borrow up to the hard cap while global usage is below 75%, fall back to the base cap at or above 75%, never evict queued responses, and release quota after writing and buffered flush. An empty queue allows a single oversized frame within the global budget and 10 MiB frame limit. `server_system_channel_size` (default 64) still limits per-connection response count. Invalid budgets are rejected by `LynnServer::start()` before bind with `LynnError::Config`.
+- Add `BroadcastHandle::broadcast_wait` and `SessionHandle::send_wait` for per-target/single-target timed waiting; timeout returns `Full` without disconnecting; `broadcast()` and `try_send()` stay non-waiting and share the same byte quota.
+- Add 7 backpressure metrics (`lynn_backpressure_wait_total`, `lynn_backpressure_timeout_disconnect_total`, `lynn_backpressure_timeout_drop_total`, `lynn_backpressure_wait_seconds`, `lynn_response_queue_bytes`, `lynn_response_queue_len`, `lynn_global_response_bytes`) without address/IP labels; dropped responses count toward `messages.dropped_total`.
+- Track admission waits via an independent `waiters` activity guard in `ServerTasks::admit_wait()` so draining waits for in-flight waiters without holding the admission lock across awaits.
+- Inline handler results under `Wait` are enqueued in read order to preserve per-connection response ordering.
+
+2.build — upgrade `spate-udp` to `=0.2.2026122208`
+
+- Bump the optional `spate-udp` dependency from `=0.1.2026122109` to `=0.2.2026122208`; add `rustc-hash 2.1.5`, `socket2 0.6.6`, and `libc 0.2.192` in `Cargo.lock`; sync `tests/spate_dependency_contract.rs`, `docs/spate.md`, `docs/spate-tls.md`, and `docs/configuration.md`.
+- Upstream v0.2: unified IPv4/IPv6 dual-stack listener; new `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` control frames and byte-based receive window flow control (wire protocol incompatible with `0.1.x` peers); `EndpointConfig` adds `global_buffer_bytes`, `send_budget_ratio`, `max_conn_recv_bytes`, `max_send_buffer_bytes`, and `max_accept_backlog`, removes `max_stream_ooo_bytes` and `max_stream_recv_bytes`, lowers default `max_connections` from `10_000` to `1_024`; removes `StreamRecvBuffer::with_max_ooo_bytes`; validation adds a 64 KiB per-connection floor and global budget split constraints.
+- `0.2.2026122207` fixes `cherish-ltt/spate#23` (fatal receive errors signal demux, release all routes, and terminate existing connections; retransmissions, pure ACKs, and window probes no longer refresh `last_activity`).
+- `0.2.2026122208` fixes `ConnectionActor` drop not calling `terminate_actor()` (budgets stay open and blocked writers are not woken); adjusts defaults: `max_cwnd` 128→256, `max_concurrent_streams` 1024→256, `global_buffer_bytes` 1 GiB→256 MiB, `max_conn_recv_bytes`/`max_send_buffer_bytes` 4 MiB→2 MiB, `log_migrations` default true→false.
+- Adapter changes: box the `SpateStream` single-stream variant and `LynnStream::Spate` (`clippy::large_enum_variant`) with unchanged public API; single-stream `SpateStream::poll_shutdown` records whether FIN was already enqueued to avoid calling upstream `poll_shutdown` again while waiting for flush (peer `StopSending` after FIN no longer misreported as close failure). The adapter still explicitly overrides `max_concurrent_streams = 1`, `log_migrations = false`, and `idle_timeout = Some(60s)`.
+
+3.test / docs
+
+- Add backpressure unit and integration tests (invalid config rejection, `Wait` burst without loss, heartbeat refresh, global-budget timeout drops response but keeps connection, `Drop` zero-permit immediate drop), plus delayed-relay high-latency burst tests in KCP/Spate transports.
+- Sync `AGENTS.md` (§10.42–§10.45), `METRICS.md`, topic docs, bilingual READMEs, and this version history.
+
+4.compatibility
+
+- Public APIs are extended; existing code compiles without changes. Default server behavior changes to `BackpressurePolicy::Wait`; configure `BackpressurePolicy::Drop` to keep the old behavior.
+- `spate-udp 0.2` is wire-incompatible with `0.1.x`; upgrade both peers together. Applications using `EndpointConfig` literals or `StreamRecvBuffer` must adapt to v0.2 fields and defaults. Toolchain and other pinned dependencies are unchanged.
+
 ### v2.10.1
 
 #### v2.10.1

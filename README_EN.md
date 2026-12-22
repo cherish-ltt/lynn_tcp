@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-Latest release: v2.10.1 — buffered connection write-path flushing without per-frame transport ACK waits, plus spate-udp 0.1.2026122109 (#116). See the [v2.10.1 changelog](docs/update_logs/v2.10.1.md) and [version history](docs/version.md).
+Latest release: v2.11.0 — backpressure safety loop with waiting, dynamic borrowing, and timeout protection for processing permits and response byte budgets, plus spate-udp 0.2.2026122208 (#118, #119). See the [v2.11.0 changelog](docs/update_logs/v2.11.0.md) and [version history](docs/version.md).
 
 ---
 
@@ -51,7 +51,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.10.1"
+lynn_tcp = "=2.11.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
