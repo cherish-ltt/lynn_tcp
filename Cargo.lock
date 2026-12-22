@@ -710,9 +710,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "litemap"
@@ -1056,6 +1056,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1303,9 +1309,9 @@ checksum = "3c5e1a9a646d36c3599cd173a41282daf47c44583ad367b8e6837255952e5c67"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "72eb374a00caee87801f0a1743c2bd95da0118975f115310ed9a40e5c269f589"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1313,11 +1319,13 @@ dependencies = [
 
 [[package]]
 name = "spate-udp"
-version = "0.1.2026122109"
+version = "0.2.2026122207"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab5e95283953f85d307c3a1750ccbb73405cc84cd9f178d722a8ec0ab56ce399"
+checksum = "33430a693a62dfd62ec5dbd25fc60c792df2087197fe4e1684327e630398fa96"
 dependencies = [
  "bytes",
+ "rustc-hash",
+ "socket2",
  "tokio",
 ]
 

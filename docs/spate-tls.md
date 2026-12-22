@@ -2,9 +2,9 @@
 
 ## 概述
 
-`spate-tls` 在本项目 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 `spate-udp 0.1.2026122109`、`tokio-rustls 0.26.5` 和 `rustls 0.23.45`，不引入新的密码库。明文 Spate 适配、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
+`spate-tls` 在本项目 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 `spate-udp 0.2.2026122207`、`tokio-rustls 0.26.5` 和 `rustls 0.23.45`，不引入新的密码库。明文 Spate 适配、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
 
-该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，且 Spate 上游没有按序接收流控、连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
+该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，接收窗口流控按字节工作，且 Spate 上游没有连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
 
 ## 配置与用法
 
@@ -78,15 +78,15 @@ TLS 记录位于 Spate 字节流之上，可跨多个 Spate 数据块和 UDP 数
 | 缓冲来源 | 边界与计量口径 |
 |---|---|
 | Spate 连接写通道 | 有界容量 8；单块写分片上限 256 KiB；在途字节上限由 `max_inflight_bytes` 控制（默认 2 MiB） |
-| Spate demux 批通道 | 128 批；slab 1 MiB |
-| Spate 乱序重组 | `max_stream_ooo_bytes` 默认 4 MiB；**按序就绪队列无界** |
+| Spate demux 批通道 | 128 批；slab 1 MiB；`accept` 队列上限 `max_accept_backlog` 默认 1,024 |
+| Spate 发送/接收预算 | 每连接发送上限 `max_send_buffer_bytes` 默认 4 MiB、接收窗口上限 `max_conn_recv_bytes` 默认 4 MiB；全局 `global_buffer_bytes` 默认 1 GiB 按 `send_budget_ratio` 拆分并按活跃连接动态分摊 |
 | rustls 发送缓冲 | 锁定版本对待发明文、待发 TLS 数据分别默认设置 64 KiB 限制；不调用无界 `set_buffer_limit(None)` |
 | TLS 接收和握手状态 | 额外记录、握手、证书链和密码状态；不计入上述 64 KiB，实际分配还取决于证书与读写进度 |
 | 业务帧与队列 | 保留原帧解析、发送队列及 handler 持有的数据；10 MiB 是帧边界，不是连接总内存上限 |
 
-以上是缓冲结构的边界，不是连接总 RSS 上限。Spate 上游把按序就绪数据写入无界 channel，慢读端不会把背压传回对端；应用必须限制请求速率/payload。TLS 层会带来额外分配和复制；压力测试应同时观察进程内存及排队情况，不能只根据单个缓冲限制推算总容量。
+以上是缓冲结构的边界，不是连接总 RSS 上限。Spate 上游按字节接收窗口对慢读端施加背压，但窗口不限制已缓存的消息/分块数量；下游队列满时不能丢弃已读数据（字节已确认且窗口已推进），应停止继续读取。TLS 层会带来额外分配和复制；压力测试应同时观察进程内存及排队情况，不能只根据单个缓冲限制推算总容量。
 
-逐帧写入会把 TLS record 刷出到传输层缓冲/写队列，不逐帧等待底层 `Connection::flush()` 的传输 ACK；单条小消息不依赖下一条业务消息或心跳才发出。`flush_timeout` 仍约束显式 `SpateStream::flush` 与关闭阶段的 ACK 等待（默认 30 秒，超时返回 `Spate flush timed out`）；关闭时先发送 TLS close_notify，再执行 FIN 与 ACK 等待。写入/缓冲刷出失败结束连接，不重试可能已经部分发送的业务帧。慢读端的排队由无界按序队列承载，取消可结束阻塞并释放 UDP socket。
+逐帧写入会把 TLS record 刷出到传输层缓冲/写队列，不逐帧等待底层 `Connection::flush()` 的传输 ACK；单条小消息不依赖下一条业务消息或心跳才发出。`flush_timeout` 仍约束显式 `SpateStream::flush` 与关闭阶段的 ACK 等待（默认 30 秒，超时返回 `Spate flush timed out`）；关闭时先发送 TLS close_notify，再执行 FIN 与 ACK 等待。写入/缓冲刷出失败结束连接，不重试可能已经部分发送的业务帧。发送预算耗尽时写入会异步等待；接收侧由字节窗口施加背压，取消可结束阻塞并释放 UDP socket。
 
 正常关闭先发送 TLS `close_notify`，再执行 `SpateStream::poll_shutdown`（上游 FIN 入队 + `Connection::flush()` 等待 FIN 及此前数据的传输 ACK，受同一 `flush_timeout` 约束）。缺少 `close_notify` 的底层 EOF 是 TLS 异常截断，不能冒充认证后的干净结束。Drop/abort 仍为强制取消，不保证执行关闭或排空；适配不使用上游 `Connection::close`（只发送一次且不保证收到或确认）。Spate ACK 只表示外层传输确认且本身不认证，应用须另行确认业务成功或持久化。
 
@@ -98,10 +98,10 @@ TLS 记录位于 Spate 字节流之上，可跨多个 Spate 数据块和 UDP 数
 
 TLS 校验业务记录完整性、身份和连接内记录序列；篡改密文或把旧连接的应用记录重放到新连接不能生成已认证业务内容。抓包搜索不含明文只能辅助检查，不能替代 TLS 协议、证书和负面测试。
 
-IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.1.2026122109` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
+IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.2.2026122207` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
 
 - **连接迁移无路径校验**：携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`；Lynn 在线表/广播/`InputBufVO` 地址仍以握手初始 `SocketAddr` 为键。TLS 会话不因地址变化重新认证，业务若按地址授权必须自行评估。
-- **没有按序接收流控**：慢读端无界排队，TLS 解密后的数据同样进入该无界队列。
+- **接收窗口按字节流控**：每连接窗口受 `max_conn_recv_bytes` 与全局预算约束，慢读端通过窗口背压；但窗口不限制已缓存消息/分块数量，应用仍应使用有界下游队列并在满时停止读取。
 - **DPLPMTUD 探测不可关闭**：默认 1337 在预热后提升到 4096/9181。
 - **空闲回收**：`idle_timeout` 默认 60 秒，发送与入站数据报都会刷新；不可达对端有在途重传时可能长期不回收。
 

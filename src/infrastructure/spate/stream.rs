@@ -27,7 +27,7 @@ const READ_OUT_BUDGET: usize = 64 * 1024;
 const MAX_PENDING_BYTES: usize = MAX_MESSAGE_SIZE + 10 + 64 * 1024;
 
 enum Inner {
-    Single(Stream),
+    Single(Box<Stream>),
     Mux(Box<MuxState>),
 }
 
@@ -336,7 +336,7 @@ impl SpateStream {
         let inner = if use_mux(config) {
             Inner::Mux(Box::new(MuxState::new(stream, config)))
         } else {
-            Inner::Single(stream)
+            Inner::Single(Box::new(stream))
         };
         Self {
             flush: None,
@@ -453,7 +453,7 @@ impl AsyncRead for SpateStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match &mut this.inner {
-            Inner::Single(stream) => Pin::new(stream).poll_read(cx, buf),
+            Inner::Single(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             Inner::Mux(mux) => {
                 if buf.remaining() == 0 {
                     return Poll::Ready(Ok(()));
@@ -568,7 +568,7 @@ impl AsyncWrite for SpateStream {
         let this = self.get_mut();
         match &mut this.inner {
             Inner::Single(stream) => {
-                let result = Pin::new(stream).poll_write(cx, buf);
+                let result = Pin::new(stream.as_mut()).poll_write(cx, buf);
                 if matches!(result, Poll::Ready(Ok(written)) if written > 0) {
                     this.flush = None;
                 }
@@ -618,7 +618,7 @@ impl AsyncWrite for SpateStream {
         }
         match &mut this.inner {
             Inner::Single(stream) => {
-                std::task::ready!(Pin::new(stream).poll_shutdown(cx))?;
+                std::task::ready!(Pin::new(stream.as_mut()).poll_shutdown(cx))?;
             },
             Inner::Mux(mux) => {
                 match dispatch(cx, &this.connection, mux) {

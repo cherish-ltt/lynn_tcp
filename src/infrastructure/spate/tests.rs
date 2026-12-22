@@ -469,7 +469,7 @@ async fn connection_flush_hands_bytes_to_transport_without_waiting_for_ack() {
         Pin::new(&mut client).poll_flush(&mut cx),
         Poll::Pending
     ));
-    let mut stream = LynnStream::Spate(client);
+    let mut stream = LynnStream::Spate(Box::new(client));
     assert!(matches!(
         Pin::new(&mut stream).poll_flush(&mut cx),
         Poll::Ready(Ok(()))
@@ -534,7 +534,7 @@ async fn connection_flush_dispatches_mux_frames_without_waiting_for_ack() {
     })
     .await
     .unwrap();
-    let mut stream = LynnStream::Spate(client);
+    let mut stream = LynnStream::Spate(Box::new(client));
     let expected = frame(b"mux");
     stream.write_all(&expected).await.unwrap();
     let waker = Waker::noop();

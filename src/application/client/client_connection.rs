@@ -149,7 +149,7 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
                 }
                 return Ok(LynnStream::SpateTls(Box::new(stream.into())));
             }
-            Ok(LynnStream::Spate(stream))
+            Ok(LynnStream::Spate(Box::new(stream)))
         };
         return time::timeout(timeout, attempt)
             .await

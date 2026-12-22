@@ -630,3 +630,10 @@ docs/
 - 将连接写路径缓冲刷出（Issue #116，§10.40）与 `spate-udp` 升级随 `v2.10.1` 发布并合入 `main`（PR #117 squash 合并为 `c03f2e2`）；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.10.1`，`spate-udp` 锁定 `=0.1.2026122109`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.11.0`）保持不变。
 - 同步新增 `docs/update_logs/v2.10.1.md`，更新 `docs/version.md`、双语 README（v2.10.1 亮点与 `=2.10.1` 依赖片段）、`docs/quickstart.md`、`docs/kcp.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
 - 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.10.1` tag 后触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。
+
+### 10.42 spate-udp 0.2.2026122207 升级（未发布）
+
+- 将可选依赖 `spate-udp` 从 `=0.1.2026122109` 升级至 `=0.2.2026122207`；同步 `Cargo.toml`、`Cargo.lock`（新增 `rustc-hash 2.1.5`、`socket2 0.6.6`，`libc 0.2.192`）、`tests/spate_dependency_contract.rs`、`docs/spate.md`、`docs/spate-tls.md` 与 `docs/configuration.md`。
+- 上游 v0.2 变更：IPv4/IPv6 双栈统一监听；新增 `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` 控制帧与按字节接收窗口流控（线协议不兼容 `0.1.x` 对端）；`EndpointConfig` 新增 `global_buffer_bytes`、`send_budget_ratio`、`max_conn_recv_bytes`、`max_send_buffer_bytes`、`max_accept_backlog`，移除 `max_stream_ooo_bytes` 与 `max_stream_recv_bytes`，`max_connections` 默认由 `10_000` 降为 `1_024`；移除 `StreamRecvBuffer::with_max_ooo_bytes`；`EndpointConfig::validate()` 新增每连接 64 KiB 下限与全局预算分摊约束。适配层代码未改动公开 API，`SpateConfig` 仍透传 `EndpointConfig`。
+- `0.2.2026122207` 修复 `cherish-ltt/spate#23`：接收任务因致命错误退出时向 demux 发送 Fatal 信号并释放全部路由、终止既有连接；重传、纯 ACK 与流控探测不再刷新 `last_activity`。
+- 适配层调整：v0.2 的 `Stream` 体积增大触发 `clippy::large_enum_variant`，将 `SpateStream` 单流变体与 `LynnStream::Spate` 装箱，语义与公开 API 不变。

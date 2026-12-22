@@ -26,9 +26,13 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.max_cwnd, 128);
     assert_eq!(config.max_inflight_bytes, 2 * 1024 * 1024);
     assert_eq!(config.fast_loss_threshold, Some(3));
-    assert_eq!(config.max_connections, 10_000);
+    assert_eq!(config.max_connections, 1024);
     assert_eq!(config.max_concurrent_streams, 1024);
-    assert_eq!(config.max_stream_ooo_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.global_buffer_bytes, 1024 * 1024 * 1024);
+    assert_eq!(config.send_budget_ratio, 50);
+    assert_eq!(config.max_conn_recv_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.max_send_buffer_bytes, 4 * 1024 * 1024);
+    assert_eq!(config.max_accept_backlog, 1024);
     assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
     assert!(config.log_migrations);
     assert!(config.outbound_filter.is_none());
@@ -86,7 +90,42 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         ),
         (
             EndpointConfig {
-                max_stream_ooo_bytes: 0,
+                global_buffer_bytes: 0,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                send_budget_ratio: 0,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                send_budget_ratio: 100,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_conn_recv_bytes: 0,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_send_buffer_bytes: 0,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_accept_backlog: 0,
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
@@ -97,6 +136,27 @@ fn spate_dependency_defaults_and_validation_are_locked() {
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_conn_recv_bytes: 64 * 1024 - 1,
+                ..EndpointConfig::default()
+            },
+            "per-connection send/receive cap must be at least 64 KiB",
+        ),
+        (
+            EndpointConfig {
+                max_send_buffer_bytes: 64 * 1024 - 1,
+                ..EndpointConfig::default()
+            },
+            "per-connection send/receive cap must be at least 64 KiB",
+        ),
+        (
+            EndpointConfig {
+                global_buffer_bytes: 1024 * 1024,
+                ..EndpointConfig::default()
+            },
+            "global_buffer_bytes split must cover max_connections * 64 KiB per side",
         ),
     ];
     for (config, expected) in invalid_cases {
@@ -197,8 +257,8 @@ fn reliability_state_tracks_inflight_acks_cwnd_and_fast_loss() {
 }
 
 #[test]
-fn stream_reassembly_buffer_orders_deduplicates_and_bounds_out_of_order_bytes() {
-    let mut buffer = StreamRecvBuffer::with_max_ooo_bytes(8);
+fn stream_reassembly_buffer_orders_deduplicates_and_accepts_out_of_order_data() {
+    let mut buffer = StreamRecvBuffer::new();
     assert_eq!(buffer.next_offset(), 0);
     assert_eq!(buffer.insert(4, Bytes::from_static(b"efgh")), 0);
     assert_eq!(buffer.ooo_bytes(), 4);
@@ -213,10 +273,10 @@ fn stream_reassembly_buffer_orders_deduplicates_and_bounds_out_of_order_bytes() 
     assert_eq!(buffer.insert(8, Bytes::new()), 0);
     assert!(buffer.is_eof());
 
-    let mut bounded = StreamRecvBuffer::with_max_ooo_bytes(4);
-    assert_eq!(bounded.insert(4, Bytes::from_static(b"12345")), 0);
-    assert_eq!(bounded.ooo_bytes(), 0);
-    assert_eq!(bounded.insert(0, Bytes::from_static(b"abcd")), 4);
-    assert_eq!(bounded.next_offset(), 4);
-    assert_eq!(bounded.ooo_bytes(), 0);
+    let mut large = StreamRecvBuffer::new();
+    assert_eq!(large.insert(4, Bytes::from_static(b"12345")), 0);
+    assert_eq!(large.ooo_bytes(), 5);
+    assert_eq!(large.insert(0, Bytes::from_static(b"abcd")), 9);
+    assert_eq!(large.next_offset(), 9);
+    assert_eq!(large.ooo_bytes(), 0);
 }

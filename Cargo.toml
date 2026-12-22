@@ -19,7 +19,7 @@ tokio = { version = "=1.54.1", features = ["macros","net","sync","rt-multi-threa
 kcp-ovo = { version = "=0.11.0", default-features = false, optional = true }
 
 # 可选：Spate UDP 可靠传输（feature = "spate"，默认关闭）
-spate-udp = { version = "=0.1.2026122109", optional = true }
+spate-udp = { version = "=0.2.2026122207", optional = true }
 
 # 数据结构与并发容器
 bytes = "=1.12.2"
@@ -28,7 +28,7 @@ dashmap = "=6.2.1"
 lazy_static = "=1.5.0"
 
 # 网络与 Socket
-socket2 = "=0.6.5"
+socket2 = "=0.6.6"
 
 # 日志追踪
 tracing = "=0.1.44"
@@ -75,7 +75,7 @@ tokio = { version = "=1.54.1", features = ["test-util"] }
 # TLS 集成测试与示例用的临时证书生成
 rcgen = "=0.14.10"
 # 基准测试中提升/检查文件描述符上限
-libc = "=0.2.189"
+libc = "=0.2.192"
 
 # 按需编译的示例（依赖可选 feature）
 [[example]]

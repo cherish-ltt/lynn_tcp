@@ -140,9 +140,9 @@ impl SpateListener {
                         let stream = SpateStream::accept(connection, &config, mode).await?;
                         #[cfg(feature = "spate-tls")]
                         if matches!(mode, Mode::Tls) {
-                            return Ok(acceptor.accept(LynnStream::Spate(stream), addr).await);
+                            return Ok(acceptor.accept(LynnStream::Spate(Box::new(stream)), addr).await);
                         }
-                        Ok::<_, io::Error>(Some(LynnStream::Spate(stream)))
+                        Ok::<_, io::Error>(Some(LynnStream::Spate(Box::new(stream))))
                     }) => result,
                 };
                 match handshake {

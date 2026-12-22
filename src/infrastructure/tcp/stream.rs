@@ -96,7 +96,7 @@ pub(crate) enum LynnStream {
         Box<tokio_rustls::TlsStream<TransportFlush<crate::infrastructure::kcp::stream::KcpStream>>>,
     ),
     #[cfg(feature = "spate")]
-    Spate(crate::infrastructure::spate::stream::SpateStream),
+    Spate(Box<crate::infrastructure::spate::stream::SpateStream>),
     #[cfg(feature = "spate-tls")]
     SpateTls(
         Box<
@@ -122,7 +122,7 @@ macro_rules! delegate_stream {
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
             #[cfg(feature = "spate")]
-            Self::Spate(s) => Pin::new(s).$method($($arg),*),
+            Self::Spate(s) => Pin::new(s.as_mut()).$method($($arg),*),
             #[cfg(feature = "spate-tls")]
             Self::SpateTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
         }
@@ -154,7 +154,7 @@ impl AsyncWrite for LynnStream {
             #[cfg(feature = "kcp")]
             Self::Kcp(s) => Pin::new(s).poll_flush_buffered(cx),
             #[cfg(feature = "spate")]
-            Self::Spate(s) => Pin::new(s).poll_flush_buffered(cx),
+            Self::Spate(s) => Pin::new(s.as_mut()).poll_flush_buffered(cx),
             #[cfg(feature = "tls")]
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
             #[cfg(feature = "kcp-tls")]
@@ -364,7 +364,7 @@ impl StreamAcceptor {
             },
             #[cfg(feature = "spate-tls")]
             Self::SpateTls(acceptor) => match stream {
-                LynnStream::Spate(stream) => match acceptor.accept(TransportFlush(stream)).await {
+                LynnStream::Spate(stream) => match acceptor.accept(TransportFlush(*stream)).await {
                     Ok(mut stream) => {
                         use tokio::io::AsyncWriteExt;
                         // TLS 1.3 clients need proof that the server accepted their final flight.
