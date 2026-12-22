@@ -12,7 +12,7 @@
 |------|------|---------|
 | `server` | TCP 服务器，支持多路由异步 Handler、心跳、连接管理 | ✅ |
 | `client` | TCP 客户端，支持消息收发与断线自动重连 | ✅ |
-| `metrics` | Prometheus 集成（17 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
+| `metrics` | Prometheus 集成（24 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
 | `kcp` | 基于 kcp-ovo 0.11.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
 | `spate` | 基于 spate-udp 0.2.2026122207 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
@@ -56,6 +56,11 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_send_buffer_size()` | 发送缓冲区（字节） | `8192` |
 | `with_max_receive_bytes_size()` | 单次读取缓冲大小（字节，同时作为接收缓冲上限的增量）；零值由 `start()` 以配置错误拒绝 | `16384` |
 | `with_server_system_channel_size()` | 每连接响应写通道容量；零值由 `start()` 以配置错误拒绝 | `64` |
+| `with_backpressure_policy()` | 背压策略：`BackpressurePolicy::Wait`（等待容量并在超时后处理）或 `BackpressurePolicy::Drop`（旧行为：满即丢） | `Wait` |
+| `with_backpressure_timeout_secs()` | 处理许可、响应队列与响应字节等待超时（秒，0=无限等待） | `30` |
+| `with_server_single_response_base_bytes()` | 每连接响应字节基准上限 | `1048576`（1 MiB） |
+| `with_server_single_response_max_bytes()` | 全局空闲时每连接可动态借用的字节硬顶 | `4194304`（4 MiB） |
+| `with_server_global_response_bytes()` | 单服务端实例的全局响应字节预算 | `268435456`（256 MiB） |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](kcp.md)） | 关闭 |
 | `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsServerConfig` 开启 TLS 1.3 | 关闭 |
@@ -90,6 +95,22 @@ metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达
 ### 配置校验与底层参数
 
 服务端 `max_receive_bytes_size` 与 `server_system_channel_size` 为零时，`LynnServer::start()` 在绑定监听前返回 `LynnError::Config`；客户端 `server_single_channel_size` 或 `max_receive_bytes_size` 为零时，连接任务在创建通道前返回配置错误，不会 panic。`max_receive_bytes_size` 是 `BigBufReader` 的单次读取上限，接收缓冲总上限为 `10 MiB + 10 + max_receive_bytes_size`，不改变 10 MiB 帧体上限。
+
+响应字节配置在绑定监听前校验：必须满足 `0 < base <= hard <= global`，且 `global >= 10 MiB + 10`（可容纳一个最大合法帧），非法配置由 `LynnServer::start()` 返回 `LynnError::Config`。
+
+### 背压等待、响应字节预算与断开边界
+
+默认 `BackpressurePolicy::Wait` 下，每连接处理许可、响应写通道槽位或响应字节配额不足时，请求不会立即丢弃，而是等待至 `backpressure_timeout_secs`（0 表示无限等待）。等待期间每秒刷新连接活跃时间，心跳清理不会误断正在背压等待的连接。处理许可与响应队列等待超时后服务端断开该慢连接并计入 `backpressure_timeout_disconnect_total`；`server_single_process_permit` 设为 0 时请求仍等待同一超时后断开。`BackpressurePolicy::Drop` 保留旧语义：处理许可或响应字节配额不足时立即丢弃并计数，仅在响应通道槽位不足时继续等待槽位（不等待传输 ACK）。
+
+响应字节预算按编码后的完整帧字节（含帧头与帧尾）计算，覆盖已排队响应与正在等待队列槽位的响应，并在响应完成写入传输层缓冲及缓冲刷出后释放。每连接响应队列同时保留 `server_system_channel_size` 条数上限。动态借用规则：
+
+- 全局已用响应字节低于全局预算的 75%（默认 192 MiB）时，单连接可借用至 `server_single_response_max_bytes`（默认 4 MiB）。
+- 全局已用达到或超过 75% 后，新响应每连接最多排到 `server_single_response_base_bytes`（默认 1 MiB）；已排队响应不会被驱逐，写出释放后自然回落。
+- 单帧特例：当该连接当前没有排队响应且单个合法帧超过当前允许上限时，只要全局预算允许即可放行这一帧（仍受全局预算与 10 MiB 帧上限约束）。
+- 全局预算不足时等待；超时只丢弃当前响应并计入 `backpressure_timeout_drop_total` 与 `messages.dropped_total`，连接保持不断线。单连接自身达到当前上限且全局仍有额度时等待；超时断开该慢连接。
+- 后台广播与 `SessionHandle::try_send` 的非等待接口同样受响应字节预算约束；新增的 `broadcast_wait` 与 `SessionHandle::send_wait` 等待超时只丢弃当前响应并返回 `Full`，不断开连接。默认 `Wait` 策略下内联 Handler 结果按请求读取顺序入队，避免并发等待导致同连接响应乱序。
+
+接收侧 `BigBufReader` 的每连接缓冲上限仍为 `10 MiB + 10 + max_receive_bytes_size`（按需增长），不计入响应字节预算；大量连接同时持有未完成大帧时仍可能占用可观内存，应用应限制请求速率与 payload，并限制连接数。
 
 KCP、Spate 与 TLS 的全部可配置字段、默认值、取值范围和必须保留的限制分别见 [KCP 指南](kcp.md)、[Spate 指南](spate.md)、[TLS 配置](tls.md)、[KCP + TLS](kcp-tls.md) 与 [Spate + TLS](spate-tls.md)。服务端 TLS 握手总期限默认 10 秒，由 `TlsServerConfig.handshake_timeout_secs` 配置；Spate+TLS 取 `SpateConfig.handshake_timeout_secs` 与该值的较小值。非法参数在传输初始化或启动阶段显式报错，不会静默忽略或回退。
 

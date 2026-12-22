@@ -37,6 +37,7 @@ Latest release: v2.10.1 — buffered connection write-path flushing without per-
 - **Low Latency**: Read-write separation design for minimal latency
 - **Security**: Strong typing and memory safety guarantees of Rust
 - **Production Ready**: Prometheus metrics, connection limiting, rate limiting, and heartbeat management built-in
+- **Backpressure Protection**: Processing permits and response byte budgets support waiting, dynamic borrowing, and timeout protection against burst loss or unbounded memory
 
 > **Tips**: Lynn_tcp is designed for <u>message forwarding</u> and <u>long-lived TCP game servers</u>.
 >
@@ -157,7 +158,7 @@ The **`echo_server_client`** and **`multi_route_service`** examples are the best
 | Topic | Document |
 |------|----------|
 | Quick start (dependencies, minimal examples, custom config) | [docs/quickstart.md](docs/quickstart.md) |
-| Features and configuration (feature table, builders, timeouts, reconnect) | [docs/configuration.md](docs/configuration.md) |
+| Features and configuration (feature table, builders, backpressure, timeouts, reconnect) | [docs/configuration.md](docs/configuration.md) |
 | Architecture and lifecycle (onion layers, server lifecycle, flow chart, roadmap) | [docs/architecture.md](docs/architecture.md) |
 | TLS 1.3 transport encryption | [docs/tls.md](docs/tls.md) |
 | KCP transport | [docs/kcp.md](docs/kcp.md) |

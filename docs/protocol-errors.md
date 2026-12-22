@@ -12,9 +12,11 @@
 
 ## 行为与边界
 
-`HandlerResult::new_with_send` 和 `new_with_send_to_server` 返回 `lynn_tcp::Result<HandlerResult>`；payload 超过 **10 MiB 减 5 字节**时，在分配完整帧或入队前返回 `LynnError::Protocol`，同样覆盖直接使用 `get_sender()` 和服务端广播的路径。请用 `?` 或 `match` 处理构造错误；拒绝本地超限消息不会关闭已有连接。这是构造器返回类型变更，调用方需要适配；`new_without_send` 与心跳行为不变，入队成功仍不代表交付成功。
+`HandlerResult::new_with_send` 和 `new_with_send_to_server` 返回 `lynn_tcp::Result<HandlerResult>`；payload 超过 **10 MiB 减 5 字节**时，在分配完整帧或入队前返回 `LynnError::Protocol`，同样覆盖直接使用 `get_sender()`、服务端广播、`broadcast_wait` 与 `SessionHandle::send_wait` 的路径。请用 `?` 或 `match` 处理构造错误；拒绝本地超限消息不会关闭已有连接。这是构造器返回类型变更，调用方需要适配；`new_without_send` 与心跳行为不变，入队成功仍不代表交付成功。
 
-客户端与服务端会拒绝错误的帧头、长度和帧尾，并关闭对应传输连接（包括 TLS）；正常分片与粘包仍受支持。接收解析器最多保留 10 MiB 帧上限、10 字节帧头及一次 1 KiB socket 读取的数据；终止性解析错误会释放缓存并拒绝后续输入。这是单解析器的数据保留上限，不是进程级内存配额。客户端在协议错误后仍遵循已配置的重连策略。
+背压等待超时、全局响应字节预算满导致的响应丢弃以及 `BackpressurePolicy::Drop` 的满即丢不是协议解析错误：超限 payload 在校验阶段拒绝且不关闭健康连接；慢连接因处理许可或自身响应队列/字节上限等待超时被断开属于背压策略，不影响其他连接；错误帧仍按协议错误终止对应连接。
+
+客户端与服务端会拒绝错误的帧头、长度和帧尾，并关闭对应传输连接（包括 TLS）；正常分片与粘包仍受支持。接收解析器最多保留 10 MiB 帧上限、10 字节帧头及一次 `max_receive_bytes_size`（默认 16 KiB）读取的数据，总上限为 `10 MiB + 10 + max_receive_bytes_size`；终止性解析错误会释放缓存并拒绝后续输入。这是单解析器的数据保留上限，不是进程级内存配额。客户端在协议错误后仍遵循已配置的重连策略。
 
 ## 示例与验证
 

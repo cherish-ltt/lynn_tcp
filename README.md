@@ -37,6 +37,7 @@
 - **低延迟**: 读写分离设计，最小化延迟
 - **安全稳定**: Rust 强类型与内存安全保障
 - **生产就绪**: 内置 Prometheus 指标、连接限制、速率限制、心跳管理
+- **背压保护**: 处理许可与响应字节预算支持等待、动态借用和超时保护，避免突发流量静默丢包或内存失控
 
 > **提示**: Lynn_tcp 主要用于<u>消息转发</u>和<u>长连接 TCP 游戏服务器</u>。
 >
@@ -157,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 主题 | 文档 |
 |------|------|
 | 快速开始（依赖、最小示例、自定义配置） | [docs/quickstart.md](docs/quickstart.md) |
-| 特性与配置（feature 表、Builder 配置、超时与重连） | [docs/configuration.md](docs/configuration.md) |
+| 特性与配置（feature 表、Builder 配置、背压、超时与重连） | [docs/configuration.md](docs/configuration.md) |
 | 架构与生命周期（洋葱架构、服务端生命周期、流程图、规划） | [docs/architecture.md](docs/architecture.md) |
 | TLS 1.3 传输加密 | [docs/tls.md](docs/tls.md) |
 | KCP 传输 | [docs/kcp.md](docs/kcp.md) |
