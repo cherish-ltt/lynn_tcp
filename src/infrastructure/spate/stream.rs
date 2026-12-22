@@ -324,6 +324,7 @@ pub(crate) struct SpateStream {
     completion: watch::Sender<()>,
     flush_timeout: Option<Duration>,
     shutdown_done: bool,
+    single_fin_sent: bool,
 }
 
 impl SpateStream {
@@ -347,6 +348,7 @@ impl SpateStream {
             completion: watch::channel(()).0,
             flush_timeout: config.flush_timeout,
             shutdown_done: false,
+            single_fin_sent: false,
         }
     }
 
@@ -618,7 +620,10 @@ impl AsyncWrite for SpateStream {
         }
         match &mut this.inner {
             Inner::Single(stream) => {
-                std::task::ready!(Pin::new(stream.as_mut()).poll_shutdown(cx))?;
+                if !this.single_fin_sent {
+                    std::task::ready!(Pin::new(stream.as_mut()).poll_shutdown(cx))?;
+                    this.single_fin_sent = true;
+                }
             },
             Inner::Mux(mux) => {
                 match dispatch(cx, &this.connection, mux) {

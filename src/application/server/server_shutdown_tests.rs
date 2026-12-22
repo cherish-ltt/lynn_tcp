@@ -107,6 +107,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             0,
             64,
             tasks.clone(),
+            crate::application::server::backpressure::test_backpressure(),
         );
         let response_tx = user.response_sender();
         let handle = SessionHandle::new(
@@ -115,6 +116,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             closed.clone(),
             tasks.clone(),
             (9177, 7719),
+            crate::application::server::backpressure::test_backpressure(),
         );
         user.send_response(&bytes::Bytes::from_static(b"response"))
             .await;
@@ -155,13 +157,13 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             7719,
             server.lynn_router.clone(),
             Arc::new(Semaphore::new(1)),
-            response_tx,
             identity,
             server.state_registry.clone(),
             session,
             1,
             0,
             16384,
+            crate::application::server::backpressure::test_backpressure(),
         ));
         let outcome = timeout(
             Duration::from_secs(2),

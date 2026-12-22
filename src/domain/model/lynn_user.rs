@@ -20,7 +20,10 @@ use tokio::{
 };
 use tracing::error;
 
-use crate::application::server::server_tasks::ServerTasks;
+use crate::application::server::{
+    backpressure::{Backpressure, ConnectionQuota, ResponseByteGuard, ResponseTarget},
+    server_tasks::ServerTasks,
+};
 use crate::infrastructure::metrics::metrics::METRICS;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
 use crate::infrastructure::tcp::stream::BoxedWriteHalf;
@@ -40,8 +43,24 @@ pub(crate) fn new_last_active() -> LastActive {
     Arc::new(AtomicU64::new(now_millis()))
 }
 
+pub(crate) struct ResponseFrame {
+    pub(crate) bytes: Bytes,
+    pub(crate) quota: Option<ResponseByteGuard>,
+}
+
+impl ResponseFrame {
+    pub(crate) fn new(bytes: Bytes, quota: Option<ResponseByteGuard>) -> Self {
+        Self { bytes, quota }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unaccounted(bytes: Bytes) -> Self {
+        Self { bytes, quota: None }
+    }
+}
+
 pub(crate) enum LynnUserSignal {
-    SendResponse(Bytes),
+    SendResponse(ResponseFrame),
     Shutdown,
 }
 
@@ -72,13 +91,20 @@ async fn write_slice(
     Ok(())
 }
 
-fn collect_extra_batch(rx: &mut Receiver<LynnUserSignal>, batch: &mut BytesMut) -> u64 {
+fn collect_extra_batch(
+    rx: &mut Receiver<LynnUserSignal>,
+    batch: &mut BytesMut,
+    guards: &mut Vec<ResponseByteGuard>,
+) -> u64 {
     let mut extra = 0u64;
     batch.clear();
     while batch.len() < MAX_BATCH_BYTES {
         match rx.try_recv() {
             Ok(LynnUserSignal::SendResponse(next)) => {
-                batch.extend_from_slice(&next);
+                batch.extend_from_slice(&next.bytes);
+                if let Some(guard) = next.quota {
+                    guards.push(guard);
+                }
                 extra += 1;
             },
             Ok(LynnUserSignal::Shutdown) => {
@@ -93,16 +119,18 @@ fn collect_extra_batch(rx: &mut Receiver<LynnUserSignal>, batch: &mut BytesMut) 
 
 async fn write_coalesced(
     write_half: &mut BoxedWriteHalf,
-    first: &[u8],
+    first: ResponseFrame,
     rx: &mut Receiver<LynnUserSignal>,
     batch: &mut BytesMut,
     writer_tasks: &ServerTasks,
 ) -> std::io::Result<()> {
+    let first_guard = first.quota;
     write_half
-        .write_all(first)
+        .write_all(&first.bytes)
         .await
         .map_err(|e| fail_write(e, 1, writer_tasks))?;
-    let extra = collect_extra_batch(rx, batch);
+    let mut guards = Vec::new();
+    let extra = collect_extra_batch(rx, batch, &mut guards);
     let total = 1 + extra;
     let rest = async {
         if extra > 0 {
@@ -112,6 +140,8 @@ async fn write_coalesced(
     }
     .await;
     rest.map_err(|e| fail_write(e, total, writer_tasks))?;
+    drop(first_guard);
+    drop(guards);
     METRICS.messages.sent_total.inc_by(total as f64);
     Ok(())
 }
@@ -122,6 +152,8 @@ pub(crate) struct LynnUser {
     sender: Sender<LynnUserSignal>,
     close: watch::Sender<bool>,
     tasks: ServerTasks,
+    backpressure: Backpressure,
+    connection_quota: Arc<ConnectionQuota>,
 }
 
 impl LynnUser {
@@ -131,7 +163,9 @@ impl LynnUser {
         write_timeout_secs: u64,
         channel_size: usize,
         tasks: ServerTasks,
+        backpressure: Backpressure,
     ) -> (Self, JoinHandle<std::io::Result<()>>, watch::Receiver<bool>) {
+        let connection_quota = backpressure.quota.connection_state();
         let (tx, mut rx) = channel(channel_size);
         let (close, closed) = watch::channel(false);
         let writer_tasks = tasks.clone();
@@ -146,18 +180,20 @@ impl LynnUser {
                     continue;
                 };
                 if write_timeout_secs > 0 {
+                    let guard = response.quota;
                     write_slice(
                         &mut write_half,
-                        &response,
+                        &response.bytes,
                         1,
                         write_timeout_secs,
                         &writer_tasks,
                     )
                     .await?;
+                    drop(guard);
                 } else {
                     write_coalesced(
                         &mut write_half,
-                        &response,
+                        response,
                         &mut rx,
                         &mut batch,
                         &writer_tasks,
@@ -178,6 +214,8 @@ impl LynnUser {
                 sender: tx,
                 close,
                 tasks,
+                backpressure,
+                connection_quota,
             },
             main_join_handle,
             closed,
@@ -193,20 +231,42 @@ impl LynnUser {
         self.sender.clone()
     }
 
+    pub(crate) fn response_target(&self) -> ResponseTarget {
+        ResponseTarget {
+            sender: self.sender.clone(),
+            conn: self.connection_quota.clone(),
+            quota: self.backpressure.quota.clone(),
+            close: self.close.clone(),
+            last_active: self.last_communicate_time.clone(),
+            tasks: self.tasks.clone(),
+        }
+    }
+
+    pub(crate) fn backpressure(&self) -> &Backpressure {
+        &self.backpressure
+    }
+
+    pub(crate) fn connection_quota(&self) -> Arc<ConnectionQuota> {
+        self.connection_quota.clone()
+    }
+
+    pub(crate) fn close_sender(&self) -> watch::Sender<bool> {
+        self.close.clone()
+    }
+
+    pub(crate) fn last_active(&self) -> LastActive {
+        self.last_communicate_time.clone()
+    }
+
     #[inline(always)]
     pub(crate) fn send_response(
         &self,
         response: &Bytes,
     ) -> impl Future<Output = ()> + Send + use<> {
-        let sender = self.sender.clone();
+        let target = self.response_target();
         let response = response.clone();
-        let tasks = self.tasks.clone();
         async move {
-            if let Err(e) = sender.send(LynnUserSignal::SendResponse(response)).await {
-                METRICS.messages.dropped_total.inc();
-                error!("Send response error:{}", e);
-                tasks.record_failure();
-            }
+            let _ = target.enqueue_legacy(response).await;
         }
     }
 
@@ -314,7 +374,14 @@ mod tests {
             operation,
             written: written.clone(),
         };
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 1, 64, tasks);
+        let (user, writer, _) = LynnUser::new(
+            Box::new(transport),
+            new_last_active(),
+            1,
+            64,
+            tasks,
+            crate::application::server::backpressure::test_backpressure(),
+        );
         user.send_response(&Bytes::from(vec![1; response_len]))
             .await;
         if matches!(operation, BlockedOperation::Shutdown) {
@@ -355,7 +422,14 @@ mod tests {
     async fn zero_write_timeout_preserves_backpressured_response() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks);
+        let (user, writer, _) = LynnUser::new(
+            Box::new(transport),
+            new_last_active(),
+            0,
+            64,
+            tasks,
+            crate::application::server::backpressure::test_backpressure(),
+        );
         user.send_response(&Bytes::from_static(b"response")).await;
         user.shutdown().await;
         sleep(Duration::from_millis(1300)).await;
@@ -373,7 +447,14 @@ mod tests {
     async fn shutdown_seals_and_drains_messages_already_queued_after_the_marker() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(64);
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks);
+        let (user, writer, _) = LynnUser::new(
+            Box::new(transport),
+            new_last_active(),
+            0,
+            64,
+            tasks,
+            crate::application::server::backpressure::test_backpressure(),
+        );
         user.shutdown().await;
         user.send_response(&Bytes::from_static(b"accepted-before-seal"))
             .await;
@@ -391,7 +472,14 @@ mod tests {
     async fn response_channel_uses_configured_capacity() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, _peer) = tokio::io::duplex(64);
-        let (user, writer, _) = LynnUser::new(Box::new(transport), new_last_active(), 0, 3, tasks);
+        let (user, writer, _) = LynnUser::new(
+            Box::new(transport),
+            new_last_active(),
+            0,
+            3,
+            tasks,
+            crate::application::server::backpressure::test_backpressure(),
+        );
         assert_eq!(user.response_sender().max_capacity(), 3);
         drop(user);
         let _ = writer.await;

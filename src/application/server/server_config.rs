@@ -1,7 +1,10 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 
+use crate::application::server::backpressure::BackpressurePolicy;
 use crate::const_config::*;
 use crate::{LynnError, Result};
+
+static DEFAULT_BACKPRESSURE_POLICY: BackpressurePolicy = BackpressurePolicy::Wait;
 
 /// Configuration for the Lynn server.
 #[cfg(feature = "server")]
@@ -25,6 +28,11 @@ pub struct LynnServerConfig<'a> {
     pub(crate) send_buffer_size: &'a usize,
     pub(crate) max_receive_bytes_size: &'a usize,
     pub(crate) server_system_channel_size: &'a usize,
+    pub(crate) backpressure_policy: &'a BackpressurePolicy,
+    pub(crate) backpressure_timeout_secs: &'a u64,
+    pub(crate) server_single_response_base_bytes: &'a usize,
+    pub(crate) server_single_response_max_bytes: &'a usize,
+    pub(crate) server_global_response_bytes: &'a usize,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<crate::infrastructure::tls::tls_config::TlsServerConfig>,
     #[cfg(feature = "kcp")]
@@ -55,6 +63,11 @@ impl<'a> LynnServerConfig<'a> {
             send_buffer_size: &DEFAULT_SEND_BUFFER_SIZE,
             max_receive_bytes_size: &DEFAULT_MAX_RECEIVE_BYTES_SIZE,
             server_system_channel_size: &DEFAULT_SYSTEM_CHANNEL_SIZE,
+            backpressure_policy: &DEFAULT_BACKPRESSURE_POLICY,
+            backpressure_timeout_secs: &DEFAULT_BACKPRESSURE_TIMEOUT_SECS,
+            server_single_response_base_bytes: &DEFAULT_SINGLE_RESPONSE_BASE_BYTES,
+            server_single_response_max_bytes: &DEFAULT_SINGLE_RESPONSE_MAX_BYTES,
+            server_global_response_bytes: &DEFAULT_GLOBAL_RESPONSE_BYTES,
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "kcp")]
@@ -115,6 +128,16 @@ server_setters!(
     fn with_max_receive_bytes_size(max_receive_bytes_size: &'a usize),
     /// Sets the per-connection response channel capacity; zero is rejected by `LynnServer::start()`.
     fn with_server_system_channel_size(server_system_channel_size: &'a usize),
+    /// Sets how full permits and queues are handled; defaults to `Wait`.
+    fn with_backpressure_policy(backpressure_policy: &'a BackpressurePolicy),
+    /// Sets the backpressure wait timeout in seconds; zero waits without a timeout.
+    fn with_backpressure_timeout_secs(backpressure_timeout_secs: &'a u64),
+    /// Sets the per-connection response byte baseline.
+    fn with_server_single_response_base_bytes(server_single_response_base_bytes: &'a usize),
+    /// Sets the per-connection response byte hard limit when borrowing global capacity.
+    fn with_server_single_response_max_bytes(server_single_response_max_bytes: &'a usize),
+    /// Sets the global response byte budget per server instance.
+    fn with_server_global_response_bytes(server_global_response_bytes: &'a usize),
 );
 
 impl<'a> LynnServerConfigBuilder<'a> {
@@ -206,6 +229,11 @@ mod tests {
     static SEND_BUF: usize = 21;
     static MAX_RECEIVE: usize = 22;
     static SYSTEM_CHANNEL: usize = 23;
+    static BP_POLICY: BackpressurePolicy = BackpressurePolicy::Drop;
+    static BP_TIMEOUT: u64 = 31;
+    static BASE_BYTES: usize = 1024;
+    static MAX_BYTES: usize = 4096;
+    static GLOBAL_BYTES: usize = 1 << 20;
 
     #[test]
     fn builder_sets_every_field() {
@@ -230,6 +258,11 @@ mod tests {
             .with_send_buffer_size(&SEND_BUF)
             .with_max_receive_bytes_size(&MAX_RECEIVE)
             .with_server_system_channel_size(&SYSTEM_CHANNEL)
+            .with_backpressure_policy(&BP_POLICY)
+            .with_backpressure_timeout_secs(&BP_TIMEOUT)
+            .with_server_single_response_base_bytes(&BASE_BYTES)
+            .with_server_single_response_max_bytes(&MAX_BYTES)
+            .with_server_global_response_bytes(&GLOBAL_BYTES)
             .build();
 
         assert_eq!(cfg.server_addr.to_string(), "127.0.0.1:9999");
@@ -251,6 +284,21 @@ mod tests {
         assert_eq!(cfg.send_buffer_size, &SEND_BUF);
         assert_eq!(cfg.max_receive_bytes_size, &MAX_RECEIVE);
         assert_eq!(cfg.server_system_channel_size, &SYSTEM_CHANNEL);
+        assert_eq!(cfg.backpressure_policy, &BP_POLICY);
+        assert_eq!(cfg.backpressure_timeout_secs, &BP_TIMEOUT);
+        assert_eq!(cfg.server_single_response_base_bytes, &BASE_BYTES);
+        assert_eq!(cfg.server_single_response_max_bytes, &MAX_BYTES);
+        assert_eq!(cfg.server_global_response_bytes, &GLOBAL_BYTES);
+    }
+
+    #[test]
+    fn defaults_use_wait_policy_and_documented_response_limits() {
+        let cfg = LynnServerConfigBuilder::new().build();
+        assert_eq!(cfg.backpressure_policy, &BackpressurePolicy::Wait);
+        assert_eq!(cfg.backpressure_timeout_secs, &30);
+        assert_eq!(cfg.server_single_response_base_bytes, &(1024 * 1024));
+        assert_eq!(cfg.server_single_response_max_bytes, &(4 * 1024 * 1024));
+        assert_eq!(cfg.server_global_response_bytes, &(256 * 1024 * 1024));
     }
 
     #[test]

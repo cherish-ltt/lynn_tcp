@@ -12,9 +12,17 @@
 Handler 注册并返回后，后台调用 `try_send(method_id, Bytes)`。`Enqueued` 仅表示向原会话有界
 队列非等待入队，`Full` 和 `Closed` 明确拒绝；没有重试、离线存储或交付保证。并发关闭可能
 丢弃已入队消息。服务端排空边界后的推送返回 `Closed`，边界前已入队消息仍参与排空。
+`try_send` 与普通响应共用每连接响应字节配额；字节配额不足时返回 `Full`。
+
+新增 `send_wait(method_id, payload, timeout)`：最多等待 `timeout` 获取响应队列槽位与响应字节配额，
+成功返回 `Enqueued`；等待超时或全局预算不足返回 `Full`，会话正在排空、已关闭或响应通道关闭返回
+`Closed`。等待超时只丢弃本次推送，不会断开原会话；等待期间刷新连接活跃时间。其入队仍不保证
+交付，不改变 `try_send` 的非等待语义，并同样受排空准入边界约束。
+
 长度先校验：空 payload 合法，超过 10 MiB 减 5 字节返回 `LynnError::Protocol`，
 不关闭健康连接。复用实例帧标记及 TCP/TLS/KCP/KCP+TLS/Spate/Spate+TLS 共用 writer，发送指标在完整写入传输层缓冲并完成缓冲刷出后增加（不等待传输层 ACK），
-队列拒绝计入 dropped；普通 Handler 响应仍等待背压。主动发送不经过入站中间件，应用必须先
+队列拒绝、字节配额不足与等待超时计入 dropped；普通 Handler 响应在默认 `Wait` 策略下等待背压，
+详见 [特性与配置](configuration.md)。主动发送不经过入站中间件，应用必须先
 完成授权再授予或保存私人推送能力。
 
 `observer()` 可单独授予观察权限，提供 `id()`、`is_closed()` 与 `closed().await`。终态保留，

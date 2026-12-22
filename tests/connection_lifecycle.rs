@@ -105,6 +105,7 @@ async fn start(
             .with_server_single_process_permit(permits)
             .with_server_check_heart_interval(&1)
             .with_server_check_heart_timeout_time(heart)
+            .with_backpressure_timeout_secs(&1)
             .build(),
     )
     .await
@@ -153,8 +154,10 @@ async fn processing_permit_covers_queued_and_running_work() {
     sleep(Duration::from_millis(200)).await;
     assert_eq!(work.started.load(Ordering::SeqCst), 1);
     assert_eq!(work.peak.load(Ordering::SeqCst), 1);
-    work.gate.add_permits(1);
-    assert_eq!(receive(&mut socket).await, b"ok");
+    work.gate.add_permits(8);
+    for _ in 0..8 {
+        assert_eq!(receive(&mut socket).await, b"ok");
+    }
     socket.write_all(&frame(1)).await.unwrap();
     assert_eq!(receive(&mut socket).await, b"ok");
 }
@@ -171,7 +174,7 @@ async fn write_half_close_drains_already_received_response() {
     assert_eq!(receive(&mut socket).await, b"ok");
     let mut byte = [0];
     assert_eq!(
-        timeout(Duration::from_secs(1), socket.read(&mut byte))
+        timeout(Duration::from_secs(3), socket.read(&mut byte))
             .await
             .unwrap()
             .unwrap(),
@@ -230,7 +233,7 @@ async fn zero_processing_permits_still_reject_requests_and_close_on_eof() {
     socket.shutdown().await.unwrap();
     let mut byte = [0];
     assert_eq!(
-        timeout(Duration::from_secs(1), socket.read(&mut byte))
+        timeout(Duration::from_secs(3), socket.read(&mut byte))
             .await
             .unwrap()
             .unwrap(),

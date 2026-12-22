@@ -39,6 +39,20 @@ pub struct MessageMetrics {
     pub size_bytes: Histogram,
     /// Message processing duration histogram
     pub processing_duration_seconds: Histogram,
+    /// Total number of backpressure wait events
+    pub backpressure_wait_total: Counter,
+    /// Total number of connections disconnected after a backpressure timeout
+    pub backpressure_timeout_disconnect_total: Counter,
+    /// Total number of responses dropped after a global budget timeout
+    pub backpressure_timeout_drop_total: Counter,
+    /// Per-connection response queue byte watermark histogram
+    pub response_queue_bytes: Histogram,
+    /// Per-connection response queue frame count watermark histogram
+    pub response_queue_len: Histogram,
+    /// Backpressure wait duration histogram in seconds
+    pub backpressure_wait_seconds: Histogram,
+    /// Global response byte budget usage histogram
+    pub global_response_bytes: Histogram,
 }
 
 /// Network traffic metrics
@@ -119,6 +133,38 @@ lazy_static! {
                 "lynn_message_processing_duration_seconds",
                 "Message processing duration in seconds",
                 vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0, 5.0]
+            ),
+            backpressure_wait_total: counter!(
+                "lynn_backpressure_wait_total",
+                "Total number of backpressure wait events"
+            ),
+            backpressure_timeout_disconnect_total: counter!(
+                "lynn_backpressure_timeout_disconnect_total",
+                "Total number of connections disconnected after a backpressure timeout"
+            ),
+            backpressure_timeout_drop_total: counter!(
+                "lynn_backpressure_timeout_drop_total",
+                "Total number of responses dropped after a global budget timeout"
+            ),
+            response_queue_bytes: hist!(
+                "lynn_response_queue_bytes",
+                "Per-connection response queue bytes watermark",
+                vec![0.0, 65536.0, 262144.0, 1048576.0, 4194304.0, 16777216.0]
+            ),
+            response_queue_len: hist!(
+                "lynn_response_queue_len",
+                "Per-connection response queue frame count watermark",
+                vec![0.0, 16.0, 64.0, 256.0, 1024.0, 4096.0]
+            ),
+            backpressure_wait_seconds: hist!(
+                "lynn_backpressure_wait_seconds",
+                "Backpressure wait duration in seconds",
+                vec![0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 30.0]
+            ),
+            global_response_bytes: hist!(
+                "lynn_global_response_bytes",
+                "Global response byte budget usage",
+                vec![0.0, 1048576.0, 4194304.0, 16777216.0, 67108864.0, 268435456.0]
             ),
         },
         network: NetworkMetrics {

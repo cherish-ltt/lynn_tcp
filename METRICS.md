@@ -93,6 +93,18 @@ sudo systemctl start grafana-server
 | `lynn_message_size_bytes` | Histogram | 消息大小分布 |
 | `lynn_message_processing_duration_seconds` | Histogram | 消息处理时间 |
 
+#### 背压与响应预算指标
+
+| 指标 | 类型 | 描述 |
+|------|------|------|
+| `lynn_backpressure_wait_total` | Counter | 进入背压等待的次数（处理许可、响应字节配额或响应队列槽位不足） |
+| `lynn_backpressure_timeout_disconnect_total` | Counter | 因处理许可或单连接响应上限等待超时而断开的连接数 |
+| `lynn_backpressure_timeout_drop_total` | Counter | 因全局响应预算满或推送/广播等待超时而丢弃的响应数 |
+| `lynn_backpressure_wait_seconds` | Histogram | 背压等待时长（秒） |
+| `lynn_response_queue_bytes` | Histogram | 每连接响应队列字节水位采样（含等待入队槽位前的字节预留） |
+| `lynn_response_queue_len` | Histogram | 每连接响应队列帧数水位采样 |
+| `lynn_global_response_bytes` | Histogram | 服务端实例全局响应字节预算占用采样 |
+
 #### 网络指标
 
 | 指标 | 类型 | 描述 |
@@ -129,7 +141,8 @@ v2.4.0 起，启用 `server`（已包含 `metrics`）即自动接入真实传输
 - `connections.total/active` 在 TCP accept、KCP 首个会话握手包校验后，或 Spate endpoint 接受连接并取得准入许可后立即增加（Spate 在 HELLO 握手完成前计数），包含等待准入、握手和分派的连接；配额所有权释放时 `active` 恰好减一、`closed_total` 恰好加一。准入拒绝、握手失败/超时及初始化阶段取消计入 `failed_total`；已建立会话的后续 I/O 错误不计为初始化失败。
 - `messages.received_total` 在完整有界帧解析成功时增加，包含心跳、未知路由/构造类型；`size_bytes` 记录完整帧大小（含 10 字节头及 2 字节尾）。错误帧计入 `invalid_total`，不计入接收帧数；未完成帧 EOF 不算已解析错误帧。
 - `messages.sent_total` 在每条目标响应完整写入传输层缓冲并完成缓冲刷出后增加；不再逐帧等待传输层 ACK（KCP/Spate 的发送窗口与重传由传输层处理），不代表对端确认或业务处理成功。广播按实际目标分别计数。
-- `messages.dropped_total` 记录可观测到的处理许可拒绝、未知路由/构造类型、目标缺失、入队失败、响应写入失败或中间件未处理错误；后者仅在链根部计一次。它不是所有丢弃帧的穷尽计数：owner 强制取消时尚在队列中的响应不逐项排空统计。
+- `messages.dropped_total` 记录可观测到的处理许可拒绝、未知路由/构造类型、目标缺失、入队失败、响应写入失败或中间件未处理错误；后者仅在链根部计一次。背压等待超时、全局响应字节预算满丢弃响应、广播/推送等待超时同样计入，并分别由 `backpressure_timeout_disconnect_total` 与 `backpressure_timeout_drop_total` 区分结果。它不是所有丢弃帧的穷尽计数：owner 强制取消时尚在队列中的响应不逐项排空统计。
+- 背压指标仅在真实等待或超时发生时增加：容量立即可用不增加 `backpressure_wait_total`；`backpressure_wait_seconds` 在等待成功或超时时记录本次等待时长（不含立即可用的快路径）；`backpressure_timeout_disconnect_total` 仅覆盖默认 `Wait` 策略下处理许可、单连接响应队列或单连接字节上限等待超时导致的服务端响应断线；全局预算满超时以及 `broadcast_wait`/`SessionHandle::send_wait` 超时只丢当前响应，计入 `backpressure_timeout_drop_total`，不会断开连接。`response_queue_bytes`/`response_queue_len` 在响应字节预留与写出释放时采样，`global_response_bytes` 在全局响应字节占用与释放时采样，均为每服务端进程内的无标签直方图，不按连接地址或 IP 打标签。动态借用阈值（全局占用低于 75% 时单连接可借用至硬顶）与单帧特例见 [特性与配置](docs/configuration.md)。
 - `processing_duration_seconds` 仅记录终端 Handler 与参数解析，不含中间件前后置、等待 worker、响应入队与网络发送；中间件短路不产生样本，Handler panic 或取消也通过计时器释放记录截至终止时的耗时。
 - `network.bytes_*` 在成功的传输读写返回时累计真实字节数，包含帧头尾、错误输入和部分写入；Pending、EOF、失败及取消不会把请求写入长度误计为成功长度。TLS（含 Spate+TLS）计量的是解密后/加密前框架字节；明文 KCP 与明文 Spate 计量适配字节流读写。消息 sent 在写入传输层缓冲并完成缓冲刷出后计数，不等待传输层 ACK。不包含握手、KCP/Spate 会话封装与 ACK/重传、Spate DPLPMTUD 探测、TLS 记录开销或 IP/TCP/UDP 头。
 - `tcp_retransmits_total`、`tcp_errors_total`、系统内存/线程/队列指标未自动采集，需调用方通过独立采集器赋值；不能用默认零值判断 OS 或进程健康。本文中的额外错误/限流指标名称是自定义采集约定，框架不会自动注册它们。

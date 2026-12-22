@@ -16,6 +16,8 @@
    不保证处理。客户端应通过业务协议协调停发。
 3. 全实例已接受的 Handler 及中间件链完成，包含最终响应入队，然后各连接排空写队列并关闭。
    这一步使用全实例计数，允许连接 A 的 Handler 完成发往连接 B 的响应；空闲 B 不会先关闭。
+   默认 `BackpressurePolicy::Wait` 下，响应入队前的处理许可、响应队列与响应字节等待同样计入
+   全实例屏障并受同一总期限约束；若背压超时长于排空总期限，到期转入强制取消并返回 `TimedOut`。
 4. TCP 完成写入及 shutdown；TLS 完成 flush 和 `close_notify`；KCP 保留已有会话的 UDP 分派、
    DATA/ACK/EOF 和重传，直到本地输出与 EOF 获得传输 ACK；监听器在传输两半及 driver 实际
    释放前继续存活。KCP+TLS 先发送 `close_notify` 再等待有序 KCP EOF 确认，待决认证在
@@ -53,6 +55,10 @@ Tokio 仅支持协作式取消。期限到达会立即发起取消，等待任�
 `start()`、Drop、取消 `start()` 或取消 `start_with_shutdown()` future 保留立即取消语义，
 这些路径不承诺排空。后台广播和定向推送的入队结果也不保证交付；排空边界后调用广播明确返回
 错误，合法长度的 `SessionHandle::try_send` 返回 `Closed`，两者都不能越过停止准入边界。
+`broadcast_wait` 在边界后同样返回错误，`SessionHandle::send_wait` 返回 `Closed`；边界前已接受的
+等待计入排空等待并受同一总期限约束，期限到达时服务端强制取消并返回 `TimedOut`，超时只丢弃响应
+而不会另行断开连接。排空期间因全局响应预算满而超时的响应也只丢弃当前响应，连接保留并由排空
+流程继续关闭。
 
 ## 示例与验证
 

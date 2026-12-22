@@ -199,6 +199,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         64,
         tasks.clone(),
         (9177, 7719),
+        crate::application::server::backpressure::test_backpressure(),
     )
     .await
     .unwrap();
@@ -219,13 +220,13 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         7719,
         Arc::new(LynnRouter::new()),
         Arc::new(Semaphore::new(1)),
-        self_tx,
         identity,
         Arc::new(StateRegistry::new()),
         session,
         1,
         0,
         16384,
+        crate::application::server::backpressure::test_backpressure(),
     ));
     timeout(Duration::from_secs(3), destroying)
         .await

@@ -1,0 +1,664 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use tokio::{
+    sync::{Notify, mpsc::error::TrySendError, watch},
+    time::Instant,
+};
+use tracing::{error, warn};
+
+use crate::{
+    application::server::server_tasks::ServerTasks,
+    domain::model::lynn_user::{LastActive, LynnUserSignal, ResponseFrame, now_millis},
+    infrastructure::metrics::metrics::METRICS,
+};
+
+/// How the server handles full processing permits and response queues.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackpressurePolicy {
+    /// Wait for capacity and apply the configured backpressure timeout.
+    #[default]
+    Wait,
+    /// Legacy behaviour: drop immediately when capacity is full.
+    Drop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuotaError {
+    GlobalFull,
+    ConnectionFull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TryEnqueueError {
+    Full,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeoutAction {
+    Disconnect,
+    Drop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnqueueOutcome {
+    Enqueued,
+    Dropped,
+    TimedOutDrop,
+    TimedOutDisconnect,
+    Closed,
+}
+
+/// Shared response-byte budget for one server instance.
+pub(crate) struct ResponseQuota {
+    base_limit: usize,
+    hard_limit: usize,
+    global_limit: usize,
+    global_used: Mutex<usize>,
+    notify: Notify,
+}
+
+impl ResponseQuota {
+    pub(crate) fn new(base_limit: usize, hard_limit: usize, global_limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            base_limit,
+            hard_limit,
+            global_limit,
+            global_used: Mutex::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    pub(crate) fn connection_state(self: &Arc<Self>) -> Arc<ConnectionQuota> {
+        Arc::new(ConnectionQuota {
+            quota: self.clone(),
+            used: AtomicUsize::new(0),
+            frames: AtomicUsize::new(0),
+        })
+    }
+
+    fn threshold(&self) -> usize {
+        self.global_limit / 4 * 3
+    }
+
+    fn lock_used(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.global_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn try_reserve(
+        self: &Arc<Self>,
+        conn: &Arc<ConnectionQuota>,
+        bytes: usize,
+    ) -> Result<ResponseByteGuard, QuotaError> {
+        let mut used = self.lock_used();
+        let Some(next_global) = used.checked_add(bytes) else {
+            return Err(QuotaError::GlobalFull);
+        };
+        if next_global > self.global_limit {
+            return Err(QuotaError::GlobalFull);
+        }
+        let allowed = if *used < self.threshold() {
+            self.hard_limit
+        } else {
+            self.base_limit
+        };
+        let conn_used = conn.used.load(Ordering::Acquire);
+        let single_frame = conn_used == 0 && bytes > allowed;
+        let Some(next_conn) = conn_used.checked_add(bytes) else {
+            return Err(QuotaError::ConnectionFull);
+        };
+        if !single_frame && next_conn > allowed {
+            return Err(QuotaError::ConnectionFull);
+        }
+        *used = next_global;
+        conn.used.store(next_conn, Ordering::Release);
+        let frames = conn.frames.fetch_add(1, Ordering::AcqRel) + 1;
+        METRICS
+            .messages
+            .global_response_bytes
+            .observe(next_global as f64);
+        METRICS
+            .messages
+            .response_queue_bytes
+            .observe(next_conn as f64);
+        METRICS.messages.response_queue_len.observe(frames as f64);
+        Ok(ResponseByteGuard {
+            conn: conn.clone(),
+            bytes,
+        })
+    }
+
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        conn: &Arc<ConnectionQuota>,
+        bytes: usize,
+        timeout: Option<Duration>,
+        last_active: &LastActive,
+    ) -> Result<ResponseByteGuard, QuotaError> {
+        let initial = match self.try_reserve(conn, bytes) {
+            Ok(guard) => return Ok(guard),
+            Err(error) => error,
+        };
+        METRICS.messages.backpressure_wait_total.inc();
+        let started = Instant::now();
+        let deadline = timeout.map(|duration| started + duration);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_error = initial;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_reserve(conn, bytes) {
+                Ok(guard) => {
+                    METRICS
+                        .messages
+                        .backpressure_wait_seconds
+                        .observe(started.elapsed().as_secs_f64());
+                    return Ok(guard);
+                },
+                Err(error) => last_error = error,
+            }
+            let deadline_future = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(deadline_future);
+            tokio::select! {
+                _ = &mut notified => {},
+                _ = tick.tick() => {
+                    last_active.store(now_millis(), Ordering::Relaxed);
+                },
+                _ = &mut deadline_future => {
+                    METRICS
+                        .messages
+                        .backpressure_wait_seconds
+                        .observe(started.elapsed().as_secs_f64());
+                    return Err(last_error);
+                },
+            }
+        }
+    }
+}
+
+pub(crate) struct ConnectionQuota {
+    quota: Arc<ResponseQuota>,
+    used: AtomicUsize,
+    frames: AtomicUsize,
+}
+
+pub(crate) struct ResponseByteGuard {
+    conn: Arc<ConnectionQuota>,
+    bytes: usize,
+}
+
+impl Drop for ResponseByteGuard {
+    fn drop(&mut self) {
+        let quota = &self.conn.quota;
+        let mut used = quota.lock_used();
+        *used = used.saturating_sub(self.bytes);
+        let previous = self.conn.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        let remaining = previous.saturating_sub(self.bytes);
+        let frames = self
+            .conn
+            .frames
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        METRICS.messages.global_response_bytes.observe(*used as f64);
+        METRICS
+            .messages
+            .response_queue_bytes
+            .observe(remaining as f64);
+        METRICS.messages.response_queue_len.observe(frames as f64);
+        quota.notify.notify_waiters();
+    }
+}
+
+/// Cloneable handle used to enqueue a response for one connection.
+#[derive(Clone)]
+pub(crate) struct ResponseTarget {
+    pub(crate) sender: tokio::sync::mpsc::Sender<LynnUserSignal>,
+    pub(crate) conn: Arc<ConnectionQuota>,
+    pub(crate) quota: Arc<ResponseQuota>,
+    pub(crate) close: watch::Sender<bool>,
+    pub(crate) last_active: LastActive,
+    pub(crate) tasks: ServerTasks,
+}
+
+fn remaining(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
+impl ResponseTarget {
+    pub(crate) fn try_enqueue(&self, bytes: Bytes) -> Result<(), TryEnqueueError> {
+        let guard = self
+            .quota
+            .try_reserve(&self.conn, bytes.len())
+            .map_err(|_| TryEnqueueError::Full)?;
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
+                    bytes,
+                    Some(guard),
+                )));
+                Ok(())
+            },
+            Err(TrySendError::Full(())) => Err(TryEnqueueError::Full),
+            Err(TrySendError::Closed(())) => Err(TryEnqueueError::Closed),
+        }
+    }
+
+    pub(crate) async fn enqueue(
+        &self,
+        bytes: Bytes,
+        backpressure: &Backpressure,
+    ) -> EnqueueOutcome {
+        match backpressure.policy {
+            BackpressurePolicy::Wait => {
+                self.enqueue_wait(bytes, backpressure.timeout, TimeoutAction::Disconnect)
+                    .await
+            },
+            BackpressurePolicy::Drop => self.enqueue_legacy(bytes).await,
+        }
+    }
+
+    pub(crate) async fn enqueue_wait(
+        &self,
+        bytes: Bytes,
+        timeout: Option<Duration>,
+        timeout_action: TimeoutAction,
+    ) -> EnqueueOutcome {
+        let deadline = timeout.map(|duration| Instant::now() + duration);
+        let guard = match self
+            .quota
+            .acquire(
+                &self.conn,
+                bytes.len(),
+                remaining(deadline),
+                &self.last_active,
+            )
+            .await
+        {
+            Ok(guard) => guard,
+            Err(QuotaError::GlobalFull) => {
+                METRICS.messages.dropped_total.inc();
+                METRICS.messages.backpressure_timeout_drop_total.inc();
+                warn!("Global response byte budget is full; dropping one response");
+                return EnqueueOutcome::TimedOutDrop;
+            },
+            Err(QuotaError::ConnectionFull) => {
+                METRICS.messages.dropped_total.inc();
+                match timeout_action {
+                    TimeoutAction::Disconnect => {
+                        METRICS.messages.backpressure_timeout_disconnect_total.inc();
+                        warn!("Response queue limit timed out; disconnecting slow connection");
+                        self.close.send_replace(true);
+                        self.tasks.record_failure();
+                        return EnqueueOutcome::TimedOutDisconnect;
+                    },
+                    TimeoutAction::Drop => {
+                        METRICS.messages.backpressure_timeout_drop_total.inc();
+                        warn!("Response queue limit timed out; dropping one response");
+                        return EnqueueOutcome::TimedOutDrop;
+                    },
+                }
+            },
+        };
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
+                    bytes,
+                    Some(guard),
+                )));
+                return EnqueueOutcome::Enqueued;
+            },
+            Err(TrySendError::Closed(())) => {
+                METRICS.messages.dropped_total.inc();
+                error!("Send response error: response channel closed");
+                self.tasks.record_failure();
+                return EnqueueOutcome::Closed;
+            },
+            Err(TrySendError::Full(())) => {},
+        }
+        METRICS.messages.backpressure_wait_total.inc();
+        let wait_started = Instant::now();
+        let reserve = self.sender.reserve();
+        tokio::pin!(reserve);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let deadline_future = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(deadline_future);
+        loop {
+            tokio::select! {
+                result = &mut reserve => {
+                    METRICS
+                        .messages
+                        .backpressure_wait_seconds
+                        .observe(wait_started.elapsed().as_secs_f64());
+                    return match result {
+                        Ok(permit) => {
+                            permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
+                                bytes,
+                                Some(guard),
+                            )));
+                            EnqueueOutcome::Enqueued
+                        },
+                        Err(_) => {
+                            METRICS.messages.dropped_total.inc();
+                            error!("Send response error: response channel closed");
+                            self.tasks.record_failure();
+                            EnqueueOutcome::Closed
+                        },
+                    };
+                },
+                _ = tick.tick() => {
+                    self.last_active.store(now_millis(), Ordering::Relaxed);
+                },
+                _ = &mut deadline_future => {
+                    METRICS
+                        .messages
+                        .backpressure_wait_seconds
+                        .observe(wait_started.elapsed().as_secs_f64());
+                    METRICS.messages.dropped_total.inc();
+                    match timeout_action {
+                        TimeoutAction::Disconnect => {
+                            METRICS.messages.backpressure_timeout_disconnect_total.inc();
+                            warn!("Response queue timed out; disconnecting slow connection");
+                            self.close.send_replace(true);
+                            self.tasks.record_failure();
+                            return EnqueueOutcome::TimedOutDisconnect;
+                        },
+                        TimeoutAction::Drop => {
+                            METRICS.messages.backpressure_timeout_drop_total.inc();
+                            warn!("Response queue timed out; dropping one response");
+                            return EnqueueOutcome::TimedOutDrop;
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    pub(crate) async fn enqueue_legacy(&self, bytes: Bytes) -> EnqueueOutcome {
+        let guard = match self.quota.try_reserve(&self.conn, bytes.len()) {
+            Ok(guard) => guard,
+            Err(_) => {
+                METRICS.messages.dropped_total.inc();
+                warn!("Response byte quota is full; dropping response");
+                return EnqueueOutcome::Dropped;
+            },
+        };
+        match self
+            .sender
+            .send(LynnUserSignal::SendResponse(ResponseFrame::new(
+                bytes,
+                Some(guard),
+            )))
+            .await
+        {
+            Ok(()) => EnqueueOutcome::Enqueued,
+            Err(error) => {
+                METRICS.messages.dropped_total.inc();
+                error!("Send response error:{}", error);
+                self.tasks.record_failure();
+                EnqueueOutcome::Closed
+            },
+        }
+    }
+}
+
+/// Runtime backpressure settings shared by the server paths.
+#[derive(Clone)]
+pub(crate) struct Backpressure {
+    pub(crate) policy: BackpressurePolicy,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) quota: Arc<ResponseQuota>,
+}
+
+impl Backpressure {
+    pub(crate) fn new(
+        policy: BackpressurePolicy,
+        timeout_secs: u64,
+        base_limit: usize,
+        hard_limit: usize,
+        global_limit: usize,
+    ) -> Self {
+        Self {
+            policy,
+            timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs)),
+            quota: ResponseQuota::new(base_limit, hard_limit, global_limit),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_backpressure() -> Backpressure {
+    Backpressure::new(
+        BackpressurePolicy::Wait,
+        30,
+        1024 * 1024,
+        4 * 1024 * 1024,
+        256 * 1024 * 1024,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::model::lynn_user::new_last_active;
+    use tokio::{
+        sync::mpsc::channel,
+        time::{sleep, timeout},
+    };
+
+    fn make_target(
+        quota: &Arc<ResponseQuota>,
+        channel_size: usize,
+    ) -> (
+        ResponseTarget,
+        tokio::sync::mpsc::Receiver<LynnUserSignal>,
+        watch::Receiver<bool>,
+    ) {
+        let (sender, receiver) = channel(channel_size);
+        let (close, closed) = watch::channel(false);
+        let (_owner, tasks) = crate::application::server::server_tasks::ServerTasks::new();
+        (
+            ResponseTarget {
+                sender,
+                conn: quota.connection_state(),
+                quota: quota.clone(),
+                close,
+                last_active: new_last_active(),
+                tasks,
+            },
+            receiver,
+            closed,
+        )
+    }
+
+    #[tokio::test]
+    async fn quota_enforces_base_hard_borrow_and_single_frame_exception() {
+        let quota = ResponseQuota::new(100, 200, 1000);
+        let first = quota.connection_state();
+        let guard = quota.try_reserve(&first, 150).expect("within hard limit");
+        assert_eq!(
+            quota.try_reserve(&first, 100).err().unwrap(),
+            QuotaError::ConnectionFull
+        );
+        drop(guard);
+
+        // Borrowing stops once global usage reaches 75% (750 bytes).
+        let holders: Vec<_> = (0..3)
+            .map(|_| {
+                let conn = quota.connection_state();
+                (conn.clone(), quota.try_reserve(&conn, 200).expect("borrow"))
+            })
+            .collect();
+        assert!(holders.iter().map(|(_, guard)| guard.bytes).sum::<usize>() == 600);
+        let fourth = quota.connection_state();
+        let guard = quota.try_reserve(&fourth, 200).expect("below threshold");
+        let fifth = quota.connection_state();
+        let small = quota.try_reserve(&fifth, 1).expect("base limit fits");
+        assert_eq!(
+            quota.try_reserve(&fifth, 100).err().unwrap(),
+            QuotaError::ConnectionFull,
+            "above 75% only the base limit is allowed"
+        );
+        drop(small);
+        drop(guard);
+        drop(holders);
+
+        // An empty connection may admit one valid frame larger than the current limit.
+        let large = quota.connection_state();
+        let guard = quota
+            .try_reserve(&large, 900)
+            .expect("single frame exception");
+        assert_eq!(
+            quota.try_reserve(&large, 1).err().unwrap(),
+            QuotaError::ConnectionFull
+        );
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn global_full_times_out_dropping_response_without_closing_connection() {
+        let quota = ResponseQuota::new(100, 200, 250);
+        let holder = quota.connection_state();
+        let guard = quota
+            .try_reserve(&holder, 250)
+            .expect("fills global budget");
+        let (target, mut receiver, closed) = make_target(&quota, 4);
+        let before = METRICS.messages.backpressure_timeout_drop_total.get();
+        let outcome = target
+            .enqueue_wait(
+                Bytes::from_static(b"dropped"),
+                Some(Duration::from_millis(30)),
+                TimeoutAction::Disconnect,
+            )
+            .await;
+        assert_eq!(outcome, EnqueueOutcome::TimedOutDrop);
+        assert!(!*closed.borrow());
+        assert!(METRICS.messages.backpressure_timeout_drop_total.get() > before);
+        drop(guard);
+        let outcome = target
+            .enqueue_wait(
+                Bytes::from_static(b"ok"),
+                Some(Duration::from_secs(1)),
+                TimeoutAction::Disconnect,
+            )
+            .await;
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+        let frame = match receiver.recv().await {
+            Some(LynnUserSignal::SendResponse(frame)) => frame,
+            _ => panic!("expected response frame"),
+        };
+        assert_eq!(frame.bytes, b"ok"[..]);
+    }
+
+    #[tokio::test]
+    async fn connection_limit_timeout_disconnects_when_requested_and_keeps_connection_for_push() {
+        let quota = ResponseQuota::new(100, 200, 1000);
+        let (target, _receiver, closed) = make_target(&quota, 4);
+        let held = quota
+            .try_reserve(&target.conn, 200)
+            .expect("connection quota held");
+        let outcome = target
+            .enqueue_wait(
+                Bytes::from_static(b"x"),
+                Some(Duration::from_millis(20)),
+                TimeoutAction::Disconnect,
+            )
+            .await;
+        assert_eq!(outcome, EnqueueOutcome::TimedOutDisconnect);
+        assert!(*closed.borrow());
+        drop(held);
+
+        let (target, _receiver, closed) = make_target(&quota, 4);
+        let held = quota
+            .try_reserve(&target.conn, 200)
+            .expect("connection quota held");
+        let outcome = target
+            .enqueue_wait(
+                Bytes::from_static(b"x"),
+                Some(Duration::from_millis(20)),
+                TimeoutAction::Drop,
+            )
+            .await;
+        assert_eq!(outcome, EnqueueOutcome::TimedOutDrop);
+        assert!(!*closed.borrow());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn wait_succeeds_after_capacity_is_released() {
+        let quota = ResponseQuota::new(100, 200, 1000);
+        let (target, mut receiver, _closed) = make_target(&quota, 4);
+        let held = quota
+            .try_reserve(&target.conn, 195)
+            .expect("connection quota held");
+        let waiter = {
+            let target = target.clone();
+            tokio::spawn(async move {
+                target
+                    .enqueue_wait(
+                        Bytes::from_static(b"waited"),
+                        Some(Duration::from_secs(1)),
+                        TimeoutAction::Disconnect,
+                    )
+                    .await
+            })
+        };
+        sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        drop(held);
+        assert_eq!(
+            timeout(Duration::from_secs(1), waiter)
+                .await
+                .unwrap()
+                .unwrap(),
+            EnqueueOutcome::Enqueued
+        );
+        let frame = match receiver.recv().await {
+            Some(LynnUserSignal::SendResponse(frame)) => frame,
+            _ => panic!("expected response frame"),
+        };
+        assert_eq!(frame.bytes, b"waited"[..]);
+    }
+
+    #[tokio::test]
+    async fn try_enqueue_reports_full_until_frame_is_released() {
+        let quota = ResponseQuota::new(100, 100, 1000);
+        let (target, mut receiver, _closed) = make_target(&quota, 1);
+        target
+            .try_enqueue(Bytes::from_static(b"a"))
+            .expect("first frame");
+        assert_eq!(
+            target.try_enqueue(Bytes::from_static(b"b")),
+            Err(TryEnqueueError::Full)
+        );
+        let frame = match receiver.recv().await {
+            Some(LynnUserSignal::SendResponse(frame)) => frame,
+            _ => panic!("expected response frame"),
+        };
+        drop(frame);
+        target
+            .try_enqueue(Bytes::from_static(b"c"))
+            .expect("released");
+    }
+}

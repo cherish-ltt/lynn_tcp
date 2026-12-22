@@ -7,16 +7,18 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use tokio::{
-    sync::{
-        OwnedSemaphorePermit, Semaphore,
-        mpsc::{Sender, error::TrySendError},
-    },
-    time::interval,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc::Sender},
+    time::{Instant, interval},
 };
 use tracing::{error, info, warn};
 
-use crate::application::server::connection_session::ConnectionSession;
-use crate::application::server::server_tasks::{RequestWork, ServerTasks};
+use crate::application::server::{
+    backpressure::{
+        Backpressure, BackpressurePolicy, EnqueueOutcome, ResponseTarget, TryEnqueueError,
+    },
+    connection_session::ConnectionSession,
+    server_tasks::{RequestWork, ServerTasks},
+};
 use crate::domain::handler::handler_system::{ClientsContext, HandlerContext, ParamContext};
 use crate::domain::handler::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
@@ -88,6 +90,7 @@ pub(crate) async fn check_handler_result(
     message_header_mark: u16,
     message_tail_mark: u16,
     tasks: &ServerTasks,
+    backpressure: &Backpressure,
 ) {
     if !handler_result.get_is_send() {
         return;
@@ -101,7 +104,7 @@ pub(crate) async fn check_handler_result(
     let Some(addrs) = handler_result.addrs_slice() else {
         return;
     };
-    if let Some(delay_socket) = send_response(&response, addrs, &clients).await {
+    if let Some(delay_socket) = send_response(&response, addrs, &clients, backpressure).await {
         tasks.record_failure();
         for addr in delay_socket {
             warn!(
@@ -116,11 +119,13 @@ async fn send_response(
     response: &Bytes,
     addrs: &[SocketAddr],
     clients: &ClientsStructType,
+    backpressure: &Backpressure,
 ) -> Option<Vec<SocketAddr>> {
     let mut delay_socket: Option<Vec<SocketAddr>> = None;
     for socket_addr in addrs {
-        if let Some(user) = clients.get(socket_addr) {
-            user.send_response(response).await;
+        let target = clients.get(socket_addr).map(|user| user.response_target());
+        if let Some(target) = target {
+            let _ = target.enqueue(response.clone(), backpressure).await;
         } else {
             METRICS.messages.dropped_total.inc();
             delay_socket.get_or_insert_with(Vec::new).push(*socket_addr);
@@ -130,16 +135,20 @@ async fn send_response(
 }
 
 #[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helpers mirror the dispatch context"
+)]
 fn deliver_inline_result(
     mut result: HandlerResult,
     self_addr: SocketAddr,
-    self_tx: &Sender<LynnUserSignal>,
+    self_target: &ResponseTarget,
     clients: &ClientsStructType,
     message_header_mark: u16,
     message_tail_mark: u16,
     tasks: &ServerTasks,
     encode_buf: &mut BytesMut,
-) -> Option<(Vec<Sender<LynnUserSignal>>, Bytes)> {
+) -> Option<(Vec<ResponseTarget>, Bytes)> {
     if !result.get_is_send() {
         return None;
     }
@@ -159,46 +168,30 @@ fn deliver_inline_result(
     }
     let response = encode_buf.split().freeze();
     let addrs = result.addrs_slice()?;
-    if addrs.len() == 1 && addrs[0] == self_addr {
-        return match self_tx.try_send(LynnUserSignal::SendResponse(response)) {
-            Ok(()) => None,
-            Err(TrySendError::Full(LynnUserSignal::SendResponse(frame))) => {
-                Some((vec![self_tx.clone()], frame))
-            },
-            Err(TrySendError::Full(LynnUserSignal::Shutdown)) => unreachable!(),
-            Err(TrySendError::Closed(_)) => {
-                METRICS.messages.dropped_total.inc();
-                tasks.record_failure();
-                None
-            },
-        };
-    }
-
     let mut blocked = Vec::new();
-    for &target in addrs {
-        let sender = if target == self_addr {
-            Some(self_tx.clone())
+    for &target_addr in addrs {
+        let target = if target_addr == self_addr {
+            Some(self_target.clone())
         } else {
-            clients.get(&target).map(|u| u.response_sender())
+            clients.get(&target_addr).map(|user| user.response_target())
         };
-        if let Some(sender) = sender {
-            match sender.try_reserve() {
-                Ok(permit) => permit.send(LynnUserSignal::SendResponse(response.clone())),
-                Err(TrySendError::Full(())) => {
-                    blocked.push(sender.clone());
-                },
-                Err(TrySendError::Closed(())) => {
+        match target {
+            Some(target) => match target.try_enqueue(response.clone()) {
+                Ok(()) => {},
+                Err(TryEnqueueError::Full) => blocked.push(target),
+                Err(TryEnqueueError::Closed) => {
                     METRICS.messages.dropped_total.inc();
                     tasks.record_failure();
                 },
-            }
-        } else {
-            METRICS.messages.dropped_total.inc();
-            tasks.record_failure();
-            warn!(
-                "Failed to find the client correctly, message sending is invalid , target-addr:{}",
-                target
-            );
+            },
+            None => {
+                METRICS.messages.dropped_total.inc();
+                tasks.record_failure();
+                warn!(
+                    "Failed to find the client correctly, message sending is invalid , target-addr:{}",
+                    target_addr
+                );
+            },
         }
     }
     if blocked.is_empty() {
@@ -208,31 +201,160 @@ fn deliver_inline_result(
     }
 }
 
+fn encode_inline_response(
+    mut result: HandlerResult,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    encode_buf: &mut BytesMut,
+) -> Option<(Bytes, Vec<SocketAddr>)> {
+    if !result.get_is_send() {
+        return None;
+    }
+    if !result.is_with_mark() {
+        result.set_marks(message_header_mark, message_tail_mark);
+    }
+    if result.addrs_slice().map_or(0, <[SocketAddr]>::len) == 0 {
+        return None;
+    }
+    if encode_buf.capacity() < 256 {
+        encode_buf.reserve(8192);
+    }
+    encode_buf.clear();
+    if !result.encode_into(encode_buf) {
+        return None;
+    }
+    let response = encode_buf.split().freeze();
+    let addrs = result.addrs_slice()?.to_vec();
+    Some((response, addrs))
+}
+
+async fn deliver_inline_result_wait(
+    result: HandlerResult,
+    self_addr: SocketAddr,
+    self_target: &ResponseTarget,
+    clients: &ClientsStructType,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    tasks: &ServerTasks,
+    encode_buf: &mut BytesMut,
+    backpressure: &Backpressure,
+) {
+    let Some((response, addrs)) =
+        encode_inline_response(result, message_header_mark, message_tail_mark, encode_buf)
+    else {
+        return;
+    };
+    for target_addr in addrs {
+        let target = if target_addr == self_addr {
+            Some(self_target.clone())
+        } else {
+            clients.get(&target_addr).map(|user| user.response_target())
+        };
+        let Some(target) = target else {
+            METRICS.messages.dropped_total.inc();
+            tasks.record_failure();
+            warn!(
+                "Failed to find the client correctly, message sending is invalid , target-addr:{}",
+                target_addr
+            );
+            continue;
+        };
+        match target.try_enqueue(response.clone()) {
+            Ok(()) => {},
+            Err(TryEnqueueError::Full) => {
+                let _ = target.enqueue(response.clone(), backpressure).await;
+            },
+            Err(TryEnqueueError::Closed) => {
+                METRICS.messages.dropped_total.inc();
+                tasks.record_failure();
+            },
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helpers mirror the dispatch context"
+)]
+async fn finish_inline_result(
+    result: HandlerResult,
+    addr: SocketAddr,
+    self_target: &ResponseTarget,
+    clients: &ClientsStructType,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    tasks: &ServerTasks,
+    encode_buf: &mut BytesMut,
+    process_permit: OwnedSemaphorePermit,
+    work: RequestWork,
+    backpressure: &Backpressure,
+) {
+    match backpressure.policy {
+        BackpressurePolicy::Wait => {
+            deliver_inline_result_wait(
+                result,
+                addr,
+                self_target,
+                clients,
+                message_header_mark,
+                message_tail_mark,
+                tasks,
+                encode_buf,
+                backpressure,
+            )
+            .await;
+            drop(process_permit);
+            work.complete();
+        },
+        BackpressurePolicy::Drop => {
+            if let Some((blocked, frame)) = deliver_inline_result(
+                result,
+                addr,
+                self_target,
+                clients,
+                message_header_mark,
+                message_tail_mark,
+                tasks,
+                encode_buf,
+            ) {
+                spawn_pending_send(
+                    blocked,
+                    frame,
+                    tasks,
+                    process_permit,
+                    work,
+                    backpressure.clone(),
+                );
+            } else {
+                drop(process_permit);
+                work.complete();
+            }
+        },
+    }
+}
+
 fn spawn_pending_send(
-    senders: Vec<Sender<LynnUserSignal>>,
+    senders: Vec<ResponseTarget>,
     frame: Bytes,
     tasks: &ServerTasks,
     process_permit: OwnedSemaphorePermit,
     work: RequestWork,
+    backpressure: Backpressure,
 ) {
     let request_tasks = tasks.clone();
     tasks.spawn(async move {
-        for sender in senders {
-            if let Err(e) = sender
-                .send(LynnUserSignal::SendResponse(frame.clone()))
-                .await
-            {
-                METRICS.messages.dropped_total.inc();
-                error!("Send response error:{}", e);
-                request_tasks.record_failure();
-            }
+        for target in senders {
+            let _ = target.enqueue(frame.clone(), &backpressure).await;
         }
         drop(process_permit);
         work.complete();
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helpers mirror the dispatch context"
+)]
 fn spawn_deferred_result<F>(
     fut: F,
     task_slots: &Arc<Semaphore>,
@@ -241,6 +363,7 @@ fn spawn_deferred_result<F>(
     tasks: &ServerTasks,
     owned_proc: OwnedSemaphorePermit,
     work: RequestWork,
+    backpressure: Backpressure,
 ) where
     F: std::future::Future<Output = crate::Result<HandlerResult>> + Send + 'static,
 {
@@ -251,7 +374,15 @@ fn spawn_deferred_result<F>(
         };
         match fut.await {
             Ok(result) => {
-                check_handler_result(result, clients, marks.0, marks.1, &request_tasks).await;
+                check_handler_result(
+                    result,
+                    clients,
+                    marks.0,
+                    marks.1,
+                    &request_tasks,
+                    &backpressure,
+                )
+                .await;
             },
             Err(error) => {
                 METRICS.messages.dropped_total.inc();
@@ -264,15 +395,88 @@ fn spawn_deferred_result<F>(
     });
 }
 
+enum PermitAcquisition {
+    Acquired(OwnedSemaphorePermit),
+    Dropped,
+    TimedOut,
+}
+
+async fn acquire_process_permit(
+    process_permit: &Arc<Semaphore>,
+    backpressure: &Backpressure,
+    last_active: &LastActive,
+    addr: SocketAddr,
+) -> PermitAcquisition {
+    match backpressure.policy {
+        BackpressurePolicy::Drop => match process_permit.clone().try_acquire_owned() {
+            Ok(permit) => PermitAcquisition::Acquired(permit),
+            Err(_) => {
+                METRICS.messages.dropped_total.inc();
+                warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
+                PermitAcquisition::Dropped
+            },
+        },
+        BackpressurePolicy::Wait => {
+            if let Ok(permit) = process_permit.clone().try_acquire_owned() {
+                return PermitAcquisition::Acquired(permit);
+            }
+            METRICS.messages.backpressure_wait_total.inc();
+            let started = Instant::now();
+            let deadline = backpressure.timeout.map(|timeout| started + timeout);
+            let acquire = process_permit.clone().acquire_owned();
+            tokio::pin!(acquire);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let deadline_future = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(deadline_future);
+            loop {
+                tokio::select! {
+                    result = &mut acquire => {
+                        METRICS
+                            .messages
+                            .backpressure_wait_seconds
+                            .observe(started.elapsed().as_secs_f64());
+                        return match result {
+                            Ok(permit) => PermitAcquisition::Acquired(permit),
+                            Err(_) => PermitAcquisition::Dropped,
+                        };
+                    },
+                    _ = tick.tick() => {
+                        last_active.store(now_millis(), Ordering::Relaxed);
+                    },
+                    _ = &mut deadline_future => {
+                        METRICS
+                            .messages
+                            .backpressure_wait_seconds
+                            .observe(started.elapsed().as_secs_f64());
+                        METRICS.messages.dropped_total.inc();
+                        METRICS.messages.backpressure_timeout_disconnect_total.inc();
+                        warn!("addr:{} backpressure timeout waiting for process permit", addr);
+                        return PermitAcquisition::TimedOut;
+                    },
+                }
+            }
+        },
+    }
+}
+
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dispatch_request(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helpers mirror the dispatch context"
+)]
+async fn dispatch_request(
     addr: SocketAddr,
     method_id: u16,
     input_buf_vo: InputBufVO,
     process_permit: &Arc<Semaphore>,
     task_slots: &Arc<Semaphore>,
-    self_tx: &Sender<LynnUserSignal>,
+    self_target: &ResponseTarget,
     clients: &ClientsStructType,
     handler_method: Arc<Route>,
     states: &Arc<StateRegistry>,
@@ -281,21 +485,20 @@ fn dispatch_request(
     message_header_mark: u16,
     message_tail_mark: u16,
     encode_buf: &mut BytesMut,
-) {
+    backpressure: &Backpressure,
+    last_active: &LastActive,
+) -> bool {
+    let owned_proc =
+        match acquire_process_permit(process_permit, backpressure, last_active, addr).await {
+            PermitAcquisition::Acquired(permit) => permit,
+            PermitAcquisition::Dropped => return false,
+            PermitAcquisition::TimedOut => {
+                tasks.record_failure();
+                return true;
+            },
+        };
     let Some(admission) = tasks.try_admit() else {
-        return;
-    };
-    let Ok(proc_guard) = process_permit.try_acquire() else {
-        METRICS.messages.dropped_total.inc();
-        warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
-        return;
-    };
-
-    let acquire_owned_proc = || {
-        process_permit
-            .clone()
-            .try_acquire_owned()
-            .expect("reader owns process_permit")
+        return false;
     };
 
     if !handler_method.has_middleware() {
@@ -323,24 +526,24 @@ fn dispatch_request(
             match poll_result {
                 Ok(Ok(result)) => {
                     drop(task_guard);
-                    if let Some((blocked, frame)) = deliver_inline_result(
+                    let work = tasks.request();
+                    drop(admission);
+                    finish_inline_result(
                         result,
                         addr,
-                        self_tx,
+                        self_target,
                         clients,
                         message_header_mark,
                         message_tail_mark,
                         tasks,
                         encode_buf,
-                    ) {
-                        drop(proc_guard);
-                        let work = tasks.request();
-                        drop(admission);
-                        spawn_pending_send(blocked, frame, tasks, acquire_owned_proc(), work);
-                    }
+                        owned_proc,
+                        work,
+                        backpressure,
+                    )
+                    .await;
                 },
                 Ok(Err((guard, fut))) => {
-                    drop(proc_guard);
                     drop(task_guard);
                     let work = tasks.request();
                     drop(admission);
@@ -354,8 +557,9 @@ fn dispatch_request(
                         clients,
                         (message_header_mark, message_tail_mark),
                         tasks,
-                        acquire_owned_proc(),
+                        owned_proc,
                         work,
+                        backpressure.clone(),
                     );
                 },
                 Err(_) => {
@@ -363,10 +567,8 @@ fn dispatch_request(
                     tasks.record_failure();
                 },
             }
-            return;
+            return false;
         }
-        drop(proc_guard);
-        let owned_proc = acquire_owned_proc();
         let work = tasks.request();
         drop(admission);
         let context = HandlerContext::new(
@@ -383,12 +585,11 @@ fn dispatch_request(
             tasks,
             owned_proc,
             work,
+            backpressure.clone(),
         );
-        return;
+        return false;
     }
 
-    drop(proc_guard);
-    let owned_proc = acquire_owned_proc();
     let context = HandlerContext::new(
         input_buf_vo,
         ClientsContext::new(ClientsStruct(clients.clone())),
@@ -405,20 +606,22 @@ fn dispatch_request(
             match poll_result {
                 Ok(Poll::Ready(Ok(result))) => {
                     drop(task_permit);
-                    if let Some((blocked, frame)) = deliver_inline_result(
+                    let work = tasks.request();
+                    drop(admission);
+                    finish_inline_result(
                         result,
                         addr,
-                        self_tx,
+                        self_target,
                         clients,
                         message_header_mark,
                         message_tail_mark,
                         tasks,
                         encode_buf,
-                    ) {
-                        let work = tasks.request();
-                        drop(admission);
-                        spawn_pending_send(blocked, frame, tasks, owned_proc, work);
-                    }
+                        owned_proc,
+                        work,
+                        backpressure,
+                    )
+                    .await;
                 },
                 Ok(Poll::Ready(Err(error))) => {
                     METRICS.messages.dropped_total.inc();
@@ -432,7 +635,8 @@ fn dispatch_request(
                 Ok(Poll::Pending) => {
                     let work = tasks.request();
                     drop(admission);
-                    let (clients, request_tasks) = (clients.clone(), tasks.clone());
+                    let (clients, request_tasks, backpressure) =
+                        (clients.clone(), tasks.clone(), backpressure.clone());
                     tasks.spawn(async move {
                         let _task_permit = task_permit;
                         match fut.await {
@@ -443,6 +647,7 @@ fn dispatch_request(
                                     message_header_mark,
                                     message_tail_mark,
                                     &request_tasks,
+                                    &backpressure,
                                 )
                                 .await;
                             },
@@ -469,9 +674,11 @@ fn dispatch_request(
                 tasks,
                 owned_proc,
                 work,
+                backpressure.clone(),
             );
         },
     }
+    false
 }
 
 #[inline(always)]
@@ -485,6 +692,7 @@ pub(crate) async fn add_client(
     system_channel_size: usize,
     tasks: ServerTasks,
     marks: (u16, u16),
+    backpressure: Backpressure,
 ) -> Option<(BoxedReadHalf, Sender<LynnUserSignal>, ConnectionSession)> {
     let admission = tasks.try_admit()?;
     if let Some(observation) = &mut permit.observation {
@@ -497,9 +705,17 @@ pub(crate) async fn add_client(
         write_timeout_secs,
         system_channel_size,
         tasks.clone(),
+        backpressure.clone(),
     );
     let response_tx = lynn_user.response_sender();
-    let handle = SessionHandle::new(&lynn_user, observer, closed.clone(), tasks.clone(), marks);
+    let handle = SessionHandle::new(
+        &lynn_user,
+        observer,
+        closed.clone(),
+        tasks.clone(),
+        marks,
+        backpressure,
+    );
     clients.insert(addr, lynn_user);
     drop(admission);
     Some((
@@ -528,15 +744,18 @@ pub(crate) async fn read_connection(
     message_tail_mark: u16,
     lynn_router: Arc<LynnRouter>,
     task_slots: Arc<Semaphore>,
-    self_tx: Sender<LynnUserSignal>,
     last_communicate_time: LastActive,
     states: Arc<StateRegistry>,
     mut session: ConnectionSession,
     process_limit: usize,
     read_timeout_secs: u64,
     max_receive_bytes_size: usize,
+    backpressure: Backpressure,
 ) {
     let tasks = session.tasks.clone();
+    let Some(self_target) = clients.get(&addr).map(|user| user.response_target()) else {
+        return;
+    };
     let read = async {
         let mut big_buf = BigBufReader::with_max_receive_bytes_size(
             message_header_mark,
@@ -586,13 +805,13 @@ pub(crate) async fn read_connection(
                                         if let Some(handler_method) =
                                             lynn_router.get_handler_by_method_id(&method_id)
                                         {
-                                            dispatch_request(
+                                            let disconnect = dispatch_request(
                                                 addr,
                                                 method_id,
                                                 input_buf_vo,
                                                 &process_permit,
                                                 &task_slots,
-                                                &self_tx,
+                                                &self_target,
                                                 &clients,
                                                 handler_method,
                                                 &states,
@@ -601,7 +820,19 @@ pub(crate) async fn read_connection(
                                                 message_header_mark,
                                                 message_tail_mark,
                                                 &mut encode_buf,
-                                            );
+                                                &backpressure,
+                                                &last_communicate_time,
+                                            )
+                                            .await;
+                                            if disconnect {
+                                                if received_in_chunk > 0 {
+                                                    METRICS
+                                                        .messages
+                                                        .received_total
+                                                        .inc_by(received_in_chunk as f64);
+                                                }
+                                                break 'read_loop false;
+                                            }
                                         } else {
                                             METRICS.messages.dropped_total.inc();
                                             warn!("router_map_async no method match,{}", method_id);
