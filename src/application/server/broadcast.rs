@@ -1,18 +1,23 @@
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use tokio::sync::mpsc::error::TrySendError;
 
-use super::server_tasks::ServerTasks;
+use super::{
+    backpressure::{EnqueueOutcome, TimeoutAction, TryEnqueueError},
+    server_tasks::ServerTasks,
+};
 use crate::{
     LynnError, Result,
     domain::model::{
         handler_result::HandlerResult,
-        lynn_user::{ClientsStructType, LynnUser, LynnUserSignal},
+        lynn_user::{ClientsStructType, LynnUser},
     },
     infrastructure::metrics::metrics::METRICS,
 };
@@ -73,7 +78,7 @@ impl BroadcastHandle {
             .clients
             .upgrade()
             .ok_or_else(|| LynnError::server("broadcast server is closed"))?;
-        let targets: Vec<_> = clients.iter().map(|user| user.response_sender()).collect();
+        let targets: Vec<_> = clients.iter().map(|user| user.response_target()).collect();
         if targets.is_empty() {
             return Ok(BroadcastReport::default());
         }
@@ -82,21 +87,64 @@ impl BroadcastHandle {
             .get_response_bytes()
             .expect("send result has a frame");
         let mut report = BroadcastReport::default();
-        for sender in targets {
-            // Reserve first so a full queue never copies a potentially large frame.
-            match sender.try_reserve() {
-                Ok(permit) => {
-                    permit.send(LynnUserSignal::SendResponse(frame.clone()));
-                    report.enqueued += 1;
-                },
-                Err(TrySendError::Full(())) => report.full += 1,
-                Err(TrySendError::Closed(())) => report.closed += 1,
+        for target in targets {
+            match target.try_enqueue(frame.clone()) {
+                Ok(()) => report.enqueued += 1,
+                Err(TryEnqueueError::Full) => report.full += 1,
+                Err(TryEnqueueError::Closed) => report.closed += 1,
             }
         }
         METRICS
             .messages
             .dropped_total
             .inc_by((report.full + report.closed) as f64);
+        Ok(report)
+    }
+
+    /// Waits up to `timeout` per target for queue and byte capacity.
+    ///
+    /// Slow or closed targets are counted in the report and do not block the
+    /// remaining targets. A timeout does not disconnect the target; it is
+    /// counted as `full`.
+    pub async fn broadcast_wait(
+        &self,
+        method_id: u16,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> Result<BroadcastReport> {
+        let mut result = HandlerResult::new_with_send(method_id, payload, vec![])?;
+        let _wait_admission = self
+            .tasks
+            .admit_wait()
+            .ok_or_else(|| LynnError::server("broadcast server is draining or closed"))?;
+        if !self.started.load(Ordering::Acquire) {
+            return Err(LynnError::server("broadcast server has not started"));
+        }
+        let clients = self
+            .clients
+            .upgrade()
+            .ok_or_else(|| LynnError::server("broadcast server is closed"))?;
+        let targets: Vec<_> = clients.iter().map(|user| user.response_target()).collect();
+        if targets.is_empty() {
+            return Ok(BroadcastReport::default());
+        }
+        result.set_marks(self.header, self.tail);
+        let frame = result
+            .get_response_bytes()
+            .expect("send result has a frame");
+        let mut report = BroadcastReport::default();
+        for target in targets {
+            match target
+                .enqueue_wait(frame.clone(), Some(timeout), TimeoutAction::Drop)
+                .await
+            {
+                EnqueueOutcome::Enqueued => report.enqueued += 1,
+                EnqueueOutcome::Closed => report.closed += 1,
+                EnqueueOutcome::Dropped
+                | EnqueueOutcome::TimedOutDrop
+                | EnqueueOutcome::TimedOutDisconnect => report.full += 1,
+            }
+        }
         Ok(report)
     }
 }

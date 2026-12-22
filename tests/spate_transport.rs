@@ -716,3 +716,34 @@ async fn pipelined_small_frames_use_transport_window_on_delayed_link() {
     let _ = server.await;
     inactive().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_latency_burst_waits_without_dropping() {
+    let _lock = LOCK.lock().await;
+    let (addr, server) = start_server(LynnServerConfigBuilder::new()).await;
+    let (relay_addr, relay) = delay_relay::start(addr, Duration::from_millis(100)).await;
+    let mut peer = client(relay_addr).await;
+    assert!(peer.is_connected());
+    exchange(&mut peer, 1, b"warmup".to_vec()).await;
+    let before = METRICS.messages.dropped_total.get();
+    let payloads: Vec<Vec<u8>> = (0..1000).map(|index| vec![index as u8; 64]).collect();
+    for payload in &payloads {
+        peer.send_data(HandlerResult::new_with_send_to_server(1, payload.clone().into()).unwrap())
+            .await
+            .unwrap();
+    }
+    for payload in &payloads {
+        let reply = timeout(Duration::from_secs(20), peer.get_receive_data())
+            .await
+            .expect("Spate burst response timed out")
+            .unwrap();
+        assert_eq!(reply.get_all_bytes().as_ref(), payload.as_slice());
+    }
+    assert_eq!(METRICS.messages.dropped_total.get(), before);
+    drop(peer);
+    relay.abort();
+    let _ = relay.await;
+    server.abort();
+    let _ = server.await;
+    inactive().await;
+}

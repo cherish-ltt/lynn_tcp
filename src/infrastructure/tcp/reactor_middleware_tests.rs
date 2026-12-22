@@ -34,6 +34,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         0,
         64,
         manager.tasks.clone(),
+        crate::application::server::backpressure::test_backpressure(),
     );
     timeout(Duration::from_secs(3), async {
         for _ in 0..=DEFAULT_SYSTEM_CHANNEL_SIZE {
@@ -72,6 +73,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         write_timeout_secs: 0,
         max_receive_bytes_size: 16384,
         system_channel_size: 64,
+        backpressure: crate::application::server::backpressure::test_backpressure(),
     });
     manager
         .get_global_queue()
@@ -150,6 +152,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         0,
         64,
         tasks.clone(),
+        crate::application::server::backpressure::test_backpressure(),
     );
     let old_handle = SessionHandle::new(
         &old_user,
@@ -157,6 +160,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         old_removed,
         tasks.clone(),
         (9177, 7719),
+        crate::application::server::backpressure::test_backpressure(),
     );
     clients.insert(addr, old_user);
     let (seen, mut observed) = mpsc::unbounded_channel();
@@ -196,9 +200,22 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
 
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
-    let (new_user, new_writer, new_removed) =
-        LynnUser::new(Box::new(transport), new_last_active(), 0, 64, tasks.clone());
-    let new_handle = SessionHandle::new(&new_user, new_observer, new_removed, tasks, (9177, 7719));
+    let (new_user, new_writer, new_removed) = LynnUser::new(
+        Box::new(transport),
+        new_last_active(),
+        0,
+        64,
+        tasks.clone(),
+        crate::application::server::backpressure::test_backpressure(),
+    );
+    let new_handle = SessionHandle::new(
+        &new_user,
+        new_observer,
+        new_removed,
+        tasks,
+        (9177, 7719),
+        crate::application::server::backpressure::test_backpressure(),
+    );
     clients.insert(addr, new_user);
     drop(old_completion);
     old_writer.await.unwrap().unwrap();

@@ -30,6 +30,7 @@ struct TaskState {
     accepting: [AdmissionShard; ADMISSION_SHARDS],
     draining: watch::Sender<bool>,
     requests: Activity,
+    waiters: Activity,
     connections: Activity,
     active: Activity,
     failed: AtomicBool,
@@ -65,6 +66,7 @@ impl ServerTasks {
                 accepting: std::array::from_fn(|_| AdmissionShard(RwLock::new(true))),
                 draining: watch::channel(false).0,
                 requests: Activity::new(),
+                waiters: Activity::new(),
                 connections: Activity::new(),
                 active: Activity::new(),
                 failed: AtomicBool::new(false),
@@ -94,6 +96,13 @@ impl ServerTasks {
         self.0.draining.send_replace(true);
     }
 
+    pub(crate) fn admit_wait(&self) -> Option<ActivityGuard> {
+        let admission = self.try_admit()?;
+        let guard = self.0.waiters.enter();
+        drop(admission);
+        Some(guard)
+    }
+
     pub(crate) fn is_draining(&self) -> bool {
         *self.0.draining.borrow()
     }
@@ -121,6 +130,7 @@ impl ServerTasks {
 
     pub(crate) async fn drained(&self) {
         self.0.requests.wait().await;
+        self.0.waiters.wait().await;
         self.0.connections.wait().await;
     }
 
@@ -329,5 +339,23 @@ mod tests {
         assert!(tasks.try_admit().is_none());
         request.complete();
         thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_waits_hold_draining_without_blocking_request_drain() {
+        let (_owner, tasks) = ServerTasks::new();
+        let waiter = tasks.admit_wait().unwrap();
+        tasks.begin_draining();
+        assert!(tasks.admit_wait().is_none());
+        tokio::time::timeout(Duration::from_millis(20), tasks.requests_finished())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), tasks.drained())
+                .await
+                .is_err()
+        );
+        drop(waiter);
+        tasks.drained().await;
     }
 }

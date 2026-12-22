@@ -13,7 +13,7 @@ use lynn_tcp::{
     LynnError,
     lynn_metrics::METRICS,
     lynn_middleware::{MiddlewareRequest, Next, RequestContext},
-    lynn_server::{LynnServer, LynnServerConfigBuilder},
+    lynn_server::{BackpressurePolicy, LynnServer, LynnServerConfigBuilder},
     lynn_state::AppState,
     lynn_tcp_dependents::HandlerResult,
 };
@@ -25,6 +25,7 @@ use tokio::{
 };
 
 static LOCK: Mutex<()> = Mutex::const_new(());
+static DROP_POLICY: BackpressurePolicy = BackpressurePolicy::Drop;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -138,6 +139,7 @@ async fn configured(permits: &'static usize) -> (SocketAddr, LynnServer<'static>
         .with_max_connections_per_ip(&0)
         .with_server_single_process_permit(permits)
         .with_server_check_heart_timeout_time(&300)
+        .with_backpressure_policy(&DROP_POLICY)
         .build();
     (addr, LynnServer::new_with_config(config).await)
 }

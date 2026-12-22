@@ -12,6 +12,14 @@ pub(crate) const DEFAULT_MAX_REACTOR_TASKPOOL_SIZE: usize = 512;
 pub(crate) const DEFAULT_MAX_RECEIVE_BYTES_SIZE: usize = 16384;
 /// The default system channel size, used to store the maximum number of messages that can be buffered in the system channel.
 pub(crate) const DEFAULT_SYSTEM_CHANNEL_SIZE: usize = 64;
+/// Default backpressure timeout in seconds; zero disables the timeout.
+pub(crate) const DEFAULT_BACKPRESSURE_TIMEOUT_SECS: u64 = 30;
+/// Default per-connection response byte baseline.
+pub(crate) const DEFAULT_SINGLE_RESPONSE_BASE_BYTES: usize = 1024 * 1024;
+/// Default per-connection response byte hard limit when borrowing global capacity.
+pub(crate) const DEFAULT_SINGLE_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Default global response byte budget per server instance.
+pub(crate) const DEFAULT_GLOBAL_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 /// The default maximum processing permit size for a single client.
 /// Assuming the single processing delay is controlled within 100ms, the server allows processing at least 14 requests from a single client within 100ms.
 pub(crate) const DEFAULT_PROCESS_PERMIT_SIZE: usize = 14;

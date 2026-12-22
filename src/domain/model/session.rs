@@ -10,14 +10,23 @@ use tokio::sync::{
     watch,
 };
 
+use std::time::Duration;
+
 use crate::{
-    Result, application::server::server_tasks::ServerTasks,
+    Result,
+    application::server::{
+        backpressure::{
+            Backpressure, ConnectionQuota, EnqueueOutcome, ResponseTarget, TimeoutAction,
+            TryEnqueueError,
+        },
+        server_tasks::ServerTasks,
+    },
     infrastructure::metrics::metrics::METRICS,
 };
 
 use super::{
     handler_result::HandlerResult,
-    lynn_user::{LynnUser, LynnUserSignal},
+    lynn_user::{LastActive, LynnUser},
 };
 
 /// Opaque connection identity, distinct even across server instances.
@@ -147,10 +156,14 @@ pub struct SessionHandle(Arc<SessionHandleInner>);
 
 struct SessionHandleInner {
     observer: SessionObserver,
-    sender: WeakSender<LynnUserSignal>,
+    sender: WeakSender<crate::domain::model::lynn_user::LynnUserSignal>,
     removed: watch::Receiver<bool>,
     tasks: ServerTasks,
     marks: (u16, u16),
+    backpressure: Backpressure,
+    conn: Arc<ConnectionQuota>,
+    close: watch::Sender<bool>,
+    last_active: LastActive,
 }
 
 impl SessionHandle {
@@ -160,6 +173,7 @@ impl SessionHandle {
         removed: watch::Receiver<bool>,
         tasks: ServerTasks,
         marks: (u16, u16),
+        backpressure: Backpressure,
     ) -> Self {
         Self(Arc::new(SessionHandleInner {
             observer,
@@ -167,6 +181,10 @@ impl SessionHandle {
             removed,
             tasks,
             marks,
+            conn: user.connection_quota(),
+            close: user.close_sender(),
+            last_active: user.last_active(),
+            backpressure,
         }))
     }
 
@@ -196,18 +214,22 @@ impl SessionHandle {
         {
             SessionSendOutcome::Closed
         } else if let Some(sender) = self.0.sender.upgrade() {
-            match sender.try_reserve() {
-                Ok(permit) => {
-                    result.set_marks(self.0.marks.0, self.0.marks.1);
-                    permit.send(LynnUserSignal::SendResponse(
-                        result
-                            .get_response_bytes()
-                            .expect("send result has a frame"),
-                    ));
-                    SessionSendOutcome::Enqueued
-                },
-                Err(TrySendError::Full(())) => SessionSendOutcome::Full,
-                Err(TrySendError::Closed(())) => SessionSendOutcome::Closed,
+            result.set_marks(self.0.marks.0, self.0.marks.1);
+            let frame = result
+                .get_response_bytes()
+                .expect("send result has a frame");
+            let target = ResponseTarget {
+                sender,
+                conn: self.0.conn.clone(),
+                quota: self.0.backpressure.quota.clone(),
+                close: self.0.close.clone(),
+                last_active: self.0.last_active.clone(),
+                tasks: self.0.tasks.clone(),
+            };
+            match target.try_enqueue(frame) {
+                Ok(()) => SessionSendOutcome::Enqueued,
+                Err(TryEnqueueError::Full) => SessionSendOutcome::Full,
+                Err(TryEnqueueError::Closed) => SessionSendOutcome::Closed,
             }
         } else {
             SessionSendOutcome::Closed
@@ -219,18 +241,79 @@ impl SessionHandle {
         Ok(outcome)
     }
 
+    /// Waits up to `timeout` for bounded queue and byte capacity.
+    ///
+    /// Returns `Enqueued` once accepted, `Full` when the wait times out or the
+    /// global budget rejects the response, and `Closed` when the session is
+    /// draining or closed. A timeout does not disconnect the session.
+    pub async fn send_wait(
+        &self,
+        method_id: u16,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> Result<SessionSendOutcome> {
+        let mut result = HandlerResult::new_with_send(method_id, payload, vec![])?;
+        let admission = self.0.tasks.admit_wait();
+        let mut attempted = false;
+        let outcome = if admission.is_none()
+            || self.0.observer.is_closed()
+            || *self.0.removed.borrow()
+            || self.0.removed.has_changed().is_err()
+        {
+            SessionSendOutcome::Closed
+        } else if let Some(sender) = self.0.sender.upgrade() {
+            result.set_marks(self.0.marks.0, self.0.marks.1);
+            let frame = result
+                .get_response_bytes()
+                .expect("send result has a frame");
+            let target = ResponseTarget {
+                sender,
+                conn: self.0.conn.clone(),
+                quota: self.0.backpressure.quota.clone(),
+                close: self.0.close.clone(),
+                last_active: self.0.last_active.clone(),
+                tasks: self.0.tasks.clone(),
+            };
+            attempted = true;
+            match target
+                .enqueue_wait(frame, Some(timeout), TimeoutAction::Drop)
+                .await
+            {
+                EnqueueOutcome::Enqueued => SessionSendOutcome::Enqueued,
+                EnqueueOutcome::Closed | EnqueueOutcome::TimedOutDisconnect => {
+                    SessionSendOutcome::Closed
+                },
+                EnqueueOutcome::Dropped | EnqueueOutcome::TimedOutDrop => SessionSendOutcome::Full,
+            }
+        } else {
+            SessionSendOutcome::Closed
+        };
+        drop(admission);
+        if outcome != SessionSendOutcome::Enqueued && !attempted {
+            METRICS.messages.dropped_total.inc();
+        }
+        Ok(outcome)
+    }
+
     #[cfg(test)]
     pub(crate) fn closed_for_test() -> Self {
         let (_, observer) = SessionObserver::new();
         let (_, removed) = watch::channel(false);
         let (_, tasks) = ServerTasks::new();
         let (sender, _) = tokio::sync::mpsc::channel(1);
+        let (close, _) = watch::channel(false);
+        let backpressure = crate::application::server::backpressure::test_backpressure();
+        let conn = backpressure.quota.connection_state();
         Self(Arc::new(SessionHandleInner {
             observer,
             sender: sender.downgrade(),
             removed,
             tasks,
             marks: (9177, 7719),
+            backpressure,
+            conn,
+            close,
+            last_active: super::lynn_user::new_last_active(),
         }))
     }
 }
