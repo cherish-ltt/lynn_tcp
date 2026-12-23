@@ -110,6 +110,39 @@ impl ConnectionParams {
     }
 }
 
+#[cfg(any(feature = "kcp-tls", feature = "spate-tls"))]
+async fn connect_udp_tls<T>(
+    tls: &crate::infrastructure::tls::tls_provider::ClientTls,
+    stream: T,
+    expected_ready: &[u8],
+    label: &str,
+) -> Result<tokio_rustls::TlsStream<crate::infrastructure::tcp::stream::TransportFlush<T>>, LynnError>
+where
+    T: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + crate::infrastructure::tcp::stream::FlushToTransport
+        + Unpin,
+{
+    use crate::infrastructure::tcp::stream::TransportFlush;
+    use tokio::io::AsyncReadExt;
+    let mut stream = tls
+        .connector
+        .connect(tls.server_name.clone(), TransportFlush(stream))
+        .await
+        .map_err(|e| LynnError::tls(format!("{label} TLS handshake failed: {e}")))?;
+    let mut ready = vec![0; expected_ready.len()];
+    stream
+        .read_exact(&mut ready)
+        .await
+        .map_err(|e| LynnError::tls(format!("{label} TLS server readiness failed: {e}")))?;
+    if ready != expected_ready {
+        return Err(LynnError::tls(format!(
+            "invalid {label} TLS server readiness"
+        )));
+    }
+    Ok(stream.into())
+}
+
 /// Performs one connect attempt with the configured transport and handshake.
 async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError> {
     let timeout = Duration::from_secs(params.connect_timeout_secs);
@@ -133,21 +166,14 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
                     .await?;
             #[cfg(feature = "spate-tls")]
             if let Some(tls) = &params.tls {
-                use crate::infrastructure::tcp::stream::TransportFlush;
-                let mut stream = tls
-                    .connector
-                    .connect(tls.server_name.clone(), TransportFlush(stream))
-                    .await
-                    .map_err(|e| LynnError::tls(format!("Spate TLS handshake failed: {e}")))?;
-                use tokio::io::AsyncReadExt;
-                let mut ready = [0; crate::infrastructure::spate::TLS_READY.len()];
-                stream.read_exact(&mut ready).await.map_err(|e| {
-                    LynnError::tls(format!("Spate TLS server readiness failed: {e}"))
-                })?;
-                if ready != crate::infrastructure::spate::TLS_READY {
-                    return Err(LynnError::tls("invalid Spate TLS server readiness"));
-                }
-                return Ok(LynnStream::SpateTls(Box::new(stream.into())));
+                let tls_stream = connect_udp_tls(
+                    tls,
+                    stream,
+                    crate::infrastructure::spate::TLS_READY,
+                    "Spate",
+                )
+                .await?;
+                return Ok(LynnStream::SpateTls(Box::new(tls_stream)));
             }
             Ok(LynnStream::Spate(Box::new(stream)))
         };
@@ -173,22 +199,10 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
             let stream = KcpStream::connect(peer, config.clone(), mode).await?;
             #[cfg(feature = "kcp-tls")]
             if let Some(tls) = &params.tls {
-                use crate::infrastructure::tcp::stream::TransportFlush;
-                let mut stream = tls
-                    .connector
-                    .connect(tls.server_name.clone(), TransportFlush(stream))
-                    .await
-                    .map_err(|e| LynnError::tls(format!("KCP TLS handshake failed: {e}")))?;
-                use tokio::io::AsyncReadExt;
-                let mut ready = [0; crate::infrastructure::kcp::TLS_READY.len()];
-                stream
-                    .read_exact(&mut ready)
-                    .await
-                    .map_err(|e| LynnError::tls(format!("KCP TLS server readiness failed: {e}")))?;
-                if ready != crate::infrastructure::kcp::TLS_READY {
-                    return Err(LynnError::tls("invalid KCP TLS server readiness"));
-                }
-                return Ok(LynnStream::KcpTls(Box::new(stream.into())));
+                let tls_stream =
+                    connect_udp_tls(tls, stream, crate::infrastructure::kcp::TLS_READY, "KCP")
+                        .await?;
+                return Ok(LynnStream::KcpTls(Box::new(tls_stream)));
             }
             Ok(LynnStream::Kcp(stream))
         };

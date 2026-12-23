@@ -167,7 +167,12 @@ impl ResponseQuota {
 
     /// Releases `total_bytes` across `frame_count` frames for `conn` in one atomic pass.
     #[inline(always)]
-    pub(crate) fn release_batch(&self, conn: &ConnectionQuota, total_bytes: usize, frame_count: usize) {
+    pub(crate) fn release_batch(
+        &self,
+        conn: &ConnectionQuota,
+        total_bytes: usize,
+        frame_count: usize,
+    ) {
         if frame_count == 0 {
             return;
         }
@@ -194,44 +199,29 @@ impl ResponseQuota {
         };
         let started = Instant::now();
         let deadline = timeout.map(|duration| started + duration);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_error = initial;
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match self.try_reserve(conn, bytes) {
-                Ok(guard) => {
-                    METRICS
-                        .messages
-                        .backpressure_wait_seconds
-                        .observe(started.elapsed().as_secs_f64());
-                    return Ok(guard);
-                },
-                Err(error) => last_error = error,
-            }
-            let deadline_future = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
+        let result = wait_with_heartbeat(
+            async {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    match self.try_reserve(conn, bytes) {
+                        Ok(guard) => return Ok(guard),
+                        Err(error) => last_error = error,
+                    }
+                    notified.await;
                 }
-            };
-            tokio::pin!(deadline_future);
-            tokio::select! {
-                _ = &mut notified => {},
-                _ = tick.tick() => {
-                    last_active.store(now_millis(), Ordering::Relaxed);
-                },
-                _ = &mut deadline_future => {
-                    METRICS
-                        .messages
-                        .backpressure_wait_seconds
-                        .observe(started.elapsed().as_secs_f64());
-                    return Err(last_error);
-                },
-            }
-        }
+            },
+            deadline,
+            last_active,
+        )
+        .await;
+        METRICS
+            .messages
+            .backpressure_wait_seconds
+            .observe(started.elapsed().as_secs_f64());
+        result.unwrap_or(Err(last_error))
     }
 }
 
@@ -277,8 +267,33 @@ pub(crate) struct ResponseTarget {
     pub(crate) tasks: ServerTasks,
 }
 
-fn remaining(deadline: Option<Instant>) -> Option<Duration> {
-    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+/// Awaits `future` until it resolves or `deadline` expires, refreshing
+/// `last_active` every second so heartbeat eviction never drops a waiting connection.
+pub(crate) async fn wait_with_heartbeat<F, T>(
+    future: F,
+    deadline: Option<Instant>,
+    last_active: &LastActive,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(future);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let deadline_future = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(deadline_future);
+    loop {
+        tokio::select! {
+            result = &mut future => return Some(result),
+            _ = tick.tick() => last_active.store(now_millis(), Ordering::Relaxed),
+            _ = &mut deadline_future => return None,
+        }
+    }
 }
 
 impl ResponseTarget {
@@ -314,6 +329,24 @@ impl ResponseTarget {
         }
     }
 
+    fn handle_timeout(&self, action: TimeoutAction, msg: &str) -> EnqueueOutcome {
+        METRICS.messages.dropped_total.inc();
+        match action {
+            TimeoutAction::Disconnect => {
+                METRICS.messages.backpressure_timeout_disconnect_total.inc();
+                warn!("{msg}; disconnecting slow connection");
+                self.close.send_replace(true);
+                self.tasks.record_failure();
+                EnqueueOutcome::TimedOutDisconnect
+            },
+            TimeoutAction::Drop => {
+                METRICS.messages.backpressure_timeout_drop_total.inc();
+                warn!("{msg}; dropping one response");
+                EnqueueOutcome::TimedOutDrop
+            },
+        }
+    }
+
     pub(crate) async fn enqueue_wait(
         &self,
         bytes: Bytes,
@@ -321,14 +354,10 @@ impl ResponseTarget {
         timeout_action: TimeoutAction,
     ) -> EnqueueOutcome {
         let deadline = timeout.map(|duration| Instant::now() + duration);
+        let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let guard = match self
             .quota
-            .acquire(
-                &self.conn,
-                bytes.len(),
-                remaining(deadline),
-                &self.last_active,
-            )
+            .acquire(&self.conn, bytes.len(), rem, &self.last_active)
             .await
         {
             Ok(guard) => guard,
@@ -339,21 +368,7 @@ impl ResponseTarget {
                 return EnqueueOutcome::TimedOutDrop;
             },
             Err(QuotaError::ConnectionFull) => {
-                METRICS.messages.dropped_total.inc();
-                match timeout_action {
-                    TimeoutAction::Disconnect => {
-                        METRICS.messages.backpressure_timeout_disconnect_total.inc();
-                        warn!("Response queue limit timed out; disconnecting slow connection");
-                        self.close.send_replace(true);
-                        self.tasks.record_failure();
-                        return EnqueueOutcome::TimedOutDisconnect;
-                    },
-                    TimeoutAction::Drop => {
-                        METRICS.messages.backpressure_timeout_drop_total.inc();
-                        warn!("Response queue limit timed out; dropping one response");
-                        return EnqueueOutcome::TimedOutDrop;
-                    },
-                }
+                return self.handle_timeout(timeout_action, "Response queue limit timed out");
             },
         };
         match self.sender.try_reserve() {
@@ -374,65 +389,27 @@ impl ResponseTarget {
         }
         METRICS.messages.backpressure_wait_total.inc();
         let wait_started = Instant::now();
-        let reserve = self.sender.reserve();
-        tokio::pin!(reserve);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let deadline_future = async {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(deadline_future);
-        loop {
-            tokio::select! {
-                result = &mut reserve => {
-                    METRICS
-                        .messages
-                        .backpressure_wait_seconds
-                        .observe(wait_started.elapsed().as_secs_f64());
-                    return match result {
-                        Ok(permit) => {
-                            permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
-                                bytes,
-                                Some(guard),
-                            )));
-                            EnqueueOutcome::Enqueued
-                        },
-                        Err(_) => {
-                            METRICS.messages.dropped_total.inc();
-                            error!("Send response error: response channel closed");
-                            self.tasks.record_failure();
-                            EnqueueOutcome::Closed
-                        },
-                    };
-                },
-                _ = tick.tick() => {
-                    self.last_active.store(now_millis(), Ordering::Relaxed);
-                },
-                _ = &mut deadline_future => {
-                    METRICS
-                        .messages
-                        .backpressure_wait_seconds
-                        .observe(wait_started.elapsed().as_secs_f64());
-                    METRICS.messages.dropped_total.inc();
-                    match timeout_action {
-                        TimeoutAction::Disconnect => {
-                            METRICS.messages.backpressure_timeout_disconnect_total.inc();
-                            warn!("Response queue timed out; disconnecting slow connection");
-                            self.close.send_replace(true);
-                            self.tasks.record_failure();
-                            return EnqueueOutcome::TimedOutDisconnect;
-                        },
-                        TimeoutAction::Drop => {
-                            METRICS.messages.backpressure_timeout_drop_total.inc();
-                            warn!("Response queue timed out; dropping one response");
-                            return EnqueueOutcome::TimedOutDrop;
-                        },
-                    }
-                },
-            }
+        let reserved =
+            wait_with_heartbeat(self.sender.reserve(), deadline, &self.last_active).await;
+        METRICS
+            .messages
+            .backpressure_wait_seconds
+            .observe(wait_started.elapsed().as_secs_f64());
+        match reserved {
+            Some(Ok(permit)) => {
+                permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
+                    bytes,
+                    Some(guard),
+                )));
+                EnqueueOutcome::Enqueued
+            },
+            Some(Err(_)) => {
+                METRICS.messages.dropped_total.inc();
+                error!("Send response error: response channel closed");
+                self.tasks.record_failure();
+                EnqueueOutcome::Closed
+            },
+            None => self.handle_timeout(timeout_action, "Response queue timed out"),
         }
     }
 

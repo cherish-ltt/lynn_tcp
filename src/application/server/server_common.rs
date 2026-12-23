@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 
 use crate::application::server::{
     backpressure::{
-        Backpressure, BackpressurePolicy, EnqueueOutcome, ResponseTarget, TryEnqueueError,
+        Backpressure, BackpressurePolicy, ResponseTarget, TryEnqueueError, wait_with_heartbeat,
     },
     connection_session::ConnectionSession,
     server_tasks::{RequestWork, ServerTasks},
@@ -400,43 +400,28 @@ async fn acquire_process_permit(
             METRICS.messages.backpressure_wait_total.inc();
             let started = Instant::now();
             let deadline = backpressure.timeout.map(|timeout| started + timeout);
-            let acquire = process_permit.clone().acquire_owned();
-            tokio::pin!(acquire);
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let deadline_future = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::pin!(deadline_future);
-            loop {
-                tokio::select! {
-                    result = &mut acquire => {
-                        METRICS
-                            .messages
-                            .backpressure_wait_seconds
-                            .observe(started.elapsed().as_secs_f64());
-                        return match result {
-                            Ok(permit) => PermitAcquisition::Acquired(permit),
-                            Err(_) => PermitAcquisition::Dropped,
-                        };
-                    },
-                    _ = tick.tick() => {
-                        last_active.store(now_millis(), Ordering::Relaxed);
-                    },
-                    _ = &mut deadline_future => {
-                        METRICS
-                            .messages
-                            .backpressure_wait_seconds
-                            .observe(started.elapsed().as_secs_f64());
-                        METRICS.messages.dropped_total.inc();
-                        METRICS.messages.backpressure_timeout_disconnect_total.inc();
-                        warn!("addr:{} backpressure timeout waiting for process permit", addr);
-                        return PermitAcquisition::TimedOut;
-                    },
-                }
+            let res = wait_with_heartbeat(
+                process_permit.clone().acquire_owned(),
+                deadline,
+                last_active,
+            )
+            .await;
+            METRICS
+                .messages
+                .backpressure_wait_seconds
+                .observe(started.elapsed().as_secs_f64());
+            match res {
+                Some(Ok(permit)) => PermitAcquisition::Acquired(permit),
+                Some(Err(_)) => PermitAcquisition::Dropped,
+                None => {
+                    METRICS.messages.dropped_total.inc();
+                    METRICS.messages.backpressure_timeout_disconnect_total.inc();
+                    warn!(
+                        "addr:{} backpressure timeout waiting for process permit",
+                        addr
+                    );
+                    PermitAcquisition::TimedOut
+                },
             }
         },
     }

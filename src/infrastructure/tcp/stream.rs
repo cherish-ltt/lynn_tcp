@@ -309,6 +309,38 @@ pub(crate) enum StreamAcceptor {
     SpateTls(Arc<tokio_rustls::TlsAcceptor>),
 }
 
+#[cfg(any(feature = "kcp-tls", feature = "spate-tls"))]
+async fn accept_udp_tls<T>(
+    acceptor: &tokio_rustls::TlsAcceptor,
+    stream: T,
+    ready_bytes: &[u8],
+    label: &str,
+    addr: SocketAddr,
+) -> Option<tokio_rustls::TlsStream<TransportFlush<T>>>
+where
+    T: AsyncRead + AsyncWrite + FlushToTransport + Unpin,
+{
+    match acceptor.accept(TransportFlush(stream)).await {
+        Ok(mut stream) => {
+            use tokio::io::AsyncWriteExt;
+            // TLS 1.3 clients need proof that the server accepted their final flight.
+            let ready = async {
+                stream.write_all(ready_bytes).await?;
+                stream.flush().await
+            }
+            .await;
+            if let Err(error) = ready {
+                warn!("{label} TLS readiness with {addr} failed: {error}");
+                return None;
+            }
+            Some(stream.into())
+        },
+        Err(error) => {
+            warn!("{label} TLS handshake with {addr} failed: {error}");
+            None
+        },
+    }
+}
 impl StreamAcceptor {
     /// Returns the configured TLS handshake deadline in seconds.
     #[cfg(feature = "tls")]
@@ -337,55 +369,29 @@ impl StreamAcceptor {
             Self::Plain => Some(stream),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls { acceptor, .. } => match stream {
-                LynnStream::Kcp(stream) => match acceptor.accept(TransportFlush(stream)).await {
-                    Ok(mut stream) => {
-                        use tokio::io::AsyncWriteExt;
-                        // TLS 1.3 clients need proof that the server accepted their final flight.
-                        let ready = async {
-                            stream
-                                .write_all(crate::infrastructure::kcp::TLS_READY)
-                                .await?;
-                            stream.flush().await
-                        }
-                        .await;
-                        if let Err(error) = ready {
-                            warn!("KCP TLS readiness with {addr} failed: {error}");
-                            return None;
-                        }
-                        Some(LynnStream::KcpTls(Box::new(stream.into())))
-                    },
-                    Err(error) => {
-                        warn!("KCP TLS handshake with {addr} failed: {error}");
-                        None
-                    },
-                },
+                LynnStream::Kcp(stream) => accept_udp_tls(
+                    acceptor,
+                    stream,
+                    crate::infrastructure::kcp::TLS_READY,
+                    "KCP",
+                    addr,
+                )
+                .await
+                .map(|s| LynnStream::KcpTls(Box::new(s))),
                 LynnStream::KcpTls(_) => Some(stream),
                 _ => None,
             },
             #[cfg(feature = "spate-tls")]
             Self::SpateTls(acceptor) => match stream {
-                LynnStream::Spate(stream) => match acceptor.accept(TransportFlush(*stream)).await {
-                    Ok(mut stream) => {
-                        use tokio::io::AsyncWriteExt;
-                        // TLS 1.3 clients need proof that the server accepted their final flight.
-                        let ready = async {
-                            stream
-                                .write_all(crate::infrastructure::spate::TLS_READY)
-                                .await?;
-                            stream.flush().await
-                        }
-                        .await;
-                        if let Err(error) = ready {
-                            warn!("Spate TLS readiness with {addr} failed: {error}");
-                            return None;
-                        }
-                        Some(LynnStream::SpateTls(Box::new(stream.into())))
-                    },
-                    Err(error) => {
-                        warn!("Spate TLS handshake with {addr} failed: {error}");
-                        None
-                    },
-                },
+                LynnStream::Spate(stream) => accept_udp_tls(
+                    acceptor,
+                    *stream,
+                    crate::infrastructure::spate::TLS_READY,
+                    "Spate",
+                    addr,
+                )
+                .await
+                .map(|s| LynnStream::SpateTls(Box::new(s))),
                 LynnStream::SpateTls(_) => Some(stream),
                 _ => None,
             },

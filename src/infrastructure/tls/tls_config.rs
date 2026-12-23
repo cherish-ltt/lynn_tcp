@@ -53,66 +53,45 @@ impl TlsServerConfig {
             send_half_rtt_data: false,
         }
     }
-
-    /// Enables mutual TLS: clients must present a certificate signed by the
-    /// CA stored in `client_ca_path`.
-    pub fn with_client_ca(mut self, client_ca_path: impl Into<String>) -> Self {
-        self.client_ca_path = Some(client_ca_path.into());
-        self
-    }
-
-    /// Sets the TLS handshake deadline in seconds; zero is rejected.
-    pub fn with_handshake_timeout_secs(mut self, handshake_timeout_secs: u64) -> Self {
-        self.handshake_timeout_secs = handshake_timeout_secs;
-        self
-    }
-
-    /// Sets the ALPN protocols advertised by the server.
-    pub fn with_alpn_protocols(mut self, alpn_protocols: Vec<Vec<u8>>) -> Self {
-        self.alpn_protocols = alpn_protocols;
-        self
-    }
-
-    /// Sets the maximum TLS record fragment size in bytes (32..=16389).
-    pub fn with_max_fragment_size(mut self, max_fragment_size: usize) -> Self {
-        self.max_fragment_size = Some(max_fragment_size);
-        self
-    }
-
-    /// Sets whether the client cipher-suite preference order is ignored.
-    // Mirrors the rustls bool option; the builder defaults to false.
-    // ast-grep-ignore: rust-no-visible-bool-argument
-    pub fn with_ignore_client_order(mut self, ignore_client_order: bool) -> Self {
-        self.ignore_client_order = ignore_client_order;
-        self
-    }
-
-    /// Sets the number of TLS 1.3 session tickets sent after the handshake.
-    pub fn with_tls13_tickets(mut self, tickets: usize) -> Self {
-        self.send_tls13_tickets = Some(tickets);
-        self
-    }
-
-    /// Sets the maximum number of TLS 1.3 tickets a client may request.
-    pub fn with_max_tls13_tickets(mut self, tickets: usize) -> Self {
-        self.max_tls13_tickets = Some(tickets);
-        self
-    }
-
-    /// Sets the maximum TLS 1.3 early data (0-RTT) accepted from clients in bytes; zero disables it.
-    pub fn with_max_early_data_size(mut self, max_early_data_size: u32) -> Self {
-        self.max_early_data_size = max_early_data_size;
-        self
-    }
-
-    /// Enables or disables sending application data before the client Finished (0.5-RTT).
-    // Mirrors the rustls bool option; the builder defaults to false.
-    // ast-grep-ignore: rust-no-visible-bool-argument
-    pub fn with_half_rtt_data(mut self, enabled: bool) -> Self {
-        self.send_half_rtt_data = enabled;
-        self
-    }
 }
+
+macro_rules! tls_setters {
+    ($ty:ty, $($(#[$meta:meta])* fn $method:ident($arg:ident: $arg_ty:ty) => $($field:ident).+ = $val:expr),* $(,)?) => {
+        impl $ty {
+            $(
+                $(#[$meta])*
+                pub fn $method(mut self, $arg: $arg_ty) -> Self {
+                    self.$($field).+ = $val;
+                    self
+                }
+            )*
+        }
+    };
+}
+
+tls_setters!(
+    TlsServerConfig,
+    /// Enables mutual TLS: clients must present a certificate signed by the CA stored in `client_ca_path`.
+    fn with_client_ca(client_ca_path: impl Into<String>) => client_ca_path = Some(client_ca_path.into()),
+    /// Sets the TLS handshake deadline in seconds; zero is rejected.
+    fn with_handshake_timeout_secs(handshake_timeout_secs: u64) => handshake_timeout_secs = handshake_timeout_secs,
+    /// Sets the ALPN protocols advertised by the server.
+    fn with_alpn_protocols(alpn_protocols: Vec<Vec<u8>>) => alpn_protocols = alpn_protocols,
+    /// Sets the maximum TLS record fragment size in bytes (32..=16389).
+    fn with_max_fragment_size(max_fragment_size: usize) => max_fragment_size = Some(max_fragment_size),
+    /// Sets whether the client cipher-suite preference order is ignored.
+    // ast-grep-ignore: rust-no-visible-bool-argument
+    fn with_ignore_client_order(ignore_client_order: bool) => ignore_client_order = ignore_client_order,
+    /// Sets the number of TLS 1.3 session tickets sent after the handshake.
+    fn with_tls13_tickets(tickets: usize) => send_tls13_tickets = Some(tickets),
+    /// Sets the maximum number of TLS 1.3 tickets a client may request.
+    fn with_max_tls13_tickets(tickets: usize) => max_tls13_tickets = Some(tickets),
+    /// Sets the maximum TLS 1.3 early data (0-RTT) accepted from clients in bytes; zero disables it.
+    fn with_max_early_data_size(max_early_data_size: u32) => max_early_data_size = max_early_data_size,
+    /// Enables or disables sending application data before the client Finished (0.5-RTT).
+    // ast-grep-ignore: rust-no-visible-bool-argument
+    fn with_half_rtt_data(enabled: bool) => send_half_rtt_data = enabled,
+);
 
 /// Client-side TLS configuration.
 ///
@@ -175,19 +154,6 @@ impl TlsClientConfigBuilder {
         Self::default()
     }
 
-    /// Uses the PEM CA file at `path` to verify the server certificate.
-    pub fn with_ca_cert_path(mut self, path: impl Into<String>) -> Self {
-        self.config.ca_cert_path = Some(path.into());
-        self
-    }
-
-    /// Overrides the SNI/server name used for verification. Defaults to the
-    /// IP literal of the server address.
-    pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
-        self.config.server_name = Some(name.into());
-        self
-    }
-
     /// Presents a client certificate (mutual TLS).
     pub fn with_client_auth(
         mut self,
@@ -199,46 +165,9 @@ impl TlsClientConfigBuilder {
         self
     }
 
-    /// DANGEROUS: disables server certificate verification. Only use in
-    /// trusted development environments.
+    /// DANGEROUS: disables server certificate verification. Only use in trusted development environments.
     pub fn with_danger_accept_invalid_certs(mut self) -> Self {
         self.config.danger_accept_invalid_certs = true;
-        self
-    }
-
-    /// Sets the ALPN protocols offered by the client.
-    pub fn with_alpn_protocols(mut self, alpn_protocols: Vec<Vec<u8>>) -> Self {
-        self.config.alpn_protocols = alpn_protocols;
-        self
-    }
-
-    /// Sets the maximum TLS record fragment size in bytes (32..=16389).
-    pub fn with_max_fragment_size(mut self, max_fragment_size: usize) -> Self {
-        self.config.max_fragment_size = Some(max_fragment_size);
-        self
-    }
-
-    /// Enables or disables sending the SNI server name.
-    // Mirrors the rustls bool option; SNI stays enabled by default.
-    // ast-grep-ignore: rust-no-visible-bool-argument
-    pub fn with_enable_sni(mut self, enable_sni: bool) -> Self {
-        self.config.enable_sni = enable_sni;
-        self
-    }
-
-    /// Enables or disables TLS 1.3 early data (0-RTT).
-    // Mirrors the rustls bool option; 0-RTT stays disabled by default.
-    // ast-grep-ignore: rust-no-visible-bool-argument
-    pub fn with_early_data(mut self, enable_early_data: bool) -> Self {
-        self.config.enable_early_data = enable_early_data;
-        self
-    }
-
-    /// Enables or disables TLS session resumption.
-    // Mirrors the rustls resumption toggle; `None` keeps the rustls default.
-    // ast-grep-ignore: rust-no-visible-bool-argument
-    pub fn with_session_resumption(mut self, enabled: bool) -> Self {
-        self.config.session_resumption = Some(enabled);
         self
     }
 
@@ -247,6 +176,27 @@ impl TlsClientConfigBuilder {
         self.config
     }
 }
+
+tls_setters!(
+    TlsClientConfigBuilder,
+    /// Uses the PEM CA file at `path` to verify the server certificate.
+    fn with_ca_cert_path(path: impl Into<String>) => config.ca_cert_path = Some(path.into()),
+    /// Overrides the SNI/server name used for verification. Defaults to the IP literal of the server address.
+    fn with_server_name(name: impl Into<String>) => config.server_name = Some(name.into()),
+    /// Sets the ALPN protocols offered by the client.
+    fn with_alpn_protocols(alpn_protocols: Vec<Vec<u8>>) => config.alpn_protocols = alpn_protocols,
+    /// Sets the maximum TLS record fragment size in bytes (32..=16389).
+    fn with_max_fragment_size(max_fragment_size: usize) => config.max_fragment_size = Some(max_fragment_size),
+    /// Enables or disables sending the SNI server name.
+    // ast-grep-ignore: rust-no-visible-bool-argument
+    fn with_enable_sni(enable_sni: bool) => config.enable_sni = enable_sni,
+    /// Enables or disables TLS 1.3 early data (0-RTT).
+    // ast-grep-ignore: rust-no-visible-bool-argument
+    fn with_early_data(enable_early_data: bool) => config.enable_early_data = enable_early_data,
+    /// Enables or disables TLS session resumption.
+    // ast-grep-ignore: rust-no-visible-bool-argument
+    fn with_session_resumption(enabled: bool) => config.session_resumption = Some(enabled),
+);
 
 #[cfg(test)]
 mod tests {
