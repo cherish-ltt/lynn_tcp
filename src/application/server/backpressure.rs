@@ -110,58 +110,36 @@ impl ResponseQuota {
         conn: &Arc<ConnectionQuota>,
         bytes: usize,
     ) -> Result<ResponseByteGuard, QuotaError> {
-        // Reserve global bytes lock-free; roll back if limit is exceeded.
-        let mut cur_global = self.global_used.0.load(Ordering::Acquire);
-        let next_global = loop {
-            let Some(next) = cur_global.checked_add(bytes) else {
-                return Err(QuotaError::GlobalFull);
-            };
-            if next > self.global_limit {
-                return Err(QuotaError::GlobalFull);
-            }
-            match self.global_used.0.compare_exchange_weak(
-                cur_global,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => cur_global = actual,
-            }
+        let prev_global = self.global_used.0.fetch_add(bytes, Ordering::AcqRel);
+        let Some(next_global) = prev_global.checked_add(bytes) else {
+            self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(QuotaError::GlobalFull);
         };
+        if next_global > self.global_limit {
+            self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(QuotaError::GlobalFull);
+        }
 
-        let allowed = if cur_global < self.threshold {
+        let allowed = if prev_global < self.threshold {
             self.hard_limit
         } else {
             self.base_limit
         };
 
-        // Reserve per-connection bytes lock-free; roll back global on failure without notifying self.
-        let mut cur_conn = conn.used.load(Ordering::Acquire);
-        let next_conn = loop {
-            let single_frame = cur_conn == 0 && bytes > allowed;
-            let Some(next) = cur_conn.checked_add(bytes) else {
-                self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
-                return Err(QuotaError::ConnectionFull);
-            };
-            if !single_frame && next > allowed {
-                self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
-                return Err(QuotaError::ConnectionFull);
-            }
-            match conn.used.compare_exchange_weak(
-                cur_conn,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => cur_conn = actual,
-            }
+        let prev_conn = conn.used.fetch_add(bytes, Ordering::AcqRel);
+        let single_frame = prev_conn == 0 && bytes > allowed;
+        let Some(next_conn) = prev_conn.checked_add(bytes) else {
+            conn.used.fetch_sub(bytes, Ordering::AcqRel);
+            self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(QuotaError::ConnectionFull);
         };
+        if !single_frame && next_conn > allowed {
+            conn.used.fetch_sub(bytes, Ordering::AcqRel);
+            self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(QuotaError::ConnectionFull);
+        }
 
         let frames = conn.frames.fetch_add(1, Ordering::Relaxed) + 1;
-        // Observe watermarks on reservation only when backpressure or large queues occur,
-        // or once per connection burst, avoiding 6 global histogram CAS loops per frame.
         if frames == 1 || frames.is_multiple_of(16) || next_conn >= self.base_limit / 2 {
             METRICS
                 .messages
