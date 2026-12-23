@@ -94,16 +94,17 @@ async fn write_slice(
 fn collect_extra_batch(
     rx: &mut Receiver<LynnUserSignal>,
     batch: &mut BytesMut,
-    guards: &mut Vec<ResponseByteGuard>,
+    accounted_bytes: &mut usize,
+    accounted_frames: &mut usize,
 ) -> u64 {
     let mut extra = 0u64;
-    batch.clear();
     while batch.len() < MAX_BATCH_BYTES {
         match rx.try_recv() {
             Ok(LynnUserSignal::SendResponse(next)) => {
                 batch.extend_from_slice(&next.bytes);
                 if let Some(guard) = next.quota {
-                    guards.push(guard);
+                    *accounted_bytes += guard.disarm();
+                    *accounted_frames += 1;
                 }
                 extra += 1;
             },
@@ -117,20 +118,43 @@ fn collect_extra_batch(
     extra
 }
 
+struct BatchQuotaGuard<'a> {
+    quota: &'a crate::application::server::backpressure::ResponseQuota,
+    conn: &'a ConnectionQuota,
+    bytes: usize,
+    frames: usize,
+}
+
+impl Drop for BatchQuotaGuard<'_> {
+    fn drop(&mut self) {
+        self.quota.release_batch(self.conn, self.bytes, self.frames);
+    }
+}
+
 async fn write_coalesced(
     write_half: &mut BoxedWriteHalf,
     first: ResponseFrame,
     rx: &mut Receiver<LynnUserSignal>,
     batch: &mut BytesMut,
     writer_tasks: &ServerTasks,
+    quota: &crate::application::server::backpressure::ResponseQuota,
+    conn_quota: &ConnectionQuota,
 ) -> std::io::Result<()> {
-    let first_guard = first.quota;
+    let mut release = BatchQuotaGuard {
+        quota,
+        conn: conn_quota,
+        bytes: first.quota.map_or(0, ResponseByteGuard::disarm),
+        frames: 0,
+    };
+    if release.bytes > 0 {
+        release.frames = 1;
+    }
     write_half
         .write_all(&first.bytes)
         .await
         .map_err(|e| fail_write(e, 1, writer_tasks))?;
-    let mut guards = Vec::new();
-    let extra = collect_extra_batch(rx, batch, &mut guards);
+    batch.clear();
+    let extra = collect_extra_batch(rx, batch, &mut release.bytes, &mut release.frames);
     let total = 1 + extra;
     let rest = async {
         if extra > 0 {
@@ -140,8 +164,7 @@ async fn write_coalesced(
     }
     .await;
     rest.map_err(|e| fail_write(e, total, writer_tasks))?;
-    drop(first_guard);
-    drop(guards);
+    drop(release);
     METRICS.messages.sent_total.inc_by(total as f64);
     Ok(())
 }
@@ -166,6 +189,8 @@ impl LynnUser {
         backpressure: Backpressure,
     ) -> (Self, JoinHandle<std::io::Result<()>>, watch::Receiver<bool>) {
         let connection_quota = backpressure.quota.connection_state();
+        let writer_quota = backpressure.quota.clone();
+        let writer_conn_quota = connection_quota.clone();
         let (tx, mut rx) = channel(channel_size);
         let (close, closed) = watch::channel(false);
         let writer_tasks = tasks.clone();
@@ -197,6 +222,8 @@ impl LynnUser {
                         &mut rx,
                         &mut batch,
                         &writer_tasks,
+                        &writer_quota,
+                        &writer_conn_quota,
                     )
                     .await?;
                 }

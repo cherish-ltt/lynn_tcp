@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -56,13 +56,31 @@ pub(crate) enum EnqueueOutcome {
     Closed,
 }
 
+#[repr(align(64))]
+struct AlignedAtomic(AtomicUsize);
+
 /// Shared response-byte budget for one server instance.
+///
+/// Uses lock-free atomics for global and per-connection byte accounting so
+/// concurrent readers/writers never serialize on a global mutex on the hot path.
+/// Waiters increment `waiters` before parking; releases only call `notify_waiters`
+/// when at least one waiter is present.
 pub(crate) struct ResponseQuota {
     base_limit: usize,
     hard_limit: usize,
     global_limit: usize,
-    global_used: Mutex<usize>,
+    threshold: usize,
+    global_used: AlignedAtomic,
+    waiters: AlignedAtomic,
     notify: Notify,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ResponseQuota {
@@ -71,7 +89,9 @@ impl ResponseQuota {
             base_limit,
             hard_limit,
             global_limit,
-            global_used: Mutex::new(0),
+            threshold: global_limit / 4 * 3,
+            global_used: AlignedAtomic(AtomicUsize::new(0)),
+            waiters: AlignedAtomic(AtomicUsize::new(0)),
             notify: Notify::new(),
         })
     }
@@ -84,57 +104,98 @@ impl ResponseQuota {
         })
     }
 
-    fn threshold(&self) -> usize {
-        self.global_limit / 4 * 3
-    }
-
-    fn lock_used(&self) -> std::sync::MutexGuard<'_, usize> {
-        self.global_used
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
+    #[inline(always)]
     fn try_reserve(
         self: &Arc<Self>,
         conn: &Arc<ConnectionQuota>,
         bytes: usize,
     ) -> Result<ResponseByteGuard, QuotaError> {
-        let mut used = self.lock_used();
-        let Some(next_global) = used.checked_add(bytes) else {
-            return Err(QuotaError::GlobalFull);
+        // Reserve global bytes lock-free; roll back if limit is exceeded.
+        let mut cur_global = self.global_used.0.load(Ordering::Acquire);
+        let next_global = loop {
+            let Some(next) = cur_global.checked_add(bytes) else {
+                return Err(QuotaError::GlobalFull);
+            };
+            if next > self.global_limit {
+                return Err(QuotaError::GlobalFull);
+            }
+            match self.global_used.0.compare_exchange_weak(
+                cur_global,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur_global = actual,
+            }
         };
-        if next_global > self.global_limit {
-            return Err(QuotaError::GlobalFull);
-        }
-        let allowed = if *used < self.threshold() {
+
+        let allowed = if cur_global < self.threshold {
             self.hard_limit
         } else {
             self.base_limit
         };
-        let conn_used = conn.used.load(Ordering::Acquire);
-        let single_frame = conn_used == 0 && bytes > allowed;
-        let Some(next_conn) = conn_used.checked_add(bytes) else {
-            return Err(QuotaError::ConnectionFull);
+
+        // Reserve per-connection bytes lock-free; roll back global on failure without notifying self.
+        let mut cur_conn = conn.used.load(Ordering::Acquire);
+        let next_conn = loop {
+            let single_frame = cur_conn == 0 && bytes > allowed;
+            let Some(next) = cur_conn.checked_add(bytes) else {
+                self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+                return Err(QuotaError::ConnectionFull);
+            };
+            if !single_frame && next > allowed {
+                self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+                return Err(QuotaError::ConnectionFull);
+            }
+            match conn.used.compare_exchange_weak(
+                cur_conn,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur_conn = actual,
+            }
         };
-        if !single_frame && next_conn > allowed {
-            return Err(QuotaError::ConnectionFull);
+
+        let frames = conn.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        // Observe watermarks on reservation only when backpressure or large queues occur,
+        // or once per connection burst, avoiding 6 global histogram CAS loops per frame.
+        if frames == 1 || frames.is_multiple_of(16) || next_conn >= self.base_limit / 2 {
+            METRICS
+                .messages
+                .global_response_bytes
+                .observe(next_global as f64);
+            METRICS
+                .messages
+                .response_queue_bytes
+                .observe(next_conn as f64);
+            METRICS.messages.response_queue_len.observe(frames as f64);
         }
-        *used = next_global;
-        conn.used.store(next_conn, Ordering::Release);
-        let frames = conn.frames.fetch_add(1, Ordering::AcqRel) + 1;
-        METRICS
-            .messages
-            .global_response_bytes
-            .observe(next_global as f64);
-        METRICS
-            .messages
-            .response_queue_bytes
-            .observe(next_conn as f64);
-        METRICS.messages.response_queue_len.observe(frames as f64);
         Ok(ResponseByteGuard {
             conn: conn.clone(),
             bytes,
         })
+    }
+
+    #[inline(always)]
+    fn release_global(&self, bytes: usize) {
+        self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
+        if self.waiters.0.load(Ordering::Acquire) > 0 {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Releases `total_bytes` across `frame_count` frames for `conn` in one atomic pass.
+    #[inline(always)]
+    pub(crate) fn release_batch(&self, conn: &ConnectionQuota, total_bytes: usize, frame_count: usize) {
+        if frame_count == 0 {
+            return;
+        }
+        conn.used.fetch_sub(total_bytes, Ordering::AcqRel);
+        conn.frames.fetch_sub(frame_count, Ordering::Relaxed);
+        self.release_global(total_bytes);
     }
 
     pub(crate) async fn acquire(
@@ -149,6 +210,10 @@ impl ResponseQuota {
             Err(error) => error,
         };
         METRICS.messages.backpressure_wait_total.inc();
+        let _waiter = {
+            self.waiters.0.fetch_add(1, Ordering::AcqRel);
+            WaiterGuard(&self.waiters.0)
+        };
         let started = Instant::now();
         let deadline = timeout.map(|duration| started + duration);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -203,25 +268,23 @@ pub(crate) struct ResponseByteGuard {
     bytes: usize,
 }
 
+impl ResponseByteGuard {
+    /// Disarms this guard and returns its accounted byte size for batched release.
+    #[inline(always)]
+    pub(crate) fn disarm(mut self) -> usize {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        bytes
+    }
+}
+
 impl Drop for ResponseByteGuard {
+    #[inline(always)]
     fn drop(&mut self) {
-        let quota = &self.conn.quota;
-        let mut used = quota.lock_used();
-        *used = used.saturating_sub(self.bytes);
-        let previous = self.conn.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        let remaining = previous.saturating_sub(self.bytes);
-        let frames = self
-            .conn
-            .frames
-            .fetch_sub(1, Ordering::AcqRel)
-            .saturating_sub(1);
-        METRICS.messages.global_response_bytes.observe(*used as f64);
-        METRICS
-            .messages
-            .response_queue_bytes
-            .observe(remaining as f64);
-        METRICS.messages.response_queue_len.observe(frames as f64);
-        quota.notify.notify_waiters();
+        if self.bytes == 0 {
+            return;
+        }
+        self.conn.quota.release_batch(&self.conn, self.bytes, 1);
     }
 }
 
