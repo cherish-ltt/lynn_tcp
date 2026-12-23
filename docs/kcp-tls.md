@@ -2,7 +2,7 @@
 
 ## 概述
 
-`kcp-tls` 在本项目可靠、有序的 KCP 字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 kcp-ovo 0.11.0、tokio-rustls 0.26.5 和 rustls 0.23.45，不引入新的密码库。
+`kcp-tls` 在本项目可靠、有序的 KCP 字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 kcp-ovo 0.12.0、tokio-rustls 0.26.5 和 rustls 0.23.45，不引入新的密码库。
 
 该模式适合已根据目标网络实测选择 KCP，同时需要业务内容保护和证书身份校验的应用。没有 UDP 需求时仍可使用 TCP+TLS。TLS-over-KCP 不认证外层 KCP 控制报文，不是完整的安全 UDP 协议，也不提供抗 DoS 或业务交付保证。
 

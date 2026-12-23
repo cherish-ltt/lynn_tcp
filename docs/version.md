@@ -1,5 +1,34 @@
 # Version Note
 
+### v2.12.0
+
+#### v2.12.0
+
+Release notes dated 2026-12-23. This minor release optimizes high-concurrency hot paths and removes cross-layer boilerplate (#121), and upgrades the optional `kcp-ovo` dependency to `=0.12.0`: `ResponseQuota` moves to lock-free cache-line-aligned atomics with batched write release, inline single-target replies avoid semaphore/activity contention and per-frame allocations, and the client `write_pump` coalesces ready frames without adding ping-pong latency. Public APIs, default runtime settings, wire formats, and other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.12.0.md).
+
+1.perf — lock-free response byte quota, inline fast path, and client write coalescing (#121)
+
+- Replace `ResponseQuota`'s global `Mutex<usize>` with 64-byte-aligned `AtomicUsize` counters (`fetch_add`/`fetch_sub`), only invoke `notify_waiters()` when `waiters > 0`, and reduce hot-path watermark histogram sampling to queue entry, every 16th frame, or high-watermark crossings.
+- Add `ResponseByteGuard::disarm()` and `BatchQuotaGuard` so `LynnUser`'s `write_coalesced` releases the entire coalesced batch's byte quota in one atomic update without allocating `Vec<ResponseByteGuard>`.
+- Split inline dispatch into `try_finish_inline_sync` / `complete_pending_inline`: middleware-free requests completing synchronously on the first poll enqueue directly onto the single self-target while holding `admission`, bypassing `task_slots` semaphore contention, `Activity` atomic churn, and per-frame `Vec<SocketAddr>` / `ResponseTarget` clones.
+- Add non-blocking frame coalescing (up to 64 KiB) in client `write_pump` via `try_recv` after receiving the first frame, cutting pipelined `sendto` syscalls without delaying single-frame ping-pong traffic.
+- Measured on Apple M1 Pro (loopback TCP, 128 B payload, 2s warmup + 5s measured, default config): Model 2 pipelined throughput increased to 2.31M resp/s at c=64 (3.08x), 2.24M resp/s at c=256 (2.99x), and stabilized at 1.09M resp/s at c=1024; Model 1 ping-pong latency remained unchanged.
+
+2.refactor — cross-layer deduplication (#121)
+
+- Extract `wait_with_heartbeat` to unify 3 heartbeat-refreshing timed wait loops across `backpressure.rs` and `server_common.rs`.
+- Deduplicate common validation/target preparation across sync and timed-wait send paths in `BroadcastHandle` and `SessionHandle`.
+- Extract generic `accept_udp_tls` / `connect_udp_tls` helpers shared by `kcp-tls` and `spate-tls`.
+- Introduce `tls_setters!` macro in `tls_config.rs` to fold 16 TLS builder setters.
+
+3.build — upgrade `kcp-ovo` to `=0.12.0`
+
+- Bump optional `kcp-ovo` in `Cargo.toml` / `Cargo.lock` from `=0.11.0` to `=0.12.0` (100% API and 28-byte wire-format compatible; `lynn_tcp` continues using `core::kcp::Kcp` directly). Sync `docs/kcp.md`, `docs/kcp-tls.md`, `docs/configuration.md`, bilingual READMEs, and `AGENTS.md`.
+
+4.compatibility
+
+- Fully backward compatible: no public API, feature flag, config default, or wire protocol changes. Applications directly passing `kcp-ovo` config types should upgrade to `0.12.0` or use `lynn_kcp::KcpOptions`. Toolchain and all other pinned dependencies remain identical to v2.11.0.
+
 ### v2.11.0
 
 #### v2.11.0

@@ -658,3 +658,10 @@ docs/
 - 将背压安全闭环与响应字节预算（Issue #118 / #119，§10.43）以及 `spate-udp` 0.2.2026122208 升级（§10.42 / §10.44）随 `v2.11.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.11.0`，`spate-udp` 锁定 `=0.2.2026122208`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.11.0`）保持不变。
 - 同步新增 `docs/update_logs/v2.11.0.md`，更新 `docs/version.md`、双语 README（v2.11.0 亮点与 `=2.11.0` 依赖片段）、`docs/quickstart.md`、`docs/kcp.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
 - 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.11.0` tag 触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。
+
+### 10.46 v2.12.0 热路径无锁优化、跨层去重与发布记录
+
+- 将无锁响应字节配额（64B 对齐 `AtomicUsize` + 按需 `Notify` + 批量配额释放 `BatchQuotaGuard`）、服务端内联单目标零分配快路径（跳过 `task_slots` 信号量与 `Activity` 原子争用）、客户端 `write_pump` 非阻塞写合并（上限 64 KiB）以及跨层重复逻辑精简（`wait_with_heartbeat`、`BroadcastHandle`/`SessionHandle` 准备合并、`accept_udp_tls`/`connect_udp_tls`、`tls_setters!` 宏，PR #121）随 `v2.12.0` 发布。
+- `Cargo.toml` / `Cargo.lock` 版本升级至 `2.12.0`，可选 `kcp-ovo` 升级锁定至 `=0.12.0`，其余工具链与锁定依赖与 `v2.11.0` 一致（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`spate-udp =0.2.2026122208`）。
+- 同步新增 `docs/update_logs/v2.12.0.md`，更新 `docs/version.md`、双语 README（v2.12.0 亮点与 `=2.12.0` 依赖片段）、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/kcp-tls.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
+- 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.12.0` tag 触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。

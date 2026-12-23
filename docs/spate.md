@@ -26,7 +26,7 @@ CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,serv
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.11.0", features = ["spate"] }
+lynn_tcp = { version = "=2.12.0", features = ["spate"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 

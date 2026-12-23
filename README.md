@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-最新版本：v2.11.0 — 背压安全闭环：处理许可与响应字节预算支持等待、动态借用与超时保护，并升级 spate-udp 至 0.2.2026122208（#118, #119），详见 [v2.11.0 变更日志](docs/update_logs/v2.11.0.md) 与 [版本历史](docs/version.md)。
+最新版本：v2.12.0 — 无锁响应字节配额、服务端内联快路径与客户端写合并优化（Model 2 流水线吞吐最高达 231 万 resp/s / 3.08x）、跨层去重精简（#121），并升级 `kcp-ovo` 至 `0.12.0`，详见 [v2.12.0 变更日志](docs/update_logs/v2.12.0.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.11.0"
+lynn_tcp = "=2.12.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

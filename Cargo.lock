@@ -692,9 +692,9 @@ dependencies = [
 
 [[package]]
 name = "kcp-ovo"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71c27547da6448d1cea63d16ede54d63845ca61134e1a4544cb3a56f0baff736"
+checksum = "594d63e52090d2cdadc971b39f35e9e3c4f45b938593f70f3d7443de7a68e8e1"
 dependencies = [
  "bytes",
  "dashmap",
@@ -738,7 +738,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lynn_tcp"
-version = "2.11.0"
+version = "2.12.0"
 dependencies = [
  "bytes",
  "crossbeam-deque",
