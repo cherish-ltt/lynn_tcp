@@ -176,7 +176,7 @@ The **`echo_server_client`** and **`multi_route_service`** examples are the best
 | Benchmarks | [docs/benchmarks.md](docs/benchmarks.md) |
 | FAQ | [docs/faq.md](docs/faq.md) |
 | Version history and changelogs | [docs/version.md](docs/version.md) / [docs/update_logs/](docs/update_logs/) |
-| Performance comparisons and validation archives | [KCP](docs/kcp-performance.md) / [KCP+TLS](docs/kcp-tls-performance.md) / [Spate](docs/spate-performance.md) |
+| Performance comparisons and validation archives | [TCP / KCP / Spate (Plain & TLS) Comparison](docs/transport-performance.md) |
 
 ---
 

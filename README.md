@@ -176,7 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 基准测试 | [docs/benchmarks.md](docs/benchmarks.md) |
 | 常见问题 | [docs/faq.md](docs/faq.md) |
 | 版本历史与更新日志 | [docs/version.md](docs/version.md) / [docs/update_logs/](docs/update_logs/) |
-| 性能对照与验证存档 | [KCP](docs/kcp-performance.md) / [KCP+TLS](docs/kcp-tls-performance.md) / [Spate](docs/spate-performance.md) |
+| 性能对照与验证存档 | [TCP / KCP / Spate（明文与 TLS）性能对照](docs/transport-performance.md) |
 
 ---
 

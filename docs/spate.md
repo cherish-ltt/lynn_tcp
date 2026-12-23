@@ -179,7 +179,7 @@ cargo test --locked --all-features --lib infrastructure::spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/spate_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate，并输出结构化 JSON 与 manifest；Debian 13 下 `0.1.0` 基线 132 轮对照见 [Spate 性能对照](spate-performance.md)，`0.1.2026121723` 与 `0.1.2026121818` 升级回归与 132 轮三方复测分别见 [spate-udp 0.1.2026121723 升级复测](spate-v0.1.2026121723-validation.md) 与 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。结果均只适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
+`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/transport_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate（明文与 TLS 1.3），最新同条件水平对照见 [传输性能对照](transport-performance.md)；历史 `0.1.2026121723` 与 `0.1.2026121818` 升级回归与 132 轮三方复测分别见 [spate-udp 0.1.2026121723 升级复测](spate-v0.1.2026121723-validation.md) 与 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。结果均只适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
 
 回归覆盖：
 
@@ -199,7 +199,7 @@ LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --m
 - [特性与配置](configuration.md)
 - [服务端限时排空](graceful-shutdown.md)
 - [原会话定向发送与关闭观察](session-handles.md)
-- [Spate 性能对照](spate-performance.md)
+- [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
 - [0.1.2026121723 升级验证](spate-v0.1.2026121723-validation.md)
 - [0.1.2026121818 升级验证](spate-v0.1.2026121818-validation.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)

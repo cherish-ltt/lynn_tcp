@@ -122,10 +122,11 @@ cargo check --locked --no-default-features --features server,spate-tls --all-tar
 
 回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝与模式不匹配、TLS 1.3/full handshake、密文篡改与跨连接重放、close_notify/异常截断、丢包/重复/乱序/延迟代理、客户端加密确认/状态代次/重试耗尽/owner 取消、慢握手与总期限、服务端排空（含待决半握手取消、缺失响应 ACK 超时、observer/驱动释放）及原会话私发隔离；`tests/configurable_transport_config.rs` 覆盖 Spate+TLS 多流配置显式拒绝。CI 保留不启用 `spate-tls` 的 `client,server,spate,tls` 拒绝分支，并分别构建默认、全 feature 和 `spate-tls` 独立角色组合。
 
-本功能未附独立进程性能对照；上述回归与回环测试不能证明公网、Windows、长期压力或抗 DoS 能力，也不能作为 Spate+TLS 相对 TCP+TLS/KCP+TLS 的性能结论。
+TCP / KCP / Spate（明文与 TLS 1.3）在 `tc netem` 下的同条件水平对照见 [传输性能对照](transport-performance.md)；上述回归与回环测试不能证明公网、Windows、长期压力或抗 DoS 能力。
 
 ## 相关文档
 
+- [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
 - [Spate UDP 传输](spate.md)
 - [TLS 1.3 传输加密](tls.md)
 - [KCP + TLS 1.3](kcp-tls.md)

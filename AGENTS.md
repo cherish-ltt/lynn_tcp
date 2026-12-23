@@ -300,14 +300,12 @@ docs/
 ├── faq.md              # 常见问题
 ├── kcp.md              # KCP 配置、迁移、建议场景与验证契约
 ├── kcp-tls.md          # TLS-over-KCP 配置、迁移、认证和资源边界
-├── kcp-tls-performance.md # KCP/TCP+TLS/KCP+TLS 独立进程性能对照
-├── kcp-performance.md  # KCP 参数及同条件性能研究
+├── transport-performance.md # TCP/KCP/Spate（明文与 TLS 1.3）tc netem 水平性能对照
 ├── kcp-v0.6.0-validation.md # kcp-ovo 0.5.2/0.6.0 配对复测
 ├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
 ├── kcp-v0.11.0-validation.md # kcp-ovo 0.11.0 升级验证与 132 轮三方复测
 ├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
 ├── spate-tls.md        # TLS-over-Spate 配置、认证、期限与原生限制边界
-├── spate-performance.md # TCP/KCP(fast)/Spate (0.1.0) Debian 13 tc netem 弱网基线对照
 ├── spate-v0.1.2026121723-validation.md # spate-udp 0.1.2026121723 升级验证与 132 轮三方复测
 ├── spate-v0.1.2026121818-validation.md # spate-udp 0.1.2026121818 升级验证与 132 轮三方复测
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
@@ -665,3 +663,9 @@ docs/
 - `Cargo.toml` / `Cargo.lock` 版本升级至 `2.12.0`，可选 `kcp-ovo` 升级锁定至 `=0.12.0`，其余工具链与锁定依赖与 `v2.11.0` 一致（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`spate-udp =0.2.2026122208`）。
 - 同步新增 `docs/update_logs/v2.12.0.md`，更新 `docs/version.md`、双语 README（v2.12.0 亮点与 `=2.12.0` 依赖片段）、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/kcp-tls.md`、`docs/spate.md`、`docs/tls.md` 与 `AGENTS.md`；不修改历史 `docs/update_logs/`、历史 `docs/version.md` 或性能存档。
 - 发布前执行 `cargo fmt --all -- --check`、严格 Clippy（默认与 `--all-features`）、`cargo test --locked`、`cargo test --locked --all-features` 与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.12.0` tag 触发 `cargo-publish.yml` 与 `release.yml`，GitHub Release 和 crates.io 发布结果必须分别核实。
+
+### 10.47 kcp-ovo 0.14.0 升级、标准化基准复跑与传输性能对照整合
+
+- 将可选依赖 `kcp-ovo` 从 `=0.12.0` 升级至 `=0.14.0`（上游 0.13.0 对齐原版 C KCP 24 字节小端报文头与单调相对时钟，0.14.0 新增原生多段合包收发）；适配层新增 `validate_datagram` 支持单段与多段合包逐段校验（声明长度、同 conv 与分片上限），`KCP_HEADER_OVERHEAD = 24`，`mtu` 合法下限调整为 `25..=65507`（`mss = mtu - 24`）；注意 24 字节小端线格式与 0.12.x 及更早版本的 28 字节大端报文不互通。
+- 在 Apple M1 Pro（macOS 回环，128 B 载荷，3s 预热 + 10s 测量，64/256/1024/4096 并发）重跑标准化基准并存档至 `docs/benchmark/v2.12.0-apple-m1-pro.json`，同步更新 `docs/benchmarks.md` 并将 `2026.12.19`（v2.8.0）存档折叠保留。
+- 新增 `benches/transport_compare.py`，在 OrbStack Debian 13 arm64 VM 下使用 `tc netem` 重跑 TCP / KCP(fast) / Spate 的明文与 TLS 1.3 六种传输对照（19 场景 × 2 并发 × 6 传输 = 228 格，存档 `docs/benchmark/v2.12.0-arm64-transport-compare.json`），将原 `kcp-performance.md`、`kcp-tls-performance.md`、`spate-performance.md` 合并精简为单一文档 `docs/transport-performance.md`（同步双语 README、专题文档与本节登记，保留所有历史 JSON 存档与 `*-validation.md`）。
