@@ -28,7 +28,25 @@ git pull && cargo bench --bench benchmark -- --json docs/benchmark/v<版本>-<�
 
 运行前确认文件描述符上限能满足最高并发档位（`ulimit -n 65535`；基准启动时也会自动提升至硬上限）。跑完后将 JSON 存档到 `docs/benchmark/`（命名 `v<版本>-<机型>.json`），并在**同一提交**中更新本页结果表（见 [AGENTS.md](../AGENTS.md) §10.3）。
 
-**结果 — v2.8.0 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.12.19**
+**结果 — v2.12.0 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.12.23**
+
+[原始 JSON](benchmark/v2.12.0-apple-m1-pro.json)
+
+| 模型 | 客户端 | 载荷 (B) | 吞吐 (resp/s) | 平均 RTT (ms) | p50 (ms) | p95 (ms) | p99 (ms) |
+|:-----|-------:|---------:|--------------:|--------------:|---------:|---------:|---------:|
+| 1 (ping-pong) | 64   | 128 | **88,493**    | 0.723  | 0.706  | 0.879  | 1.088  |
+| 1 (ping-pong) | 256  | 128 | **87,054**    | 2.941  | 2.852  | 3.281  | 4.295  |
+| 1 (ping-pong) | 1024 | 128 | **83,778**    | 12.221 | 11.942 | 13.621 | 21.637 |
+| 1 (ping-pong) | 4096 | 128 | **80,381**    | 50.933 | 50.455 | 54.023 | 86.012 |
+| 2 (流水线)    | 64   | 128 | **2,299,494** | —      | —      | —      | —      |
+| 2 (流水线)    | 256  | 128 | **2,083,987** | —      | —      | —      | —      |
+| 2 (流水线)    | 1024 | 128 | **1,610,376** | —      | —      | —      | —      |
+| 2 (流水线)    | 4096 | 128 | **1,271,699** | —      | —      | —      | —      |
+
+> 📊 以上为同台 Apple M1 Pro 上的回环单机实测数据（每格 3s 预热 + 10s 测量）。Model-2 在 64 / 256 / 1024 / 4096 并发分别达到 **2,299,494**（较 v2.8.0 **3.20×**）、**2,083,987**（**2.90×**）、**1,610,376**（**1.67×**）与 **1,271,699 resp/s**（**3.43×**）；Model-1 在 4096 并发吞吐提升至 **80,381 resp/s**（+11.0%），p99 尾延迟从 `276.204 ms` 降至 `86.012 ms`。
+
+<details>
+<summary>结果 — v2.8.0 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.12.19</summary>
 
 [原始 JSON](benchmark/v2.8.0-apple-m1-pro.json)
 
@@ -44,6 +62,8 @@ git pull && cargo bench --bench benchmark -- --json docs/benchmark/v<版本>-<�
 | 2 (流水线)    | 4096 | 128 | **370,679** | —      | —      | —      | —       |
 
 > 📊 以上为同台 Apple M1 Pro 上的回环单机实测数据（每格 3s 预热 + 10s 测量）。Model-2 在 1024 并发达到 **961,845 resp/s**（较 v2.0.0-rc.3 提升 **6.70×**），且 4096 并发以 **370,679 resp/s** 稳定跑完（较 v2.0.0-rc.3 提升 **11.60×**）；Model-1 在 256 与 1024 并发下 p99 尾延迟分别降至 `3.968 ms` 与 `14.766 ms`。
+
+</details>
 
 <details>
 <summary>结果 — v2.0.0-rc.3 — Apple M1 Pro（8 逻辑核：6 性能核 + 2 能效核，16 GB）、macOS、回环 — 2026.09.05</summary>
@@ -127,9 +147,7 @@ cargo bench --bench benchmark -- --json results.json
 
 专项性能对照与复测方法：
 
-- [KCP 性能研究](kcp-performance.md)
-- [KCP/TCP+TLS/KCP+TLS 独立进程对照](kcp-tls-performance.md)
-- [TCP/KCP(fast)/Spate tc netem 基线对照](spate-performance.md)
+- [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
 - [中间件独立进程性能对照](middleware-performance.md)
 
 ## 相关文档
