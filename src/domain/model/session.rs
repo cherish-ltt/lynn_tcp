@@ -196,6 +196,31 @@ impl SessionHandle {
         self.0.observer.clone()
     }
 
+    fn prepare_send(&self, method_id: u16, payload: Bytes) -> Result<(HandlerResult, bool)> {
+        let result = HandlerResult::new_with_send(method_id, payload, vec![])?;
+        let closed = self.0.observer.is_closed()
+            || *self.0.removed.borrow()
+            || self.0.removed.has_changed().is_err();
+        Ok((result, closed))
+    }
+
+    fn build_target(&self, mut result: HandlerResult) -> Option<(Bytes, ResponseTarget)> {
+        let sender = self.0.sender.upgrade()?;
+        result.set_marks(self.0.marks.0, self.0.marks.1);
+        let frame = result
+            .get_response_bytes()
+            .expect("send result has a frame");
+        let target = ResponseTarget {
+            sender,
+            conn: self.0.conn.clone(),
+            quota: self.0.backpressure.quota.clone(),
+            close: self.0.close.clone(),
+            last_active: self.0.last_active.clone(),
+            tasks: self.0.tasks.clone(),
+        };
+        Some((frame, target))
+    }
+
     /// Attempts one bounded enqueue without waiting for capacity.
     ///
     /// Concurrent closure may discard an accepted frame. Once closure has been
@@ -205,27 +230,11 @@ impl SessionHandle {
     /// # Errors
     /// Returns `LynnError::Protocol` for payloads exceeding 10 MiB minus 5 bytes.
     pub fn try_send(&self, method_id: u16, payload: Bytes) -> Result<SessionSendOutcome> {
-        let mut result = HandlerResult::new_with_send(method_id, payload, vec![])?;
+        let (result, is_closed) = self.prepare_send(method_id, payload)?;
         let admission = self.0.tasks.try_admit();
-        let outcome = if admission.is_none()
-            || self.0.observer.is_closed()
-            || *self.0.removed.borrow()
-            || self.0.removed.has_changed().is_err()
-        {
+        let outcome = if admission.is_none() || is_closed {
             SessionSendOutcome::Closed
-        } else if let Some(sender) = self.0.sender.upgrade() {
-            result.set_marks(self.0.marks.0, self.0.marks.1);
-            let frame = result
-                .get_response_bytes()
-                .expect("send result has a frame");
-            let target = ResponseTarget {
-                sender,
-                conn: self.0.conn.clone(),
-                quota: self.0.backpressure.quota.clone(),
-                close: self.0.close.clone(),
-                last_active: self.0.last_active.clone(),
-                tasks: self.0.tasks.clone(),
-            };
+        } else if let Some((frame, target)) = self.build_target(result) {
             match target.try_enqueue(frame) {
                 Ok(()) => SessionSendOutcome::Enqueued,
                 Err(TryEnqueueError::Full) => SessionSendOutcome::Full,
@@ -252,28 +261,12 @@ impl SessionHandle {
         payload: Bytes,
         timeout: Duration,
     ) -> Result<SessionSendOutcome> {
-        let mut result = HandlerResult::new_with_send(method_id, payload, vec![])?;
+        let (result, is_closed) = self.prepare_send(method_id, payload)?;
         let admission = self.0.tasks.admit_wait();
         let mut attempted = false;
-        let outcome = if admission.is_none()
-            || self.0.observer.is_closed()
-            || *self.0.removed.borrow()
-            || self.0.removed.has_changed().is_err()
-        {
+        let outcome = if admission.is_none() || is_closed {
             SessionSendOutcome::Closed
-        } else if let Some(sender) = self.0.sender.upgrade() {
-            result.set_marks(self.0.marks.0, self.0.marks.1);
-            let frame = result
-                .get_response_bytes()
-                .expect("send result has a frame");
-            let target = ResponseTarget {
-                sender,
-                conn: self.0.conn.clone(),
-                quota: self.0.backpressure.quota.clone(),
-                close: self.0.close.clone(),
-                last_active: self.0.last_active.clone(),
-                tasks: self.0.tasks.clone(),
-            };
+        } else if let Some((frame, target)) = self.build_target(result) {
             attempted = true;
             match target
                 .enqueue_wait(frame, Some(timeout), TimeoutAction::Drop)
