@@ -1,5 +1,25 @@
 # Version Note
 
+### v2.13.0
+
+#### v2.13.0
+
+Release notes dated 2026-12-23. This minor release upgrades both optional UDP transport dependencies to **`kcp-ovo =0.14.0`** (standard 24-byte little-endian KCP header, monotonic clock, and native multi-segment coalescing) and **`spate-udp =0.2.2026122315`**, reruns the standardized Apple M1 Pro benchmark and the 6-transport (`TCP`/`KCP`/`Spate` plain & TLS 1.3) Debian 13 `tc netem` comparison, and consolidates performance documentation. See the [full changelog](update_logs/v2.13.0.md) and [transport comparison](transport-performance.md).
+
+1.build / feat — upgrade `kcp-ovo` to `=0.14.0`
+
+- Pin `kcp-ovo = "=0.14.0"` (`default-features = false`), adapting `src/infrastructure/kcp/` for 24-byte headers (`KCP_HEADER_OVERHEAD = 24`, valid MTU `25..=65507`, `mss = mtu - 24`) and multi-segment coalesced UDP datagram validation (`validate_datagram` checking declared segment lengths, matching `conv`, and fragment bounds; initial HELLO remains single-segment).
+- **Wire-format note**: `kcp-ovo 0.13.0+` 24-byte little-endian frames are not wire-compatible with `v2.12.0` and earlier 28-byte big-endian frames; upgrade both KCP endpoints together.
+
+2.build — upgrade `spate-udp` to `=0.2.2026122315`
+
+- Pin `spate-udp = "=0.2.2026122315"` with no public API or adapter contract changes.
+
+3.docs / bench — refreshed benchmarks and consolidated transport comparison
+
+- Archive `v2.13.0` Apple M1 Pro standardized benchmark (`docs/benchmark/v2.13.0-apple-m1-pro.json`, Model 2 up to 2.36M resp/s at c=64 and 1.45M resp/s at c=4096) in `docs/benchmarks.md` with prior runs folded.
+- Archive 228-cell Debian 13 `tc netem` 6-transport comparison (`docs/benchmark/v2.13.0-arm64-transport-compare.json`) in consolidated `docs/transport-performance.md`, remove superseded versioned validation docs/old study logs, and restore `docs/FlowChart-v2.png` in bilingual READMEs.
+
 ### v2.12.0
 
 #### v2.12.0

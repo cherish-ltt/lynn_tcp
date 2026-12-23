@@ -662,4 +662,8 @@ docs/
 
 - 将可选依赖 `kcp-ovo` 从 `=0.12.0` 升级至 `=0.14.0`（上游 0.13.0 对齐原版 C KCP 24 字节小端报文头与单调相对时钟，0.14.0 新增原生多段合包收发）；适配层新增 `validate_datagram` 支持单段与多段合包逐段校验（声明长度、同 conv 与分片上限），`KCP_HEADER_OVERHEAD = 24`，`mtu` 合法下限调整为 `25..=65507`（`mss = mtu - 24`）；注意 24 字节小端线格式与 0.12.x 及更早版本的 28 字节大端报文不互通。
 - 在 Apple M1 Pro（macOS 回环，128 B 载荷，3s 预热 + 10s 测量，64/256/1024/4096 并发）重跑标准化基准并存档至 `docs/benchmark/v2.12.0-apple-m1-pro.json`，同步更新 `docs/benchmarks.md` 并将 `2026.12.19`（v2.8.0）存档折叠保留。
-- 新增 `benches/transport_compare.py`，在 OrbStack Debian 13 arm64 VM 下使用 `tc netem` 重跑 TCP / KCP(fast) / Spate 的明文与 TLS 1.3 六种传输对照（19 场景 × 2 并发 × 6 传输 = 228 格，存档 `docs/benchmark/v2.12.0-arm64-transport-compare.json`），将原 `kcp-performance.md`、`kcp-tls-performance.md`、`spate-performance.md` 合并精简为单一文档 `docs/transport-performance.md`（同步双语 README、专题文档与本节登记，保留所有历史 JSON 存档与 `*-validation.md`）。
+### 10.48 v2.13.0 发布记录（kcp-ovo 0.14.0 + spate-udp 0.2.2026122315）
+
+- 将 `kcp-ovo =0.14.0`（§10.47，24 字节小端标准 KCP 线格式 + 原生多段合包，不兼容 0.12.x 28 字节大端头）与 `spate-udp =0.2.2026122315` 升级、文档体系精简及全量性能重跑归入 `v2.13.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.13.0`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`）不变。
+- 重跑 Apple M1 Pro 标准化基准并存档 `docs/benchmark/v2.13.0-apple-m1-pro.json`（更新 `docs/benchmarks.md` 折叠 `v2.12.0` / `v2.8.0`），重跑 Debian 13 228 格六传输 `tc netem` 对照并存档 `docs/benchmark/v2.13.0-arm64-transport-compare.json`（更新 `docs/transport-performance.md`）。
+- 同步新增 `docs/update_logs/v2.13.0.md`，更新 `docs/version.md`、双语 README（含 `docs/FlowChart-v2.png`）、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节；推送 `v2.13.0` tag 后分别核实 GitHub Release、crates.io 发布与 GitHub CI 结果。

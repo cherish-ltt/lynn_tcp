@@ -1,6 +1,6 @@
 [package]
 name = "lynn_tcp"
-version = "2.12.0"
+version = "2.13.0"
 edition = "2024"
 rust-version = "1.100.1"
 authors = ["lynn_tcp Contributors"]
@@ -19,7 +19,7 @@ tokio = { version = "=1.54.1", features = ["macros","net","sync","rt-multi-threa
 kcp-ovo = { version = "=0.14.0", default-features = false, optional = true }
 
 # 可选：Spate UDP 可靠传输（feature = "spate"，默认关闭）
-spate-udp = { version = "=0.2.2026122208", optional = true }
+spate-udp = { version = "=0.2.2026122315", optional = true }
 
 # 数据结构与并发容器
 bytes = "=1.12.2"

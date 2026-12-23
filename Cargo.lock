@@ -738,7 +738,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lynn_tcp"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "bytes",
  "crossbeam-deque",
@@ -1319,9 +1319,9 @@ dependencies = [
 
 [[package]]
 name = "spate-udp"
-version = "0.2.2026122208"
+version = "0.2.2026122315"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c6890e3453b7cb1dcd95e16ea50e476b87b8194c85a7fe3670f2b9d084e9cd1"
+checksum = "b1af27a2bead98ba7c90ff62dcaccc566ebdf71094d18db9f5070ee312a2e47b"
 dependencies = [
  "bytes",
  "rustc-hash",

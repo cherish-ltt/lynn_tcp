@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-Latest release: v2.12.0 — lock-free response byte quota, inline single-target fast path, client write coalescing (Model 2 pipelined throughput up to 2.31M resp/s / 3.08x), cross-layer deduplication (#121), and `kcp-ovo` upgraded to `0.12.0`. See the [v2.12.0 changelog](docs/update_logs/v2.12.0.md) and [version history](docs/version.md).
+Latest release: v2.13.0 — upgrades `kcp-ovo` to `0.14.0` (24-byte standard little-endian header + native multi-segment coalescing) and `spate-udp` to `0.2.2026122315`, refreshes standardized benchmarks (Model 2 up to 2.36M resp/s) and 6-transport `tc netem` comparisons, and streamlines docs. See the [v2.13.0 changelog](docs/update_logs/v2.13.0.md) and [version history](docs/version.md).
 
 ---
 
@@ -59,7 +59,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.12.0"
+lynn_tcp = "=2.13.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
