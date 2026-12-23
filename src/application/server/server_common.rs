@@ -135,78 +135,12 @@ async fn send_response(
 }
 
 #[inline(always)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal pipeline helpers mirror the dispatch context"
-)]
-fn deliver_inline_result(
-    mut result: HandlerResult,
-    self_addr: SocketAddr,
-    self_target: &ResponseTarget,
-    clients: &ClientsStructType,
-    message_header_mark: u16,
-    message_tail_mark: u16,
-    tasks: &ServerTasks,
-    encode_buf: &mut BytesMut,
-) -> Option<(Vec<ResponseTarget>, Bytes)> {
-    if !result.get_is_send() {
-        return None;
-    }
-    if !result.is_with_mark() {
-        result.set_marks(message_header_mark, message_tail_mark);
-    }
-    let addrs_len = result.addrs_slice().map_or(0, <[SocketAddr]>::len);
-    if addrs_len == 0 {
-        return None;
-    }
-    if encode_buf.capacity() < 256 {
-        encode_buf.reserve(8192);
-    }
-    encode_buf.clear();
-    if !result.encode_into(encode_buf) {
-        return None;
-    }
-    let response = encode_buf.split().freeze();
-    let addrs = result.addrs_slice()?;
-    let mut blocked = Vec::new();
-    for &target_addr in addrs {
-        let target = if target_addr == self_addr {
-            Some(self_target.clone())
-        } else {
-            clients.get(&target_addr).map(|user| user.response_target())
-        };
-        match target {
-            Some(target) => match target.try_enqueue(response.clone()) {
-                Ok(()) => {},
-                Err(TryEnqueueError::Full) => blocked.push(target),
-                Err(TryEnqueueError::Closed) => {
-                    METRICS.messages.dropped_total.inc();
-                    tasks.record_failure();
-                },
-            },
-            None => {
-                METRICS.messages.dropped_total.inc();
-                tasks.record_failure();
-                warn!(
-                    "Failed to find the client correctly, message sending is invalid , target-addr:{}",
-                    target_addr
-                );
-            },
-        }
-    }
-    if blocked.is_empty() {
-        None
-    } else {
-        Some((blocked, response))
-    }
-}
-
-fn encode_inline_response(
+fn encode_into_response(
     mut result: HandlerResult,
     message_header_mark: u16,
     message_tail_mark: u16,
     encode_buf: &mut BytesMut,
-) -> Option<(Bytes, Vec<SocketAddr>)> {
+) -> Option<(Bytes, HandlerResult)> {
     if !result.get_is_send() {
         return None;
     }
@@ -224,61 +158,17 @@ fn encode_inline_response(
         return None;
     }
     let response = encode_buf.split().freeze();
-    let addrs = result.addrs_slice()?.to_vec();
-    Some((response, addrs))
+    Some((response, result))
 }
 
-async fn deliver_inline_result_wait(
-    result: HandlerResult,
-    self_addr: SocketAddr,
-    self_target: &ResponseTarget,
-    clients: &ClientsStructType,
-    message_header_mark: u16,
-    message_tail_mark: u16,
-    tasks: &ServerTasks,
-    encode_buf: &mut BytesMut,
-    backpressure: &Backpressure,
-) {
-    let Some((response, addrs)) =
-        encode_inline_response(result, message_header_mark, message_tail_mark, encode_buf)
-    else {
-        return;
-    };
-    for target_addr in addrs {
-        let target = if target_addr == self_addr {
-            Some(self_target.clone())
-        } else {
-            clients.get(&target_addr).map(|user| user.response_target())
-        };
-        let Some(target) = target else {
-            METRICS.messages.dropped_total.inc();
-            tasks.record_failure();
-            warn!(
-                "Failed to find the client correctly, message sending is invalid , target-addr:{}",
-                target_addr
-            );
-            continue;
-        };
-        match target.try_enqueue(response.clone()) {
-            Ok(()) => {},
-            Err(TryEnqueueError::Full) => {
-                let _ = target.enqueue(response.clone(), backpressure).await;
-            },
-            Err(TryEnqueueError::Closed) => {
-                METRICS.messages.dropped_total.inc();
-                tasks.record_failure();
-            },
-        }
-    }
-}
-
+#[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
 )]
 async fn finish_inline_result(
     result: HandlerResult,
-    addr: SocketAddr,
+    self_addr: SocketAddr,
     self_target: &ResponseTarget,
     clients: &ClientsStructType,
     message_header_mark: u16,
@@ -289,47 +179,98 @@ async fn finish_inline_result(
     work: RequestWork,
     backpressure: &Backpressure,
 ) {
-    match backpressure.policy {
-        BackpressurePolicy::Wait => {
-            deliver_inline_result_wait(
-                result,
-                addr,
-                self_target,
-                clients,
-                message_header_mark,
-                message_tail_mark,
-                tasks,
-                encode_buf,
-                backpressure,
-            )
-            .await;
-            drop(process_permit);
-            work.complete();
-        },
-        BackpressurePolicy::Drop => {
-            if let Some((blocked, frame)) = deliver_inline_result(
-                result,
-                addr,
-                self_target,
-                clients,
-                message_header_mark,
-                message_tail_mark,
-                tasks,
-                encode_buf,
-            ) {
-                spawn_pending_send(
-                    blocked,
-                    frame,
-                    tasks,
-                    process_permit,
-                    work,
-                    backpressure.clone(),
-                );
-            } else {
+    let Some((response, result)) =
+        encode_into_response(result, message_header_mark, message_tail_mark, encode_buf)
+    else {
+        drop(process_permit);
+        work.complete();
+        return;
+    };
+    let Some(addrs) = result.addrs_slice() else {
+        drop(process_permit);
+        work.complete();
+        return;
+    };
+
+    // Fast path for the 99% single-target self-reply case: zero Vec allocation and zero ResponseTarget clone.
+    if addrs.len() == 1 && addrs[0] == self_addr {
+        match self_target.try_enqueue(response.clone()) {
+            Ok(()) => {
                 drop(process_permit);
                 work.complete();
-            }
-        },
+                return;
+            },
+            Err(TryEnqueueError::Closed) => {
+                METRICS.messages.dropped_total.inc();
+                tasks.record_failure();
+                drop(process_permit);
+                work.complete();
+                return;
+            },
+            Err(TryEnqueueError::Full) => {
+                match backpressure.policy {
+                    BackpressurePolicy::Wait => {
+                        let _ = self_target.enqueue(response, backpressure).await;
+                        drop(process_permit);
+                        work.complete();
+                    },
+                    BackpressurePolicy::Drop => {
+                        spawn_pending_send(
+                            vec![self_target.clone()],
+                            response,
+                            tasks,
+                            process_permit,
+                            work,
+                            backpressure.clone(),
+                        );
+                    },
+                }
+                return;
+            },
+        }
+    }
+
+    let mut blocked = Vec::new();
+    for &target_addr in addrs {
+        let target = if target_addr == self_addr {
+            Some(self_target.clone())
+        } else {
+            clients.get(&target_addr).map(|user| user.response_target())
+        };
+        let Some(target) = target else {
+            METRICS.messages.dropped_total.inc();
+            tasks.record_failure();
+            warn!(
+                "Failed to find the client correctly, message sending is invalid , target-addr:{target_addr}"
+            );
+            continue;
+        };
+        match target.try_enqueue(response.clone()) {
+            Ok(()) => {},
+            Err(TryEnqueueError::Full) => match backpressure.policy {
+                BackpressurePolicy::Wait => {
+                    let _ = target.enqueue(response.clone(), backpressure).await;
+                },
+                BackpressurePolicy::Drop => blocked.push(target),
+            },
+            Err(TryEnqueueError::Closed) => {
+                METRICS.messages.dropped_total.inc();
+                tasks.record_failure();
+            },
+        }
+    }
+    if blocked.is_empty() {
+        drop(process_permit);
+        work.complete();
+    } else {
+        spawn_pending_send(
+            blocked,
+            response,
+            tasks,
+            process_permit,
+            work,
+            backpressure.clone(),
+        );
     }
 }
 

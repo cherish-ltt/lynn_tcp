@@ -90,44 +90,64 @@ async fn read_pump<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+const MAX_CLIENT_BATCH_BYTES: usize = 64 * 1024;
+
 /// Writes queued frames until the channel closes or a transport error occurs.
+///
+/// Coalesces immediately available queued frames into a single `write_all`
+/// syscall (up to 64 KiB) without ever waiting for extra frames, so single-frame
+/// ping-pong latency is untouched while pipelined throughput avoids per-frame
+/// `sendto` syscalls.
 async fn write_pump<W: tokio::io::AsyncWrite + Unpin>(
     mut write_half: W,
     message_header_mark: u16,
     message_tail_mark: u16,
     rx_write: &mut mpsc::Receiver<HandlerResult>,
 ) {
-    let mut scratch = BytesMut::with_capacity(512);
-    loop {
-        let received = rx_write.recv().await;
-        match received {
-            Some(mut handler_result) => {
-                if !handler_result.is_with_mark() {
-                    handler_result.set_marks(message_header_mark, message_tail_mark);
-                }
-                scratch.clear();
-                if handler_result.encode_into(&mut scratch) {
-                    if let Err(e) = write_half.write_all(&scratch).await {
-                        // Connection is gone: stop writing, otherwise a
-                        // persistent transport error would spin this task.
-                        error!("write to server failed - e: {:?}", e);
-                        break;
+    let mut scratch = BytesMut::with_capacity(4096);
+    while let Some(mut first) = rx_write.recv().await {
+        scratch.clear();
+        if !first.is_with_mark() {
+            first.set_marks(message_header_mark, message_tail_mark);
+        }
+        if !first.encode_into(&mut scratch) {
+            warn!("nothing to send");
+            continue;
+        }
+        let mut closed = false;
+        while scratch.len() < MAX_CLIENT_BATCH_BYTES {
+            match rx_write.try_recv() {
+                Ok(mut next) => {
+                    if !next.is_with_mark() {
+                        next.set_marks(message_header_mark, message_tail_mark);
                     }
-                    if let Err(e) = write_half.flush().await {
-                        error!("flush to server failed - e: {:?}", e);
-                        break;
+                    if !next.encode_into(&mut scratch) {
+                        warn!("nothing to send");
                     }
-                } else {
-                    warn!("nothing to send");
-                }
-            },
-            None => {
-                // All user-side senders dropped: client is gone.
-                let _ = write_half.shutdown().await;
-                break;
-            },
+                },
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                },
+            }
+        }
+        if let Err(e) = write_half.write_all(&scratch).await {
+            // Connection is gone: stop writing, otherwise a persistent
+            // transport error would spin this task.
+            error!("write to server failed - e: {:?}", e);
+            return;
+        }
+        if let Err(e) = write_half.flush().await {
+            error!("flush to server failed - e: {:?}", e);
+            return;
+        }
+        if closed {
+            break;
         }
     }
+    // All user-side senders dropped: client is gone.
+    let _ = write_half.shutdown().await;
 }
 
 #[cfg(test)]
