@@ -1,6 +1,8 @@
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use kcp_ovo::{KcpCmd, helper::KcpPacketHeader};
+use kcp_ovo::KcpCmd;
+#[cfg(test)]
+use kcp_ovo::helper::KcpPacketHeader;
 use tokio::{net::UdpSocket, sync::mpsc, time::interval};
 
 use crate::{
@@ -14,7 +16,7 @@ use crate::{
 
 #[cfg(test)]
 use super::HELLO;
-use super::{KcpConfig, Mode, stream::KcpStream};
+use super::{KcpConfig, Mode, stream::KcpStream, validate_datagram};
 
 #[cfg(test)]
 #[path = "listener_tests.rs"]
@@ -75,14 +77,12 @@ impl KcpListener {
                 },
             };
             let packet = &buffer[..n];
-            let mut cursor = packet;
-            let Ok((header, payload)) = KcpPacketHeader::from_bytes(&mut cursor) else {
+            let Some((header, payload, single_segment)) =
+                validate_datagram(packet, self.config.protocol.mtu as usize, None)
+            else {
                 continue;
             };
-            if header.conv == 0
-                || n > self.config.protocol.mtu as usize
-                || header.len as usize != payload.len()
-            {
+            if header.conv == 0 {
                 continue;
             }
             if sessions.get(&addr).is_some_and(|(_, tx)| tx.is_closed()) {
@@ -95,7 +95,8 @@ impl KcpListener {
                 }
                 continue;
             }
-            if header.cmd != KcpCmd::Push
+            if !single_segment
+                || header.cmd != KcpCmd::Push
                 || header.sn != 0
                 || header.frg != 0
                 || payload != self.mode.hello()

@@ -51,7 +51,7 @@ fn push_packet(sn: u32, frg: u8, payload: &[u8]) -> Vec<u8> {
 #[test]
 fn received_messages_survive_reuse_of_single_and_fragmented_input_buffers() {
     for config in [KcpConfig::default(), KcpConfig::normal_mode()] {
-        for len in [1, 1372, 1373, 16 * 1024 + 1] {
+        for len in [1, 1376, 1377, 16 * 1024 + 1] {
             let mut kcp = Kcp::new(1, config.protocol.clone()).unwrap();
             let payload: Vec<_> = (0..len).map(|index| (index % 251 + 1) as u8).collect();
             let fragments = payload.chunks(kcp.mss as usize);

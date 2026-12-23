@@ -1,6 +1,6 @@
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
-use kcp_ovo::{KcpError, core::kcp::Kcp, helper::KcpPacketHeader};
+use kcp_ovo::{KcpError, core::kcp::Kcp};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::UdpSocket,
@@ -8,7 +8,7 @@ use tokio::{
     time::{Instant, interval},
 };
 
-use super::{KcpConfig, Mode};
+use super::{KCP_HEADER_OVERHEAD, KcpConfig, Mode, validate_datagram};
 
 pub(crate) struct Driver {
     kcp: Kcp,
@@ -37,7 +37,7 @@ impl Driver {
         config.validate().map_err(io::Error::other)?;
         let mtu = config.protocol.mtu as usize;
         let chunk_size = config.chunk_size;
-        let max_fragments = (chunk_size + 1).div_ceil(mtu - 28);
+        let max_fragments = (chunk_size + 1).div_ceil(mtu - KCP_HEADER_OVERHEAD);
         let mut kcp = Kcp::new(conv, config.protocol).map_err(io::Error::other)?;
         let output = socket.clone();
         let connected = incoming.is_none();
@@ -146,9 +146,14 @@ impl Driver {
                     }
                 } => {
                     let packet = packet?;
-                    let (header, payload) = KcpPacketHeader::from_bytes(&mut packet.as_slice()).map_err(io::Error::other)?;
+                    let Some((header, _, _)) =
+                        validate_datagram(&packet, self.mtu, Some(self.max_fragments))
+                    else {
+                        return Err(io::Error::other(
+                            "invalid KCP datagram length or fragmentation",
+                        ));
+                    };
                     if header.conv != self.kcp.conv { continue; }
-                    if header.len as usize != payload.len() || packet.len() > self.mtu || header.frg as usize >= self.max_fragments { return Err(io::Error::other("invalid KCP datagram length or fragmentation")); }
                     self.kcp.current = start.elapsed().as_millis() as u64;
                     self.kcp.input(&packet).map_err(io::Error::other)?;
                     output_ready = true;

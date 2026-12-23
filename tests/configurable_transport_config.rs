@@ -423,7 +423,7 @@ mod kcp_tests {
         };
         let bad_mtu = KcpConfig {
             protocol: KcpOptions {
-                mtu: 28,
+                mtu: 24,
                 ..KcpOptions::fast_mode()
             },
             ..KcpConfig::default()

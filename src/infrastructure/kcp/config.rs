@@ -1,3 +1,5 @@
+use super::KCP_HEADER_OVERHEAD;
+
 /// Optional KCP session settings. KCP is plaintext and does not authenticate peers.
 #[derive(Clone, Debug)]
 pub struct KcpConfig {
@@ -62,9 +64,10 @@ impl KcpConfig {
             ));
         }
         let mtu = self.protocol.mtu;
-        if !(29..=65507).contains(&mtu) {
+        let min_mtu = (KCP_HEADER_OVERHEAD + 1) as u32;
+        if !(min_mtu..=65507).contains(&mtu) {
             return Err(crate::LynnError::config(
-                "KCP mtu must be in 29..=65507 (28-byte KCP header plus UDP payload limit)",
+                "KCP mtu must be in 25..=65507 (24-byte KCP header plus UDP payload limit)",
             ));
         }
         if self.protocol.interval == 0 {
@@ -87,7 +90,7 @@ impl KcpConfig {
                 "KCP rcv_wnd must be greater than zero",
             ));
         }
-        let mss = (mtu - 28) as usize;
+        let mss = (mtu as usize) - KCP_HEADER_OVERHEAD;
         let fragments = (self.chunk_size as u128 + 1).div_ceil(mss as u128);
         if fragments > 255 {
             return Err(crate::LynnError::config(format!(
@@ -130,7 +133,7 @@ mod tests {
             match field {
                 0 => config.protocol.stream_mode = true,
                 1 => config.protocol.interval = 0,
-                2 => config.protocol.mtu = 28,
+                2 => config.protocol.mtu = 24,
                 3 => config.protocol.mtu = 65508,
                 4 => config.protocol.fastresend = -1,
                 5 => config.protocol.snd_wnd = 0,
@@ -139,7 +142,7 @@ mod tests {
                 8 => config.chunk_size = 0,
                 9 => config.buffer_size = 0,
                 10 => config.packet_queue_size = 0,
-                _ => config.protocol.mtu = 29,
+                _ => config.protocol.mtu = 25,
             }
             assert!(config.validate().is_err(), "field {field} must be rejected");
         }

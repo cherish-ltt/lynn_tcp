@@ -13,7 +13,7 @@
 | `server` | TCP 服务器，支持多路由异步 Handler、心跳、连接管理 | ✅ |
 | `client` | TCP 客户端，支持消息收发与断线自动重连 | ✅ |
 | `metrics` | Prometheus 集成（24 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
-| `kcp` | 基于 kcp-ovo 0.12.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
+| `kcp` | 基于 kcp-ovo 0.14.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
 | `spate` | 基于 spate-udp 0.2.2026122208 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
 | `spate-tls` | Spate UDP 上运行 TLS 1.3；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |

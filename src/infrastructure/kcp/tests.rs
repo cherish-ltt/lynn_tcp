@@ -225,12 +225,20 @@ async fn nonreading_peer_bounds_writes_and_drop_cancels_blocked_transport() {
 
 #[tokio::test]
 async fn handshake_and_invalid_datagram_errors_terminate_worker() {
-    let mut packets = vec![vec![0; 27]];
+    let mut packets = vec![vec![0; 23]];
     for declared in [HELLO.len() - 1, HELLO.len() + 1] {
         let header = KcpPacketHeader::new(5, KcpCmd::Push, 0, 128, 0, 0, 0, declared as u32);
         let mut packet = header.to_bytes().unwrap();
         packet.extend_from_slice(HELLO);
         packets.push(packet);
+    }
+    // Coalesced datagram with mismatched conv in second segment must also be rejected.
+    {
+        let h1 = KcpPacketHeader::new(5, KcpCmd::Ack, 0, 128, 0, 0, 0, 0);
+        let h2 = KcpPacketHeader::new(6, KcpCmd::Ack, 0, 128, 0, 1, 0, 0);
+        let mut mixed = h1.to_bytes().unwrap();
+        mixed.extend_from_slice(&h2.to_bytes().unwrap());
+        packets.push(mixed);
     }
     for packet in packets {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());

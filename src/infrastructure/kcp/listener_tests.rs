@@ -22,7 +22,7 @@ async fn invalid_handshake_conv_isolation_and_per_ip_permits_follow_session_owne
     ));
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     socket.connect(addr).await.unwrap();
-    socket.send(&[0; 27]).await.unwrap();
+    socket.send(&[0; 23]).await.unwrap();
     let invalid = KcpPacketHeader::new(1, KcpCmd::Push, 0, 128, 0, 0, 0, 3);
     let mut packet = invalid.to_bytes().unwrap();
     packet.extend_from_slice(b"bad");

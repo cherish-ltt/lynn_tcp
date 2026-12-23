@@ -2,7 +2,7 @@
 
 ## 概述
 
-`kcp-tls` 在本项目可靠、有序的 KCP 字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 kcp-ovo 0.12.0、tokio-rustls 0.26.5 和 rustls 0.23.45，不引入新的密码库。
+`kcp-tls` 在本项目可靠、有序的 KCP 字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 kcp-ovo 0.14.0、tokio-rustls 0.26.5 和 rustls 0.23.45，不引入新的密码库。
 
 该模式适合已根据目标网络实测选择 KCP，同时需要业务内容保护和证书身份校验的应用。没有 UDP 需求时仍可使用 TCP+TLS。TLS-over-KCP 不认证外层 KCP 控制报文，不是完整的安全 UDP 协议，也不提供抗 DoS 或业务交付保证。
 
@@ -114,9 +114,7 @@ cargo check --locked --no-default-features --features server,kcp-tls --all-targe
 
 回归入口覆盖真实 UDP 双端 echo、路由/AppState/广播、空和最大帧、分片/粘包及错误帧、精确明文字节统计、CA/名称/mTLS/中间证书链、明文模式拒绝、TLS 1.3/full handshake、密文篡改与跨连接重放、慢读背压、close_notify/异常截断及丢包/重复/乱序/延迟代理；`tests/configurable_transport_config.rs` 覆盖自定义 TLS 握手超时与 rustls 选项（ALPN、分片、tickets/会话恢复关闭）、非法选项启动拒绝，以及自定义 KCP 协议/队列参数往返。客户端状态回归覆盖加密确认、真实服务重启、代次递增、重试耗尽与 owner 释放；会话回归覆盖 mTLS 私发隔离、正常关闭及 owner 取消，并独立验证观察器等待 KCP driver。CI 保留不启用安全组合的拒绝分支，并分别构建默认、全 feature 和独立角色。
 
-[独立进程性能对照](kcp-tls-performance.md) 记录三种传输的建连、分配、CPU
-和 RSS，并保留失败轮次。本机完整复测的 18 格请求与响应各 1,622,486 条，计数一致；
-回环和短窗口结果不能作为公网性能结论。以其中的实际命令、二进制哈希、原始数据和失败轮次为准。
+[传输性能对照](transport-performance.md) 记录 TCP / KCP / Spate（明文与 TLS 1.3）在 `tc netem` 下的同条件水平对照结果与复测方法；历史 `v2.5.0` 建连与资源采样存档仍保留在 `docs/benchmark/` 中。
 
 这些回归与回环进程比较不能证明公网、Windows、长期压力或抗 DoS 能力。历史 KCP 性能数据仍属于原来的依赖、二进制和线路模式，不能作为 KCP+TLS 性能结果复用。
 
@@ -126,5 +124,5 @@ cargo check --locked --no-default-features --features server,kcp-tls --all-targe
 - [TLS 1.3 传输加密](tls.md)
 - [原会话定向发送与关闭观察](session-handles.md)
 - [服务端限时排空](graceful-shutdown.md)
-- [KCP/TCP+TLS/KCP+TLS 独立进程对照](kcp-tls-performance.md)
+- [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)

@@ -692,9 +692,9 @@ dependencies = [
 
 [[package]]
 name = "kcp-ovo"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "594d63e52090d2cdadc971b39f35e9e3c4f45b938593f70f3d7443de7a68e8e1"
+checksum = "e8fc65b876987ef0317c5f07f34baa496f3ef7cce28761efa703e0ef7e61ddb5"
 dependencies = [
  "bytes",
  "dashmap",
