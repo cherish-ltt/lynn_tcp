@@ -125,4 +125,3 @@ python3 benches/transport_compare.py \
 ```
 
 - **边界说明**：结果仅代表所述隔离 VM、Model 1 ping-pong 与 `lo` `tc netem` 独立随机丢包（无带宽上限）条件，不构成公网或带宽瓶颈场景的通用性能承诺；明文 KCP/Spate 无认证加密，公网请使用 `kcp-tls` / `spate-tls`（配置与原生边界见 [kcp.md](kcp.md)、[kcp-tls.md](kcp-tls.md)、[spate.md](spate.md)、[spate-tls.md](spate-tls.md)）。
-- **历史存档**：旧版专项升级验证与历史 JSON 仍保留在 `docs/benchmark/` 与 `docs/*-validation.md` 中未改写。

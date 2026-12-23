@@ -2,7 +2,7 @@
 
 ## 概述
 
-适用 lynn_tcp **v2.12.0**，锁定 kcp-ovo **0.14.0**（24 字节小端标准 KCP 线格式 + 原生多段合包收发）；v2.12.0 初版使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)，历史升级证据见 [0.11.0 验证](kcp-v0.11.0-validation.md)、v2.4.2 的 [0.8.0 验证](kcp-v0.8.0-validation.md) 以及 [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)、[0.5.2 复测](kcp-v0.5.2-validation.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
+适用 lynn_tcp **v2.12.0**，锁定 kcp-ovo **0.14.0**（24 字节小端标准 KCP 线格式 + 原生多段合包收发）；v2.12.0 初版使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
 
 ## 配置与用法
 
@@ -50,7 +50,7 @@ fn main() -> lynn_tcp::Result<()> {
 
 ### 建议场景与调整顺序
 
-下表数值来自 [历史 0.5.2 复测](kcp-v0.5.2-validation.md)，不是当前 0.14.0 的测量值；当前 0.14.0 同条件水平对照见 [传输性能对照](transport-performance.md)，历史新旧配对结果见 [0.6.0 复测](kcp-v0.6.0-validation.md)。
+下表数值为早期 0.5.2 参考样本，不是当前 0.14.0 的测量值；当前 0.14.0 同条件水平对照见 [传输性能对照](transport-performance.md)。
 
 | 场景 | 建议 | 依据与限制 |
 |---|---|---|
@@ -144,7 +144,7 @@ let custom = KcpConfig {
 
 应用仍获得 AsyncRead/AsyncWrite 字节流；将来若采用原生 KCP 流模式，需要单独版本化并实现有界会话封装解析，不能仅翻转 bool。
 
-最新同条件水平对照见 [传输性能对照](transport-performance.md)，历史依赖兼容验收见 [0.11.0 验证](kcp-v0.11.0-validation.md)，0.8.0 API 迁移见 [0.8.0 验证](kcp-v0.8.0-validation.md)，历史配对测量见 [0.5.2/0.6.0 复测](kcp-v0.6.0-validation.md)。已报告的 [kcp-ovo #38](https://github.com/cherish-ltt/kcp-ovo/issues/38) 在 0.5.2 修复并关闭，0.14.0 保留该策略；本项目验证 normal 累加 max、fast 累加半个 RTO，以及使用新 RTO 安排下次重传。未在下游私改算法；不能把上游微基准或旧版数据当本适配端到端性能保证。
+最新同条件水平对照见 [传输性能对照](transport-performance.md)。已报告的 [kcp-ovo #38](https://github.com/cherish-ltt/kcp-ovo/issues/38) 在 0.5.2 修复并关闭，0.14.0 保留该策略；本项目验证 normal 累加 max、fast 累加半个 RTO，以及使用新 RTO 安排下次重传。未在下游私改算法；不能把上游微基准或旧版数据当本适配端到端性能保证。
 
 ## 行为与边界
 
@@ -197,8 +197,5 @@ LYNN_BENCH_TRANSPORT=kcp LYNN_BENCH_KCP_MODE=normal cargo bench --features kcp -
 - [Spate UDP 传输](spate.md)
 - [特性与配置](configuration.md)
 - [监控指南](../METRICS.md)
-- [0.11.0 升级验证](kcp-v0.11.0-validation.md)
-- [0.8.0 API 迁移验证](kcp-v0.8.0-validation.md)
-- [0.5.2/0.6.0 配对复测](kcp-v0.6.0-validation.md)
 - [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)

@@ -301,16 +301,10 @@ docs/
 ├── kcp.md              # KCP 配置、迁移、建议场景与验证契约
 ├── kcp-tls.md          # TLS-over-KCP 配置、迁移、认证和资源边界
 ├── transport-performance.md # TCP/KCP/Spate（明文与 TLS 1.3）tc netem 水平性能对照
-├── kcp-v0.6.0-validation.md # kcp-ovo 0.5.2/0.6.0 配对复测
-├── kcp-v0.8.0-validation.md # kcp-ovo 0.8.0 API 迁移与升级验证
-├── kcp-v0.11.0-validation.md # kcp-ovo 0.11.0 升级验证与 132 轮三方复测
 ├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
 ├── spate-tls.md        # TLS-over-Spate 配置、认证、期限与原生限制边界
-├── spate-v0.1.2026121723-validation.md # spate-udp 0.1.2026121723 升级验证与 132 轮三方复测
-├── spate-v0.1.2026121818-validation.md # spate-udp 0.1.2026121818 升级验证与 132 轮三方复测
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
 ├── graceful-shutdown.md # 限时排空、准入边界、结果与取消契约
-├── middleware-performance.md # 中间件独立进程性能对照与复测方法
 ├── session-handles.md  # 原会话定向发送、关闭观察及授权/清理边界
 ├── benchmark/          # 基准测试结果存档（JSON，按版本与机型命名）
 ├── FlowChart.png       # v1.x 架构流程图

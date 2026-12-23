@@ -158,7 +158,7 @@ let _ = SpateOptions::default();
 5. **空闲回收与不可达对端。** `idle_timeout` 默认 60 秒；上游仅在新应用/控制数据发送与收到入站数据报时刷新 `last_activity`，重传、纯 ACK 与流控探测不刷新；`0.2.2026122207` 起 connected socket 接收错误会使 demux 退出并终止既有连接，读端得到 EOF/错误。适配的 `flush_timeout`（默认 30 秒）只约束 `flush`/`shutdown` 的 ACK 等待。Drop/abort 异步取消，不等待对端。
 6. **多流边界与上游队列。** 明文模式可按 `max_concurrent_streams` 与 `stream_routes` 使用多 stream，但 TLS-over-Spate 强制单 stream；适配的读侧按 stream 重组完整帧并轮转排空，单个 stream 的半帧或 EOF 残留半帧会显式报错，写侧仍按单一 writer 队列顺序写入对应 stream，因此只保证读侧跨 stream 隔离，不保证写侧完全消除队头阻塞。上游 `Endpoint` 默认 `max_connections = 1_024`、`max_accept_backlog = 1_024`，每连接有界写通道（容量 8，单块写分片上限 256 KiB，在途字节上限由 `max_inflight_bytes` 控制（默认 2 MiB））与有界 demux 批通道（128 批，slab 1 MiB）；发送/接收缓冲分别受每连接 `max_send_buffer_bytes`/`max_conn_recv_bytes` 与全局动态预算约束，单流时发送流可使用完整连接预算，多流时按活跃流均分（下限 16 KiB）；超窗 `Stream` 帧严格丢弃且不回 ACK，依赖重传与窗口更新恢复；这些边界不等于接收端应用内存有界。
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入传输层缓冲并完成缓冲刷出后增加，不等待传输 ACK。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
-8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.2.2026122208`（MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`、`rustc-hash 2.1.5`、`socket2 0.6.6`）；该版本新增 `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` 控制帧，线协议不兼容 `0.1.x` 对端；`EndpointConfig` 新增 `global_buffer_bytes`/`send_budget_ratio`/`max_conn_recv_bytes`/`max_send_buffer_bytes`/`max_accept_backlog`，移除 `max_stream_ooo_bytes` 与 `max_stream_recv_bytes`，`max_connections` 默认由 `10_000` 降为 `1_024`，并支持 IPv4/IPv6 双栈监听；`0.2.2026122207` 修复接收任务退出未终止既有连接与重传刷新空闲计时的问题（上游 `spate#23`）；`0.2.2026122208` 修复 `ConnectionActor` 释放时未终止预算与阻塞 writer，并将默认 `max_cwnd` 调至 256、`max_concurrent_streams` 调至 256、`global_buffer_bytes` 调至 256 MiB、`max_conn_recv_bytes`/`max_send_buffer_bytes` 调至 2 MiB、`log_migrations` 默认关闭。后续上游升级仍需重新核对 API 与上述限制，0.1.2026121818 升级对照见 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。
+8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。锁定 `spate-udp =0.2.2026122208`（MSRV 为 Rust 1.100.1，依赖 `tokio ^1.54.1`、`bytes ^1.12.2`、`rustc-hash 2.1.5`、`socket2 0.6.6`）；该版本新增 `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` 控制帧，线协议不兼容 `0.1.x` 对端；`EndpointConfig` 新增 `global_buffer_bytes`/`send_budget_ratio`/`max_conn_recv_bytes`/`max_send_buffer_bytes`/`max_accept_backlog`，移除 `max_stream_ooo_bytes` 与 `max_stream_recv_bytes`，`max_connections` 默认由 `10_000` 降为 `1_024`，并支持 IPv4/IPv6 双栈监听；`0.2.2026122207` 修复接收任务退出未终止既有连接与重传刷新空闲计时的问题（上游 `spate#23`）；`0.2.2026122208` 修复 `ConnectionActor` 释放时未终止预算与阻塞 writer，并将默认 `max_cwnd` 调至 256、`max_concurrent_streams` 调至 256、`global_buffer_bytes` 调至 256 MiB、`max_conn_recv_bytes`/`max_send_buffer_bytes` 调至 2 MiB、`log_migrations` 默认关闭。后续上游升级仍需重新核对 API 与上述限制。
 
 ### 启动、排空与关闭
 
@@ -179,7 +179,7 @@ cargo test --locked --all-features --lib infrastructure::spate
 LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --model 1 --clients 32,128
 ```
 
-`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/transport_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate（明文与 TLS 1.3），最新同条件水平对照见 [传输性能对照](transport-performance.md)；历史 `0.1.2026121723` 与 `0.1.2026121818` 升级回归与 132 轮三方复测分别见 [spate-udp 0.1.2026121723 升级复测](spate-v0.1.2026121723-validation.md) 与 [spate-udp 0.1.2026121818 升级复测](spate-v0.1.2026121818-validation.md)。结果均只适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
+`bench_echo_server`、`examples/middleware_bench_server.rs` 与 `benches/benchmark.rs` 已支持 `LYNN_BENCH_TRANSPORT=spate`，JSON meta 记录 `transport: "spate"`。`benches/transport_compare.py` 可在隔离 Linux VM 中以真实 `tc netem` 串行配对 TCP/KCP fast/Spate（明文与 TLS 1.3），最新同条件水平对照见 [传输性能对照](transport-performance.md)。结果均只适用于所述环境与负载，不声明普遍性能优势或与 TCP/KCP 持平；需要在目标网络（含丢包/延迟条件）使用独立进程、相同负载与计时窗口验证，并保留失败轮次。
 
 回归覆盖：
 
@@ -200,6 +200,4 @@ LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --m
 - [服务端限时排空](graceful-shutdown.md)
 - [原会话定向发送与关闭观察](session-handles.md)
 - [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
-- [0.1.2026121723 升级验证](spate-v0.1.2026121723-validation.md)
-- [0.1.2026121818 升级验证](spate-v0.1.2026121818-validation.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)

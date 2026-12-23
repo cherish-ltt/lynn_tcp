@@ -148,7 +148,6 @@ cargo bench --bench benchmark -- --json results.json
 专项性能对照与复测方法：
 
 - [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
-- [中间件独立进程性能对照](middleware-performance.md)
 
 ## 相关文档
 

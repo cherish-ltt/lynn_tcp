@@ -45,6 +45,14 @@ Latest release: v2.12.0 — lock-free response byte quota, inline single-target 
 
 ---
 
+### Architecture
+
+[![FlowChart v2](docs/FlowChart-v2.png)](docs/architecture.md)
+
+See [Architecture & Lifecycle](docs/architecture.md) for details.
+
+---
+
 ### Quick Start
 
 Add to your `Cargo.toml` (optional features remain disabled by default):

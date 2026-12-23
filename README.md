@@ -45,6 +45,14 @@
 
 ---
 
+### 架构
+
+[![FlowChart v2](docs/FlowChart-v2.png)](docs/architecture.md)
+
+详见 [架构与生命周期](docs/architecture.md)。
+
+---
+
 ### 快速开始
 
 在 `Cargo.toml` 中添加（可选功能默认关闭）：

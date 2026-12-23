@@ -75,7 +75,7 @@ async fn passthrough(
 
 `processing_duration_seconds` 仅计终端 Handler 与参数解析；短路没有 Handler 样本，Handler panic/取消由计时器 Drop 记录截至终止的耗时。示例的 tracing 记录其包裹链的正常/错误返回及耗时，不包含入队/发送，也不是可靠审计日志；panic/取消不会执行它的 async 返回代码。映射后的业务拒绝在最外层表现为 `Ok`，不能当作业务成功。`sent` 和网络字节仍只由真实传输边界统计，详细口径见 [METRICS](../METRICS.md)。
 
-无中间件时不构造链请求对象或请求类型表；非空链需要异步类型擦除的分配，不承诺零成本。性能对照与复测方法见 [middleware-performance.md](middleware-performance.md)。
+无中间件时不构造链请求对象或请求类型表；非空链需要异步类型擦除的分配，不承诺零成本。
 
 ## 示例与验证
 
@@ -96,5 +96,4 @@ cargo run --example middleware_example
 - [特性与配置](configuration.md)
 - [全局状态（依赖注入）](state.md)
 - [监控指南](../METRICS.md)
-- [中间件独立进程性能对照](middleware-performance.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)
