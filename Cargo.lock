@@ -1319,9 +1319,9 @@ dependencies = [
 
 [[package]]
 name = "spate-udp"
-version = "0.2.2026122315"
+version = "0.3.2026122406"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1af27a2bead98ba7c90ff62dcaccc566ebdf71094d18db9f5070ee312a2e47b"
+checksum = "be30b7055cf96af541d690c0b90abd2c8612c898bebe04b17ddd917bf7370e18"
 dependencies = [
  "bytes",
  "rustc-hash",

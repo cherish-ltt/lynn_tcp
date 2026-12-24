@@ -21,17 +21,17 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.rto, Duration::from_millis(70));
     assert_eq!(config.ack_delay, Duration::from_millis(5));
     assert_eq!(config.ack_batch_threshold, 8);
-    assert_eq!(config.initial_cwnd, 64);
-    assert_eq!(config.min_cwnd, 8);
-    assert_eq!(config.max_cwnd, 256);
-    assert_eq!(config.max_inflight_bytes, 2 * 1024 * 1024);
+    assert_eq!(config.initial_cwnd_bytes, 128 * 1024);
+    assert_eq!(config.min_cwnd_bytes, 16 * 1024);
+    assert_eq!(config.max_inflight_bytes, None);
     assert_eq!(config.fast_loss_threshold, Some(3));
     assert_eq!(config.max_connections, 1024);
     assert_eq!(config.max_concurrent_streams, 256);
     assert_eq!(config.global_buffer_bytes, 256 * 1024 * 1024);
     assert_eq!(config.send_budget_ratio, 50);
-    assert_eq!(config.max_conn_recv_bytes, 2 * 1024 * 1024);
-    assert_eq!(config.max_send_buffer_bytes, 2 * 1024 * 1024);
+    assert_eq!(config.single_conn_budget_ratio, 60);
+    assert_eq!(config.max_conn_recv_bytes, None);
+    assert_eq!(config.max_send_buffer_bytes, None);
     assert_eq!(config.max_accept_backlog, 1024);
     assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
     assert!(!config.log_migrations);
@@ -48,14 +48,21 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         ),
         (
             EndpointConfig {
-                min_cwnd: 0,
+                initial_cwnd_bytes: 0,
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
-                max_inflight_bytes: 0,
+                min_cwnd_bytes: 0,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_inflight_bytes: Some(0),
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
@@ -111,14 +118,28 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         ),
         (
             EndpointConfig {
-                max_conn_recv_bytes: 0,
+                single_conn_budget_ratio: 0,
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
         ),
         (
             EndpointConfig {
-                max_send_buffer_bytes: 0,
+                single_conn_budget_ratio: 101,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_conn_recv_bytes: Some(0),
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                max_send_buffer_bytes: Some(0),
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
@@ -139,14 +160,14 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         ),
         (
             EndpointConfig {
-                max_conn_recv_bytes: 64 * 1024 - 1,
+                max_conn_recv_bytes: Some(64 * 1024 - 1),
                 ..EndpointConfig::default()
             },
             "per-connection send/receive cap must be at least 64 KiB",
         ),
         (
             EndpointConfig {
-                max_send_buffer_bytes: 64 * 1024 - 1,
+                max_send_buffer_bytes: Some(64 * 1024 - 1),
                 ..EndpointConfig::default()
             },
             "per-connection send/receive cap must be at least 64 KiB",
@@ -211,8 +232,8 @@ fn spate_packet_encoding_keeps_frame_layout_and_rejects_malformed_input() {
 
 #[test]
 fn reliability_state_tracks_inflight_acks_cwnd_and_fast_loss() {
-    let mut state = ReliabilityState::new(64, 8, 128, Some(3));
-    assert_eq!(state.cwnd(), 64);
+    let mut state = ReliabilityState::new(128 * 1024, 16 * 1024, 2 * 1024 * 1024, Some(3));
+    assert_eq!(state.cwnd_bytes(), 128 * 1024);
     assert_eq!(state.alloc_pn(), 1);
     assert_eq!(state.alloc_pn(), 2);
     assert_eq!(state.alloc_pn(), 3);
