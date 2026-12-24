@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.13.0"
+lynn_tcp = "=2.14.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -23,7 +23,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.13.0", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.14.0", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -32,7 +32,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.13.0", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.14.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

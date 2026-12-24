@@ -1,5 +1,21 @@
 # Version Note
 
+### v2.14.0
+
+#### v2.14.0
+
+Release notes dated 2026-12-24. This minor release upgrades the optional `spate-udp` transport dependency to **`=0.3.2026122406`**, adapting to upstream v0.3 byte-based congestion window settings and dynamically auto-tuned buffer budgets while continuing to re-export and pass through the full `EndpointConfig` via `SpateConfig.endpoint` and `lynn_spate::SpateOptions`. Default TCP, TLS, KCP, and `kcp-tls` APIs, feature flags, and other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.14.0.md).
+
+1.build / feat — upgrade `spate-udp` to `=0.3.2026122406`
+
+- Pin `spate-udp = "=0.3.2026122406"` in `Cargo.toml` / `Cargo.lock` and keep `SpateConfig.endpoint: spate_udp::EndpointConfig` and `lynn_spate::SpateOptions` fully exposed.
+- Adapt to upstream v0.3 `EndpointConfig` breaking changes: replace packet-based `initial_cwnd` / `min_cwnd` / `max_cwnd` with byte-based `initial_cwnd_bytes` (default `128 KiB`) and `min_cwnd_bytes` (default `16 KiB`); add `single_conn_budget_ratio` (default `60`, valid `1..=100`); change `max_inflight_bytes`, `max_conn_recv_bytes`, and `max_send_buffer_bytes` to `Option<usize>` (default `None`, auto-tuned from `2 MiB` up to each connection's dynamic pool share; explicit values must be non-zero and `>= 64 KiB` for the latter two); replace `ReliabilityState::cwnd()` with `cwnd_bytes()`.
+- Sync `tests/spate_dependency_contract.rs`, `docs/spate.md`, `docs/spate-tls.md`, `docs/configuration.md`, bilingual READMEs, and `AGENTS.md`.
+
+2.compatibility
+
+- Applications constructing `SpateOptions` / `EndpointConfig` struct literals or accessing the renamed/optional fields must update to v0.3 fields; callers using `SpateConfig::default()` require no code changes. Wire frames remain compatible with `spate-udp 0.2.x` (still incompatible with `0.1.x`).
+
 ### v2.13.0
 
 #### v2.13.0

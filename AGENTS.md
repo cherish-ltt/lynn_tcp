@@ -668,7 +668,8 @@ docs/
 - 重跑 Apple M1 Pro 标准化基准并存档 `docs/benchmark/v2.13.0-apple-m1-pro.json`（更新 `docs/benchmarks.md` 折叠 `v2.12.0` / `v2.8.0`），重跑 Debian 13 228 格六传输 `tc netem` 对照并存档 `docs/benchmark/v2.13.0-arm64-transport-compare.json`（更新 `docs/transport-performance.md`）。
 - 同步新增 `docs/update_logs/v2.13.0.md`，更新 `docs/version.md`、双语 README（含 `docs/FlowChart-v2.png`）、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节；推送 `v2.13.0` tag 后分别核实 GitHub Release、crates.io 发布与 GitHub CI 结果。
 
-### 10.49 spate-udp 0.3.2026122406 升级
+### 10.49 v2.14.0 发布记录（spate-udp 0.3.2026122406 升级）
 
-- 将可选依赖 `spate-udp` 从 `=0.2.2026122315` 升级并精确锁定至 `=0.3.2026122406`；同步 `Cargo.toml`、`Cargo.lock`、`tests/spate_dependency_contract.rs`、`docs/spate.md`、`docs/spate-tls.md` 与 `docs/configuration.md`。
+- 将可选依赖 `spate-udp` 从 `=0.2.2026122315` 升级并精确锁定至 `=0.3.2026122406`，归入 `v2.14.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.14.0`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.14.0`）保持不变。
 - 上游 v0.3 不兼容变更：`EndpointConfig` 将按包拥塞窗口（`initial_cwnd`/`min_cwnd`/`max_cwnd`）替换为按字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`），新增 `single_conn_budget_ratio`（默认 60，`1..=100`），将 `max_inflight_bytes`、`max_conn_recv_bytes`、`max_send_buffer_bytes` 改为 `Option<usize>`（默认 `None`，从 2 MiB 起按动态池份额自动调谐；显式 `Some(v)` 时后两者仍须 `>= 64 KiB`）；`ReliabilityState::cwnd()` 替换为 `cwnd_bytes()`。线协议与 0.2.x 控制帧保持兼容，适配层仍全量透传 `SpateConfig.endpoint: spate_udp::EndpointConfig` 与 `lynn_spate::SpateOptions`。
+- 同步新增 `docs/update_logs/v2.14.0.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md`、`tests/spate_dependency_contract.rs` 与本节；推送 `v2.14.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。

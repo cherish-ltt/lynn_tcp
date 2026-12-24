@@ -8,7 +8,7 @@ TLS **默认关闭**。启用 `tls` feature 并配置证书即手动开启 —�
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.13.0", features = ["tls"] }
+lynn_tcp = { version = "=2.14.0", features = ["tls"] }
 ```
 
 ```rust

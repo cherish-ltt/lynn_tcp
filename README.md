@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-最新版本：v2.13.0 — 升级 `kcp-ovo` 至 `0.14.0`（24 字节标准小端头 + 原生多段合包）与 `spate-udp` 至 `0.2.2026122315`，重跑标准基准（Model 2 最高 236 万 resp/s）与 6 传输 `tc netem` 水平对照并精简文档，详见 [v2.13.0 变更日志](docs/update_logs/v2.13.0.md) 与 [版本历史](docs/version.md)。
+最新版本：v2.14.0 — 升级可选依赖 `spate-udp` 至 `0.3.2026122406`（字节级拥塞窗口、单连接缓冲池占比与动态自动调谐收发预算），保持 `EndpointConfig` 全量透传，详见 [v2.14.0 变更日志](docs/update_logs/v2.14.0.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -59,7 +59,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.13.0"
+lynn_tcp = "=2.14.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

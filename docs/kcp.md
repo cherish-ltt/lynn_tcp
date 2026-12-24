@@ -2,7 +2,7 @@
 
 ## 概述
 
-适用 lynn_tcp **v2.13.0**，锁定 kcp-ovo **0.14.0**（24 字节小端标准 KCP 线格式 + 原生多段合包收发）；v2.12.0 使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
+适用 lynn_tcp **v2.14.0**，锁定 kcp-ovo **0.14.0**（24 字节小端标准 KCP 线格式 + 原生多段合包收发）；v2.12.0 使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
 
 ## 配置与用法
 
@@ -21,7 +21,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.13.0", features = ["kcp"] }
+lynn_tcp = { version = "=2.14.0", features = ["kcp"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
