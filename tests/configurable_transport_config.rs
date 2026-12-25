@@ -304,16 +304,19 @@ mod spate_tests {
 
     #[cfg(feature = "spate-tls")]
     #[tokio::test]
-    async fn tls_rejects_multi_stream_configuration() {
+    async fn tls_rejects_more_than_16_streams_and_exceeding_max_concurrent_streams() {
         use lynn_tcp::lynn_tls::TlsServerConfig;
 
         let certs = certificates::Certificates::new();
-        let mut spate = SpateConfig::default();
-        spate.endpoint.max_concurrent_streams = 2;
+        let mut too_many = SpateConfig::default();
+        too_many.endpoint.max_concurrent_streams = 32;
+        for method in 1..=16u16 {
+            too_many = too_many.with_stream_route(method, u64::from(method) + 1);
+        }
         let config = LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")
             .unwrap()
-            .with_spate(spate)
+            .with_spate(too_many)
             .with_tls(TlsServerConfig::new(
                 certs.server_cert.clone(),
                 certs.server_key.clone(),
@@ -328,9 +331,33 @@ mod spate_tests {
         match result {
             Err(LynnError::Config(message)) => assert_eq!(
                 message,
-                "TLS over Spate requires max_concurrent_streams = 1 and a single stream id"
+                "TLS over Spate supports at most 16 distinct stream ids, got 17"
             ),
             other => panic!("expected Spate TLS config error, got {other:?}"),
+        }
+
+        let mut under_cap = SpateConfig::default().with_stream_route(2, 2);
+        under_cap.endpoint.max_concurrent_streams = 1;
+        let config = LynnServerConfigBuilder::new()
+            .with_addr("127.0.0.1:0")
+            .unwrap()
+            .with_spate(under_cap)
+            .with_tls(TlsServerConfig::new(
+                certs.server_cert.clone(),
+                certs.server_key.clone(),
+            ))
+            .build();
+        let result = timeout(
+            Duration::from_secs(3),
+            LynnServer::new_with_config(config).await.start(),
+        )
+        .await
+        .expect("invalid Spate TLS stream cap must fail immediately");
+        match result {
+            Err(LynnError::Config(message)) => {
+                assert!(message.contains("distinct stream ids but max_concurrent_streams is 1"));
+            },
+            other => panic!("expected Spate stream cap config error, got {other:?}"),
         }
     }
 

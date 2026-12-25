@@ -30,7 +30,9 @@ use crate::domain::model::session::SessionHandle;
 use crate::domain::routing::router::{LynnRouter, Route};
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::ConnectionPermits;
-use crate::infrastructure::metrics::metrics::METRICS;
+use crate::infrastructure::metrics::metrics::{
+    BatchMetricsGuard, METRICS, observe_message_size_local,
+};
 use crate::infrastructure::protocol::big_buf_reader::BigBufReader;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
 use crate::infrastructure::tcp::stream::{BoxedReadHalf, LynnStream, split_transport};
@@ -200,7 +202,7 @@ fn try_finish_inline_sync(
         return InlineEnqueue::Done;
     };
     if addrs.len() == 1 && addrs[0] == self_addr {
-        match self_target.try_enqueue(response.clone()) {
+        match self_target.try_enqueue_batched(response.clone()) {
             Ok(()) => {
                 drop(admission);
                 return InlineEnqueue::Done;
@@ -378,53 +380,56 @@ enum PermitAcquisition {
     TimedOut,
 }
 
-async fn acquire_process_permit(
+async fn wait_for_process_permit(
     process_permit: &Arc<Semaphore>,
     backpressure: &Backpressure,
     last_active: &LastActive,
     addr: SocketAddr,
 ) -> PermitAcquisition {
-    match backpressure.policy {
-        BackpressurePolicy::Drop => match process_permit.clone().try_acquire_owned() {
-            Ok(permit) => PermitAcquisition::Acquired(permit),
-            Err(_) => {
-                METRICS.messages.dropped_total.inc();
-                warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
-                PermitAcquisition::Dropped
-            },
-        },
-        BackpressurePolicy::Wait => {
-            if let Ok(permit) = process_permit.clone().try_acquire_owned() {
-                return PermitAcquisition::Acquired(permit);
-            }
-            METRICS.messages.backpressure_wait_total.inc();
-            let started = Instant::now();
-            let deadline = backpressure.timeout.map(|timeout| started + timeout);
-            let res = wait_with_heartbeat(
-                process_permit.clone().acquire_owned(),
-                deadline,
-                last_active,
-            )
-            .await;
-            METRICS
-                .messages
-                .backpressure_wait_seconds
-                .observe(started.elapsed().as_secs_f64());
-            match res {
-                Some(Ok(permit)) => PermitAcquisition::Acquired(permit),
-                Some(Err(_)) => PermitAcquisition::Dropped,
-                None => {
-                    METRICS.messages.dropped_total.inc();
-                    METRICS.messages.backpressure_timeout_disconnect_total.inc();
-                    warn!(
-                        "addr:{} backpressure timeout waiting for process permit",
-                        addr
-                    );
-                    PermitAcquisition::TimedOut
-                },
-            }
+    METRICS.messages.backpressure_wait_total.inc();
+    let started = Instant::now();
+    let deadline = backpressure.timeout.map(|timeout| started + timeout);
+    let res = wait_with_heartbeat(
+        process_permit.clone().acquire_owned(),
+        deadline,
+        last_active,
+    )
+    .await;
+    METRICS
+        .messages
+        .backpressure_wait_seconds
+        .observe(started.elapsed().as_secs_f64());
+    match res {
+        Some(Ok(permit)) => PermitAcquisition::Acquired(permit),
+        Some(Err(_)) => PermitAcquisition::Dropped,
+        None => {
+            METRICS.messages.dropped_total.inc();
+            METRICS.messages.backpressure_timeout_disconnect_total.inc();
+            warn!(
+                "addr:{} backpressure timeout waiting for process permit",
+                addr
+            );
+            PermitAcquisition::TimedOut
         },
     }
+}
+
+enum PendingFrameAction {
+    CompleteInline {
+        pending: InlineEnqueue,
+        owned_proc: OwnedSemaphorePermit,
+    },
+    WaitProcessPermit {
+        method_id: u16,
+        input_buf_vo: InputBufVO,
+        handler_method: Arc<Route>,
+    },
+}
+
+enum FrameStep {
+    Drained,
+    InvalidFrame,
+    NeedsAsync(PendingFrameAction),
 }
 
 #[inline(always)]
@@ -432,11 +437,11 @@ async fn acquire_process_permit(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
 )]
-async fn dispatch_request(
+fn dispatch_with_permit_sync(
     addr: SocketAddr,
     method_id: u16,
     input_buf_vo: InputBufVO,
-    process_permit: &Arc<Semaphore>,
+    owned_proc: OwnedSemaphorePermit,
     task_slots: &Arc<Semaphore>,
     self_target: &ResponseTarget,
     clients: &ClientsStructType,
@@ -448,20 +453,8 @@ async fn dispatch_request(
     message_tail_mark: u16,
     encode_buf: &mut BytesMut,
     backpressure: &Backpressure,
-    last_active: &LastActive,
-) -> bool {
-    let owned_proc =
-        match acquire_process_permit(process_permit, backpressure, last_active, addr).await {
-            PermitAcquisition::Acquired(permit) => permit,
-            PermitAcquisition::Dropped => return false,
-            PermitAcquisition::TimedOut => {
-                tasks.record_failure();
-                return true;
-            },
-        };
-    let Some(admission) = tasks.try_admit() else {
-        return false;
-    };
+) -> Option<(InlineEnqueue, OwnedSemaphorePermit)> {
+    let admission = tasks.try_admit()?;
 
     if !handler_method.has_middleware() {
         let param_ctx = ParamContext {
@@ -474,14 +467,14 @@ async fn dispatch_request(
             request_context: None,
         };
         let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (guard, mut fut) = handler_method.start_handler(&param_ctx);
+            let (guard, mut fut) = handler_method.start_handler_local(&param_ctx);
             let mut cx = Context::from_waker(Waker::noop());
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(result) => {
                     drop(guard);
                     Ok(result)
                 },
-                Poll::Pending => Err((guard, fut)),
+                Poll::Pending => Err((guard.into_global(), fut)),
             }
         }));
         match poll_result {
@@ -497,16 +490,7 @@ async fn dispatch_request(
                     admission,
                 );
                 if !matches!(pending, InlineEnqueue::Done) {
-                    complete_pending_inline(
-                        pending,
-                        addr,
-                        self_target,
-                        clients,
-                        tasks,
-                        owned_proc,
-                        backpressure,
-                    )
-                    .await;
+                    return Some((pending, owned_proc));
                 }
             },
             Ok(Err((guard, fut))) => {
@@ -532,7 +516,7 @@ async fn dispatch_request(
                 tasks.record_failure();
             },
         }
-        return false;
+        return None;
     }
 
     let context = HandlerContext::new(
@@ -562,16 +546,7 @@ async fn dispatch_request(
                         admission,
                     );
                     if !matches!(pending, InlineEnqueue::Done) {
-                        complete_pending_inline(
-                            pending,
-                            addr,
-                            self_target,
-                            clients,
-                            tasks,
-                            owned_proc,
-                            backpressure,
-                        )
-                        .await;
+                        return Some((pending, owned_proc));
                     }
                 },
                 Ok(Poll::Ready(Err(error))) => {
@@ -629,7 +604,113 @@ async fn dispatch_request(
             );
         },
     }
-    false
+    None
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helpers mirror the dispatch context"
+)]
+fn drain_ready_frames(
+    big_buf: &mut BigBufReader,
+    received_in_chunk: &mut u64,
+    addr: SocketAddr,
+    process_permit: &Arc<Semaphore>,
+    task_slots: &Arc<Semaphore>,
+    self_target: &ResponseTarget,
+    clients: &ClientsStructType,
+    lynn_router: &LynnRouter,
+    states: &Arc<StateRegistry>,
+    tasks: &ServerTasks,
+    session: &SessionHandle,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    encode_buf: &mut BytesMut,
+    backpressure: &Backpressure,
+    last_communicate_time: &LastActive,
+) -> FrameStep {
+    let _metrics_guard = BatchMetricsGuard::new();
+    loop {
+        let payload = match big_buf.next_frame() {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return FrameStep::Drained,
+            Err(error) => {
+                METRICS.messages.invalid_total.inc();
+                warn!("Invalid frame from {addr}: {error}");
+                tasks.record_failure();
+                return FrameStep::InvalidFrame;
+            },
+        };
+        *received_in_chunk += 1;
+        observe_message_size_local((payload.len() + 12) as f64);
+        let mut input_buf_vo = InputBufVO::new(payload, addr);
+        if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
+            match constructor_id {
+                2 => {
+                    last_communicate_time.store(now_millis(), Ordering::Relaxed);
+                },
+                1 => {
+                    if let Some(method_id) = input_buf_vo.get_method_id() {
+                        if let Some(handler_method) =
+                            lynn_router.get_handler_by_method_id(&method_id)
+                        {
+                            let owned_proc = match process_permit.clone().try_acquire_owned() {
+                                Ok(permit) => permit,
+                                Err(_) => match backpressure.policy {
+                                    BackpressurePolicy::Drop => {
+                                        METRICS.messages.dropped_total.inc();
+                                        warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
+                                        continue;
+                                    },
+                                    BackpressurePolicy::Wait => {
+                                        return FrameStep::NeedsAsync(
+                                            PendingFrameAction::WaitProcessPermit {
+                                                method_id,
+                                                input_buf_vo,
+                                                handler_method,
+                                            },
+                                        );
+                                    },
+                                },
+                            };
+                            if let Some((pending, owned_proc)) = dispatch_with_permit_sync(
+                                addr,
+                                method_id,
+                                input_buf_vo,
+                                owned_proc,
+                                task_slots,
+                                self_target,
+                                clients,
+                                handler_method,
+                                states,
+                                tasks,
+                                session,
+                                message_header_mark,
+                                message_tail_mark,
+                                encode_buf,
+                                backpressure,
+                            ) {
+                                return FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
+                                    pending,
+                                    owned_proc,
+                                });
+                            }
+                        } else {
+                            METRICS.messages.dropped_total.inc();
+                            warn!("router_map_async no method match,{}", method_id);
+                        }
+                    } else {
+                        METRICS.messages.dropped_total.inc();
+                        warn!("router_map_async input_buf_vo no method_id");
+                    }
+                },
+                _ => {
+                    METRICS.messages.dropped_total.inc();
+                    warn!("Unknown constructor_id: {}", constructor_id);
+                },
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -723,81 +804,108 @@ pub(crate) async fn read_connection(
                 Ok(_) => {
                     let mut received_in_chunk = 0u64;
                     loop {
-                        let payload = match big_buf.next_frame() {
-                            Ok(Some(payload)) => payload,
-                            Ok(None) => break,
-                            Err(error) => {
+                        match drain_ready_frames(
+                            &mut big_buf,
+                            &mut received_in_chunk,
+                            addr,
+                            &process_permit,
+                            &task_slots,
+                            &self_target,
+                            &clients,
+                            &lynn_router,
+                            &states,
+                            &tasks,
+                            &session.handle,
+                            message_header_mark,
+                            message_tail_mark,
+                            &mut encode_buf,
+                            &backpressure,
+                            &last_communicate_time,
+                        ) {
+                            FrameStep::Drained => break,
+                            FrameStep::InvalidFrame => {
                                 if received_in_chunk > 0 {
                                     METRICS
                                         .messages
                                         .received_total
                                         .inc_by(received_in_chunk as f64);
                                 }
-                                METRICS.messages.invalid_total.inc();
-                                warn!("Invalid frame from {addr}: {error}");
-                                tasks.record_failure();
                                 break 'read_loop false;
                             },
-                        };
-                        received_in_chunk += 1;
-                        METRICS
-                            .messages
-                            .size_bytes
-                            .observe((payload.len() + 12) as f64);
-                        let mut input_buf_vo = InputBufVO::new(payload, addr);
-                        if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
-                            match constructor_id {
-                                2 => {
-                                    last_communicate_time.store(now_millis(), Ordering::Relaxed);
-                                    continue;
-                                },
-                                1 => {
-                                    if let Some(method_id) = input_buf_vo.get_method_id() {
-                                        if let Some(handler_method) =
-                                            lynn_router.get_handler_by_method_id(&method_id)
-                                        {
-                                            let disconnect = dispatch_request(
-                                                addr,
-                                                method_id,
-                                                input_buf_vo,
-                                                &process_permit,
-                                                &task_slots,
-                                                &self_target,
-                                                &clients,
-                                                handler_method,
-                                                &states,
-                                                &tasks,
-                                                &session.handle,
-                                                message_header_mark,
-                                                message_tail_mark,
-                                                &mut encode_buf,
-                                                &backpressure,
-                                                &last_communicate_time,
-                                            )
-                                            .await;
-                                            if disconnect {
-                                                if received_in_chunk > 0 {
-                                                    METRICS
-                                                        .messages
-                                                        .received_total
-                                                        .inc_by(received_in_chunk as f64);
-                                                }
-                                                break 'read_loop false;
-                                            }
-                                        } else {
-                                            METRICS.messages.dropped_total.inc();
-                                            warn!("router_map_async no method match,{}", method_id);
+                            FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
+                                pending,
+                                owned_proc,
+                            }) => {
+                                complete_pending_inline(
+                                    pending,
+                                    addr,
+                                    &self_target,
+                                    &clients,
+                                    &tasks,
+                                    owned_proc,
+                                    &backpressure,
+                                )
+                                .await;
+                            },
+                            FrameStep::NeedsAsync(PendingFrameAction::WaitProcessPermit {
+                                method_id,
+                                input_buf_vo,
+                                handler_method,
+                            }) => {
+                                let owned_proc = match wait_for_process_permit(
+                                    &process_permit,
+                                    &backpressure,
+                                    &last_communicate_time,
+                                    addr,
+                                )
+                                .await
+                                {
+                                    PermitAcquisition::Acquired(permit) => permit,
+                                    PermitAcquisition::Dropped => continue,
+                                    PermitAcquisition::TimedOut => {
+                                        tasks.record_failure();
+                                        if received_in_chunk > 0 {
+                                            METRICS
+                                                .messages
+                                                .received_total
+                                                .inc_by(received_in_chunk as f64);
                                         }
-                                    } else {
-                                        METRICS.messages.dropped_total.inc();
-                                        warn!("router_map_async input_buf_vo no method_id");
-                                    }
-                                },
-                                _ => {
-                                    METRICS.messages.dropped_total.inc();
-                                    warn!("Unknown constructor_id: {}", constructor_id);
-                                },
-                            }
+                                        break 'read_loop false;
+                                    },
+                                };
+                                let pending = {
+                                    let _metrics_guard = BatchMetricsGuard::new();
+                                    dispatch_with_permit_sync(
+                                        addr,
+                                        method_id,
+                                        input_buf_vo,
+                                        owned_proc,
+                                        &task_slots,
+                                        &self_target,
+                                        &clients,
+                                        handler_method,
+                                        &states,
+                                        &tasks,
+                                        &session.handle,
+                                        message_header_mark,
+                                        message_tail_mark,
+                                        &mut encode_buf,
+                                        &backpressure,
+                                    )
+                                };
+                                if let Some((pending, owned_proc)) = pending {
+                                    complete_pending_inline(
+                                        pending,
+                                        addr,
+                                        &self_target,
+                                        &clients,
+                                        &tasks,
+                                        owned_proc,
+                                        &backpressure,
+                                    )
+                                    .await;
+                                }
+                            },
                         }
                     }
                     if received_in_chunk > 0 {
