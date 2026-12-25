@@ -74,7 +74,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: rustfmt, clippy
 
       - name: Show rustup info
@@ -111,7 +111,7 @@ jobs:
   - `name`、`version`、`edition`、`authors`、`description`、`license`、`repository` 等。
 - 依赖项必须**归类**，使用 `#` 注释说明每组依赖的用途。
 - 每个依赖必须使用 `version = "x.y.z"` **锁定具体版本**（使用 `=` 号），不得使用范围限定符。
-- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.100.1"`
+- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.101.0"`
 
 示例结构：
 
@@ -120,7 +120,7 @@ jobs:
 name = "my_crate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["Your Name <email@example.com>"]
 description = "A short description"
 license = "MIT OR Apache-2.0"
@@ -176,7 +176,7 @@ cognitive-complexity-threshold = 15
 too-many-arguments-threshold = 5
 too-many-lines-threshold = 30
 allow-unwrap-in-tests = true
-msrv = "1.100.1"
+msrv = "1.101.0"
 ```
 
 所有代码必须通过 `cargo clippy --all-targets -- -D warnings` 检查，无警告。
@@ -226,7 +226,7 @@ msrv = "1.100.1"
 
 - **保持本文件（AGENTS.md）更新**：每次修正代码或引入新规范后，请同步更新此文档。
 - **所有变更**必须通过 CI 检查（格式、lint、构建、测试）。
-- **版本锁定**：工具链版本统一使用环境中的版本，但需>=1.100.1（如 CI 和 clippy 配置所示）。
+- **版本锁定**：所有 feature 组合（含默认 TCP）的最低 Rust 版本统一为 `1.101.0`。`Cargo.toml` 的 `rust-version`、`.clippy.toml` 的 `msrv`、CI 和发布工作流须保持一致。
 - **遵循设计**：改动必须遵循原有结构设计，不得私自添加和修改，除非用户发出明确重构指令。
 - **后续开发追加 AGENTS.md 内容**：写入第 10 章节。
 - **测试**：编写单元测试，如果已经安装`cargo-llvm-cov`则检测测试覆盖率>=80%。
@@ -347,7 +347,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.1.2026121818`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.32 / §10.33 / §10.35 | ❌ |
+| `spate` | `spate-udp`（`=0.3.2026122516`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.35 / §10.38 / §10.50 | ❌ |
 | `spate-tls` | `spate` + `tls` | TLS 1.3 over Spate UDP，需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；复用 `spate`、`tls` 依赖，详见 §10.35 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
@@ -673,3 +673,10 @@ docs/
 - 将可选依赖 `spate-udp` 从 `=0.2.2026122315` 升级并精确锁定至 `=0.3.2026122406`，归入 `v2.14.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.14.0`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.14.0`）保持不变。
 - 上游 v0.3 不兼容变更：`EndpointConfig` 将按包拥塞窗口（`initial_cwnd`/`min_cwnd`/`max_cwnd`）替换为按字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`），新增 `single_conn_budget_ratio`（默认 60，`1..=100`），将 `max_inflight_bytes`、`max_conn_recv_bytes`、`max_send_buffer_bytes` 改为 `Option<usize>`（默认 `None`，从 2 MiB 起按动态池份额自动调谐；显式 `Some(v)` 时后两者仍须 `>= 64 KiB`）；`ReliabilityState::cwnd()` 替换为 `cwnd_bytes()`。线协议与 0.2.x 控制帧保持兼容，适配层仍全量透传 `SpateConfig.endpoint: spate_udp::EndpointConfig` 与 `lynn_spate::SpateOptions`。
 - 同步新增 `docs/update_logs/v2.14.0.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md`、`tests/spate_dependency_contract.rs` 与本节；推送 `v2.14.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.50 v2.15.0 升级记录（spate-udp 0.3.2026122516、Rust 1.101.0）
+
+- `Cargo.toml` / `Cargo.lock` 升至 `2.15.0`，可选 `spate-udp` 从 `=0.3.2026122406` 升至 `=0.3.2026122516`。统一将最低 Rust 版本从 `1.100.1` 提至 `1.101.0`，包括默认 TCP、所有 feature 组合、Clippy、CI 与发布工作流。
+- `SpateConfig.endpoint` 和 `lynn_spate::SpateOptions` 仍直接透传 `EndpointConfig`。新增 `keep_alive_interval: Option<Duration>`，默认 `None`；启用时必须为正，设置 `idle_timeout` 时必须严格小于该期限。`tests/spate_dependency_contract.rs` 覆盖默认值和有无空闲期限时的校验边界。适配层不接入上游读写拆分、关闭通知或遥测接口。
+- Spate 单槽握手测试通过每 IP 许可和 `ServerTasks::finished()` 确认准入与释放，不用固定延时推测任务进度。仅该测试的监听端设置 `ack_batch_threshold = 1`，避免迟到的控制帧重传以旧 CID 再次占槽，生产配置不变。
+- v0.3.x 线协议不变。v2.14.0 与 v2.15.0 在 macOS arm64 回环上通过明文 Spate 和 Spate + TLS 1.3 双向独立进程互通验证（4 组，3,200 次精确回显）。全字段构造、穷举解构及上游统计快照的迁移见 [v2.15.0 变更日志](docs/update_logs/v2.15.0.md) 与 [英文版本历史](docs/version.md)。保留历史性能样本，不引用上游基准作为本项目实测。
