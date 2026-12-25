@@ -2,7 +2,7 @@
 
 ## 概述
 
-本页列出 `lynn_tcp` 的 Cargo feature、服务端与客户端 Builder 配置项及运行时配置边界。默认启用 `server` 与 `client`（`server` 会自动启用 `metrics`），其余能力默认关闭。
+`lynn_tcp` v2.15.0 的所有 feature 组合均要求 Rust 1.101.0 或更高版本。默认启用 `server` 与 `client`（`server` 会自动启用 `metrics`），其余能力默认关闭。
 
 ## 配置与用法
 
@@ -15,8 +15,8 @@
 | `metrics` | Prometheus 集成（24 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
 | `kcp` | 基于 kcp-ovo 0.14.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
-| `spate` | 基于 spate-udp 0.3.2026122406 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
-| `spate-tls` | Spate UDP 上运行 TLS 1.3；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |
+| `spate` | 基于 spate-udp 0.3.2026122516 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
+| `spate-tls` | Spate UDP 上运行 TLS 1.3（单流 `/2` 或 `2..=16` 多流 `/3`）；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 

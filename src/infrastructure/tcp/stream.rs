@@ -105,6 +105,8 @@ pub(crate) enum LynnStream {
             >,
         >,
     ),
+    #[cfg(feature = "spate-tls")]
+    SpateTlsMux(Box<crate::infrastructure::spate::tls_mux::SpateTlsMuxStream>),
     /// TLS 1.3 wrapped stream (requires the `tls` feature). Boxed because
     /// the TLS session state is large compared to a plain socket.
     #[cfg(feature = "tls")]
@@ -125,6 +127,8 @@ macro_rules! delegate_stream {
             Self::Spate(s) => Pin::new(s.as_mut()).$method($($arg),*),
             #[cfg(feature = "spate-tls")]
             Self::SpateTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
+            #[cfg(feature = "spate-tls")]
+            Self::SpateTlsMux(s) => Pin::new(s.as_mut()).$method($($arg),*),
         }
     };
 }
@@ -161,6 +165,8 @@ impl AsyncWrite for LynnStream {
             Self::KcpTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
             #[cfg(feature = "spate-tls")]
             Self::SpateTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            #[cfg(feature = "spate-tls")]
+            Self::SpateTlsMux(s) => Pin::new(s.as_mut()).poll_flush_buffered(cx),
         }
     }
 
@@ -281,6 +287,8 @@ pub(crate) fn split_transport(
         LynnStream::Spate(stream) => observer.with_spate_driver(stream.completion()),
         #[cfg(feature = "spate-tls")]
         LynnStream::SpateTls(stream) => observer.with_spate_driver(stream.get_ref().0.completion()),
+        #[cfg(feature = "spate-tls")]
+        LynnStream::SpateTlsMux(stream) => observer.with_spate_driver(stream.completion()),
         _ => observer,
     };
     let stream = crate::infrastructure::metrics::transport::MeasuredIo::new(stream);
@@ -342,6 +350,14 @@ where
     }
 }
 impl StreamAcceptor {
+    #[cfg(all(feature = "server", feature = "spate-tls"))]
+    pub(crate) fn spate_tls_acceptor(&self) -> Option<&Arc<tokio_rustls::TlsAcceptor>> {
+        match self {
+            Self::SpateTls(acceptor) => Some(acceptor),
+            _ => None,
+        }
+    }
+
     /// Returns the configured TLS handshake deadline in seconds.
     #[cfg(feature = "tls")]
     pub(crate) fn handshake_timeout_secs(&self) -> u64 {
@@ -392,7 +408,7 @@ impl StreamAcceptor {
                 )
                 .await
                 .map(|s| LynnStream::SpateTls(Box::new(s))),
-                LynnStream::SpateTls(_) => Some(stream),
+                LynnStream::SpateTls(_) | LynnStream::SpateTlsMux(_) => Some(stream),
                 _ => None,
             },
             #[cfg(feature = "tls")]
