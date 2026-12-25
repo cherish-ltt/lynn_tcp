@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate-tls` 在本项目 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。它复用精确锁定的 `spate-udp 0.3.2026122406`、`tokio-rustls 0.26.5` 和 `rustls 0.23.45`，不引入新的密码库。明文 Spate 适配、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
+`spate-tls` 在 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。`lynn_tcp` v2.15.0 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp 0.3.2026122516`、`tokio-rustls 0.26.5` 和 `rustls 0.23.45`，不引入新的密码库。明文 Spate 适配、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
 
 该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，接收窗口流控按字节工作，且 Spate 上游没有连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
 
@@ -67,7 +67,7 @@ let client = LynnClientConfigBuilder::new()
 
 服务端先限制同时握手数（配置的 worker 数），再保留全局/每 IP/速率配额与 `ServerTasks::try_admit()`，使用受 owner 取消信号管理的任务执行握手，业务 worker 持续处理已认证连接。从安全会话准入开始的总期限取 `SpateConfig.handshake_timeout_secs` 与 `TlsServerConfig.handshake_timeout_secs` 的较小值（两者默认均为 10 秒，零值拒绝），收到数据不会为 TLS 握手续期。认证完成前，连接不会进入可广播的在线表，不执行 Handler。错误、超时或取消会归还配额并释放流，进而取消 Spate `ConnectionActor` 并回收 UDP 路由。
 
-`startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。Spate 没有关闭帧确认：服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不会向对端发送 FIN/close；对端在 `idle_timeout` 到期前可能继续发送迟到数据报。由于上游 `spate-udp` 对未知/已关闭 CID 的合法数据报会重新创建入站路由并触发新连接与握手（Spate 原生边界，受准入配额与握手期限约束），迟到数据报可能短暂占用一个连接/握手名额；客户端应主动释放连接，服务端应按实际容量配置配额。这不构成身份认证或抗 DoS 保证。
+`startup_handle` 只说明监听及服务端初始化完成，不表示客户端 TLS 已认证。直接丢弃 `Connection` 不保证 FIN 或关闭通知送达；上游的 `Connection::closed()` 也不是对端确认。对端在 `idle_timeout` 到期前可能继续发送迟到数据报。由于上游 `spate-udp` 对未知/已关闭 CID 的合法数据报会重新创建入站路由并触发新连接与握手（Spate 原生边界，受准入配额与握手期限约束），迟到数据报可能短暂占用一个连接/握手名额；客户端应主动释放连接，服务端应按实际容量配置配额。这不构成身份认证或抗 DoS 保证。
 
 ## 行为与边界
 
@@ -98,12 +98,12 @@ TLS 记录位于 Spate 字节流之上，可跨多个 Spate 数据块和 UDP 数
 
 TLS 校验业务记录完整性、身份和连接内记录序列；篡改密文或把旧连接的应用记录重放到新连接不能生成已认证业务内容。抓包搜索不含明文只能辅助检查，不能替代 TLS 协议、证书和负面测试。
 
-IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.3.2026122406` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
+IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.3.2026122516` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
 
 - **连接迁移无路径校验**：携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`；Lynn 在线表/广播/`InputBufVO` 地址仍以握手初始 `SocketAddr` 为键。TLS 会话不因地址变化重新认证，业务若按地址授权必须自行评估。
 - **接收窗口按字节流控**：每连接窗口受 `max_conn_recv_bytes` 与全局预算约束，慢读端通过窗口背压；但窗口不限制已缓存消息/分块数量，应用仍应使用有界下游队列并在满时停止读取。
 - **DPLPMTUD 探测不可关闭**：默认 1337 在预热后提升到 4096/9181。
-- **空闲回收**：`idle_timeout` 默认 60 秒，发送与入站数据报都会刷新；不可达对端有在途重传时可能长期不回收。
+- **空闲回收与保活**：`SpateConfig` 的 `endpoint.idle_timeout` 默认 60 秒，`endpoint.keep_alive_interval` 默认 `None`。启用保活时，间隔必须为正，并严格小于已设置的空闲期限。保活探测与重传本身不延长本端空闲期限；探测使用外层 `MaxData` 控制帧，不受 TLS 保护，也不代替 Lynn 心跳。
 
 完整原生限制见 [Spate UDP 传输](spate.md#原生限制与安全边界)。没有 cookie、防源地址伪造、抗放大、拥塞公平性或公网可用性承诺；如果要求认证整个数据报，需要另行评估 DTLS 等方案。
 

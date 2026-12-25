@@ -14,6 +14,7 @@ fn defaults_and_validation_cover_stream_routing_and_bounded_flush() {
     assert_eq!(config.endpoint.max_concurrent_streams, 1);
     assert!(!config.endpoint.log_migrations);
     assert_eq!(config.endpoint.idle_timeout, Some(Duration::from_secs(60)));
+    assert_eq!(config.endpoint.keep_alive_interval, None);
     assert_eq!(config.flush_timeout, Some(Duration::from_secs(30)));
     assert_eq!(config.stream_id, 1);
     assert!(config.stream_routes.is_empty());
