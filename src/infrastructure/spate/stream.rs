@@ -24,7 +24,14 @@ type OpenFuture = Pin<Box<dyn Future<Output = io::Result<Stream>> + Send>>;
 
 const READ_CHUNK_SIZE: usize = 16 * 1024;
 const READ_OUT_BUDGET: usize = 64 * 1024;
+const IDLE_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
 const MAX_PENDING_BYTES: usize = MAX_MESSAGE_SIZE + 10 + 64 * 1024;
+
+pub(crate) fn shrink_idle_buffer(buffer: &mut BytesMut) {
+    if buffer.is_empty() && buffer.capacity() > IDLE_BUFFER_SHRINK_THRESHOLD {
+        *buffer = BytesMut::new();
+    }
+}
 
 enum Inner {
     Single(Box<Stream>),
@@ -303,10 +310,12 @@ fn drain_peer(
                             "Spate stream ended with incomplete frame",
                         ));
                     }
+                    shrink_idle_buffer(&mut peer.buffer);
                     break;
                 }
                 peer.buffer.extend_from_slice(filled);
                 parse_frames(&mut peer.buffer, out)?;
+                shrink_idle_buffer(&mut peer.buffer);
             },
             Poll::Ready(Err(error)) => return Err(error),
             Poll::Pending => break,
@@ -333,8 +342,9 @@ impl SpateStream {
         connection: Connection,
         endpoint: Option<Endpoint>,
         config: &SpateConfig,
+        mode: Mode,
     ) -> Self {
-        let inner = if use_mux(config) {
+        let inner = if matches!(mode, Mode::Plain) && use_mux(config) {
             Inner::Mux(Box::new(MuxState::new(stream, config)))
         } else {
             Inner::Single(Box::new(stream))
@@ -383,7 +393,7 @@ impl SpateStream {
         }
         stream.write_all(expected).await?;
         connection.flush().await?;
-        Ok(Self::new(stream, connection, None, config))
+        Ok(Self::new(stream, connection, None, config, mode))
     }
 
     #[cfg(feature = "client")]
@@ -403,7 +413,8 @@ impl SpateStream {
         } else {
             "[::]:0"
         };
-        let endpoint = Endpoint::bind_with_config(bind, config.endpoint.clone()).await?;
+        let endpoint =
+            Endpoint::bind_with_config(bind, config.effective_endpoint_config(mode)).await?;
         let cid = {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write_u128(u128::from(endpoint.local_addr()?.port()));
@@ -422,7 +433,7 @@ impl SpateStream {
                 "invalid Spate HELLO echo",
             ));
         }
-        Ok(Self::new(stream, connection, Some(endpoint), config))
+        Ok(Self::new(stream, connection, Some(endpoint), config, mode))
     }
 
     #[cfg(feature = "server")]
@@ -430,7 +441,7 @@ impl SpateStream {
         self.completion.subscribe()
     }
 
-    fn flush_future(connection: &Connection, timeout: Option<Duration>) -> Flush {
+    pub(crate) fn flush_future(connection: &Connection, timeout: Option<Duration>) -> Flush {
         let connection = connection.clone();
         Box::pin(async move {
             match timeout {
@@ -464,6 +475,7 @@ impl AsyncRead for SpateStream {
                     let copied = buf.remaining().min(mux.out.len());
                     buf.put_slice(&mux.out[..copied]);
                     mux.out.advance(copied);
+                    shrink_idle_buffer(&mut mux.out);
                     return Poll::Ready(Ok(()));
                 }
                 while let Poll::Ready(Some(stream)) = poll_accept(cx, &this.connection, mux) {
@@ -519,6 +531,7 @@ impl AsyncRead for SpateStream {
                     let copied = buf.remaining().min(out.len());
                     buf.put_slice(&out[..copied]);
                     out.advance(copied);
+                    shrink_idle_buffer(out);
                     return Poll::Ready(Ok(()));
                 }
                 if !streams.is_empty() && streams.values().all(|peer| peer.read_eof) {
@@ -552,6 +565,12 @@ fn flush_mux_buffered(
         }
     }
     Poll::Ready(Ok(()))
+}
+
+impl crate::infrastructure::tcp::stream::FlushToTransport for Stream {
+    fn poll_flush_buffered(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
 }
 
 impl crate::infrastructure::tcp::stream::FlushToTransport for SpateStream {
