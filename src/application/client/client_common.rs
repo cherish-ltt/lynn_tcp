@@ -91,6 +91,7 @@ async fn read_pump<R: tokio::io::AsyncRead + Unpin>(
 }
 
 const MAX_CLIENT_BATCH_BYTES: usize = 64 * 1024;
+const MAX_IDLE_CLIENT_SCRATCH_CAPACITY: usize = 16 * 1024;
 
 /// Writes queued frames until the channel closes or a transport error occurs.
 ///
@@ -98,52 +99,80 @@ const MAX_CLIENT_BATCH_BYTES: usize = 64 * 1024;
 /// syscall (up to 64 KiB) without ever waiting for extra frames, so single-frame
 /// ping-pong latency is untouched while pipelined throughput avoids per-frame
 /// `sendto` syscalls.
+async fn write_client_batch<W: tokio::io::AsyncWrite + Unpin>(
+    write_half: &mut W,
+    mut first: HandlerResult,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    rx_write: &mut mpsc::Receiver<HandlerResult>,
+    scratch: &mut BytesMut,
+) -> std::io::Result<bool> {
+    scratch.clear();
+    if !first.is_with_mark() {
+        first.set_marks(message_header_mark, message_tail_mark);
+    }
+    if !first.encode_into(scratch) {
+        warn!("nothing to send");
+        return Ok(false);
+    }
+    let mut last_len = scratch.len();
+    let mut closed = false;
+    while scratch.len() < MAX_CLIENT_BATCH_BYTES
+        && scratch.len().saturating_add(last_len) <= MAX_CLIENT_BATCH_BYTES
+    {
+        match rx_write.try_recv() {
+            Ok(mut next) => {
+                if !next.is_with_mark() {
+                    next.set_marks(message_header_mark, message_tail_mark);
+                }
+                let before = scratch.len();
+                if !next.encode_into(scratch) {
+                    warn!("nothing to send");
+                } else {
+                    last_len = scratch.len() - before;
+                }
+            },
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                closed = true;
+                break;
+            },
+        }
+    }
+    write_half.write_all(scratch).await?;
+    write_half.flush().await?;
+    if scratch.capacity() > MAX_IDLE_CLIENT_SCRATCH_CAPACITY && rx_write.is_empty() {
+        *scratch = BytesMut::new();
+    }
+    Ok(closed)
+}
+
 async fn write_pump<W: tokio::io::AsyncWrite + Unpin>(
     mut write_half: W,
     message_header_mark: u16,
     message_tail_mark: u16,
     rx_write: &mut mpsc::Receiver<HandlerResult>,
 ) {
-    let mut scratch = BytesMut::with_capacity(4096);
-    while let Some(mut first) = rx_write.recv().await {
-        scratch.clear();
-        if !first.is_with_mark() {
-            first.set_marks(message_header_mark, message_tail_mark);
-        }
-        if !first.encode_into(&mut scratch) {
-            warn!("nothing to send");
-            continue;
-        }
-        let mut closed = false;
-        while scratch.len() < MAX_CLIENT_BATCH_BYTES {
-            match rx_write.try_recv() {
-                Ok(mut next) => {
-                    if !next.is_with_mark() {
-                        next.set_marks(message_header_mark, message_tail_mark);
-                    }
-                    if !next.encode_into(&mut scratch) {
-                        warn!("nothing to send");
-                    }
-                },
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    closed = true;
-                    break;
-                },
-            }
-        }
-        if let Err(e) = write_half.write_all(&scratch).await {
-            // Connection is gone: stop writing, otherwise a persistent
-            // transport error would spin this task.
-            error!("write to server failed - e: {:?}", e);
-            return;
-        }
-        if let Err(e) = write_half.flush().await {
-            error!("flush to server failed - e: {:?}", e);
-            return;
-        }
-        if closed {
-            break;
+    let mut scratch = BytesMut::new();
+    while let Some(first) = rx_write.recv().await {
+        match write_client_batch(
+            &mut write_half,
+            first,
+            message_header_mark,
+            message_tail_mark,
+            rx_write,
+            &mut scratch,
+        )
+        .await
+        {
+            Ok(true) => break,
+            Ok(false) => {},
+            Err(e) => {
+                // Connection is gone: stop writing, otherwise a persistent
+                // transport error would spin this task.
+                error!("write/flush to server failed - e: {:?}", e);
+                return;
+            },
         }
     }
     // All user-side senders dropped: client is gone.

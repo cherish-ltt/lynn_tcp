@@ -65,6 +65,7 @@ pub(crate) enum LynnUserSignal {
 }
 
 const MAX_BATCH_BYTES: usize = 64 * 1024;
+const MAX_IDLE_BATCH_CAPACITY: usize = 8 * 1024;
 
 fn fail_write(e: std::io::Error, count: u64, writer_tasks: &ServerTasks) -> std::io::Error {
     METRICS.messages.dropped_total.inc_by(count as f64);
@@ -94,13 +95,15 @@ async fn write_slice(
 fn collect_extra_batch(
     rx: &mut Receiver<LynnUserSignal>,
     batch: &mut BytesMut,
+    mut last_len: usize,
     accounted_bytes: &mut usize,
     accounted_frames: &mut usize,
 ) -> u64 {
     let mut extra = 0u64;
-    while batch.len() < MAX_BATCH_BYTES {
+    while batch.len() < MAX_BATCH_BYTES && batch.len().saturating_add(last_len) <= MAX_BATCH_BYTES {
         match rx.try_recv() {
             Ok(LynnUserSignal::SendResponse(next)) => {
+                last_len = next.bytes.len();
                 batch.extend_from_slice(&next.bytes);
                 if let Some(guard) = next.quota {
                     *accounted_bytes += guard.disarm();
@@ -173,17 +176,25 @@ async fn write_coalesced(
         single.map_err(|e| fail_write(e, 1, writer_tasks))?;
         drop(release);
         METRICS.messages.sent_total.inc();
+        if batch.capacity() > MAX_IDLE_BATCH_CAPACITY && rx.is_empty() {
+            *batch = BytesMut::new();
+        }
         return Ok(());
     };
 
     batch.clear();
+    let initial_len = first.bytes.len().saturating_add(second.bytes.len());
+    if batch.capacity() < initial_len {
+        batch.reserve(initial_len);
+    }
     batch.extend_from_slice(&first.bytes);
     batch.extend_from_slice(&second.bytes);
+    let last_len = second.bytes.len();
     if let Some(guard) = second.quota {
         release.bytes += guard.disarm();
         release.frames += 1;
     }
-    let extra = collect_extra_batch(rx, batch, &mut release.bytes, &mut release.frames);
+    let extra = collect_extra_batch(rx, batch, last_len, &mut release.bytes, &mut release.frames);
     let total = 2 + extra;
     let combined = async {
         write_half.write_all(batch).await?;
@@ -193,6 +204,9 @@ async fn write_coalesced(
     combined.map_err(|e| fail_write(e, total, writer_tasks))?;
     drop(release);
     METRICS.messages.sent_total.inc_by(total as f64);
+    if batch.capacity() > MAX_IDLE_BATCH_CAPACITY && rx.is_empty() {
+        *batch = BytesMut::new();
+    }
     Ok(())
 }
 
@@ -702,5 +716,73 @@ mod tests {
         assert!(METRICS.messages.dropped_total.get() >= dropped_before + 3.0);
         // Entire 60-byte batch quota must be released on failure so 60 bytes fit again.
         target.try_enqueue(Bytes::from(vec![b'd'; 60])).unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_coalesced_shrinks_large_batch_when_queue_empties_and_bounds_growth() {
+        let (_owner, tasks) = ServerTasks::new();
+        let bp = crate::application::server::backpressure::test_backpressure();
+        let conn = bp.quota.connection_state();
+        let (tx, mut rx) = channel(128);
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut write_half: BoxedWriteHalf = Box::new(RecordingWriter {
+            writes: writes.clone(),
+            flushes: flushes.clone(),
+            fail: false,
+        });
+        let mut batch = BytesMut::new();
+
+        // Enqueue 70 x 1 KiB frames: one round coalesces up to <= 64 KiB without doubling to 128 KiB,
+        // and keeps `batch` while more frames remain queued.
+        let frame_1k = Bytes::from(vec![b'z'; 1024]);
+        for _ in 0..70 {
+            tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                frame_1k.clone(),
+            )))
+            .unwrap();
+        }
+        let first = match rx.try_recv().unwrap() {
+            LynnUserSignal::SendResponse(first) => first,
+            LynnUserSignal::Shutdown => unreachable!(),
+        };
+        write_coalesced(
+            &mut write_half,
+            first,
+            &mut rx,
+            &mut batch,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap();
+        assert!(!rx.is_empty());
+        assert!(
+            batch.capacity() > MAX_IDLE_BATCH_CAPACITY && batch.capacity() <= MAX_BATCH_BYTES,
+            "first round should keep reusable batch <= 64 KiB while queue is non-empty, got {}",
+            batch.capacity()
+        );
+
+        // Drain the remaining frames: once `rx` is empty, `batch` (> 8 KiB) shrinks back to 0 B.
+        while let Ok(LynnUserSignal::SendResponse(next)) = rx.try_recv() {
+            write_coalesced(
+                &mut write_half,
+                next,
+                &mut rx,
+                &mut batch,
+                &tasks,
+                &bp.quota,
+                &conn,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(rx.is_empty());
+        assert_eq!(
+            batch.capacity(),
+            0,
+            "batch must shrink to 0 B once queue drains idle"
+        );
     }
 }
