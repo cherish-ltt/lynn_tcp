@@ -279,3 +279,65 @@ async fn handler_panic_missing_state_timeout_and_owner_cancel_each_record_one_sa
         wait_for(|| histogram.get_sample_count() == count + 1).await;
     }
 }
+
+#[tokio::test]
+async fn sync_handler_reentrant_push_broadcast_and_panic_flush_metrics_without_refcell_panic() {
+    use lynn_tcp::bytes::Bytes;
+
+    let _lock = LOCK.lock().await;
+    let duration_hist = &METRICS.messages.processing_duration_seconds;
+    let size_hist = &METRICS.messages.size_bytes;
+    let duration_before = duration_hist.get_sample_count();
+    let size_before = size_hist.get_sample_count();
+
+    let (addr, server) = configured().await;
+    let broadcast = server.broadcast_handle();
+    let task = tokio::spawn(
+        server
+            .with_state(broadcast.clone())
+            .add_router(
+                1,
+                |context: RequestContext,
+                 bcast: AppState<lynn_tcp::lynn_server::BroadcastHandle>| async move {
+                    // Re-entrantly invoke `try_send` and `broadcast` inside a synchronous
+                    // non-middleware handler while `BatchMetricsGuard` is active on this thread.
+                    context
+                        .session()
+                        .try_send(1, Bytes::from_static(b"push"))
+                        .unwrap();
+                    let _ = bcast.broadcast(1, Bytes::from_static(b"bcast"));
+                    HandlerResult::new_with_send(
+                        1,
+                        Bytes::from_static(b"reply"),
+                        vec![context.peer_addr()],
+                    )
+                    .unwrap()
+                },
+            )
+            .add_router(2, || async {
+                panic!("sync non-middleware handler panic");
+            })
+            .start(),
+    );
+
+    let mut peer = connect(addr).await;
+    peer.write_all(&frame(1)).await.unwrap();
+    let mut payloads = vec![
+        receive(&mut peer).await,
+        receive(&mut peer).await,
+        receive(&mut peer).await,
+    ];
+    payloads.sort();
+    assert_eq!(
+        payloads,
+        vec![b"bcast".to_vec(), b"push".to_vec(), b"reply".to_vec()]
+    );
+    wait_for(|| duration_hist.get_sample_count() > duration_before).await;
+    assert!(size_hist.get_sample_count() > size_before);
+
+    let duration_before_panic = duration_hist.get_sample_count();
+    peer.write_all(&frame(2)).await.unwrap();
+    wait_for(|| duration_hist.get_sample_count() == duration_before_panic + 1).await;
+
+    stop(task).await;
+}

@@ -143,27 +143,54 @@ async fn write_coalesced(
     let mut release = BatchQuotaGuard {
         quota,
         conn: conn_quota,
-        bytes: first.quota.map_or(0, ResponseByteGuard::disarm),
+        bytes: 0,
         frames: 0,
     };
-    if release.bytes > 0 {
-        release.frames = 1;
+    if let Some(guard) = first.quota {
+        release.bytes += guard.disarm();
+        release.frames += 1;
     }
-    write_half
-        .write_all(&first.bytes)
-        .await
-        .map_err(|e| fail_write(e, 1, writer_tasks))?;
-    batch.clear();
-    let extra = collect_extra_batch(rx, batch, &mut release.bytes, &mut release.frames);
-    let total = 1 + extra;
-    let rest = async {
-        if extra > 0 {
-            write_half.write_all(batch).await?;
+
+    let second = if first.bytes.len() < MAX_BATCH_BYTES {
+        match rx.try_recv() {
+            Ok(LynnUserSignal::SendResponse(second)) => Some(second),
+            Ok(LynnUserSignal::Shutdown) => {
+                rx.close();
+                None
+            },
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
         }
+    } else {
+        None
+    };
+
+    let Some(second) = second else {
+        let single = async {
+            write_half.write_all(&first.bytes).await?;
+            write_half.flush().await
+        }
+        .await;
+        single.map_err(|e| fail_write(e, 1, writer_tasks))?;
+        drop(release);
+        METRICS.messages.sent_total.inc();
+        return Ok(());
+    };
+
+    batch.clear();
+    batch.extend_from_slice(&first.bytes);
+    batch.extend_from_slice(&second.bytes);
+    if let Some(guard) = second.quota {
+        release.bytes += guard.disarm();
+        release.frames += 1;
+    }
+    let extra = collect_extra_batch(rx, batch, &mut release.bytes, &mut release.frames);
+    let total = 2 + extra;
+    let combined = async {
+        write_half.write_all(batch).await?;
         write_half.flush().await
     }
     .await;
-    rest.map_err(|e| fail_write(e, total, writer_tasks))?;
+    combined.map_err(|e| fail_write(e, total, writer_tasks))?;
     drop(release);
     METRICS.messages.sent_total.inc_by(total as f64);
     Ok(())
@@ -510,5 +537,170 @@ mod tests {
         assert_eq!(user.response_sender().max_capacity(), 3);
         drop(user);
         let _ = writer.await;
+    }
+
+    struct RecordingWriter {
+        writes: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        flushes: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.fail {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected write error",
+                )));
+            }
+            self.writes.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.fail {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected flush error",
+                )));
+            }
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_coalesced_merges_first_and_queued_frames_into_single_write() {
+        let (_owner, tasks) = ServerTasks::new();
+        let bp = crate::application::server::backpressure::test_backpressure();
+        let conn = bp.quota.connection_state();
+        let (tx, mut rx) = channel(16);
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut write_half: BoxedWriteHalf = Box::new(RecordingWriter {
+            writes: writes.clone(),
+            flushes: flushes.clone(),
+            fail: false,
+        });
+        let mut batch = BytesMut::new();
+
+        // Single frame with empty queue writes directly without coalescing into `batch`.
+        let single = ResponseFrame::unaccounted(Bytes::from_static(b"one"));
+        write_coalesced(
+            &mut write_half,
+            single,
+            &mut rx,
+            &mut batch,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), &[b"one".to_vec()]);
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(batch.capacity(), 0);
+
+        // Multiple queued frames coalesce `first + second + extra` into a single `write_all`.
+        writes.lock().unwrap().clear();
+        let first = ResponseFrame::unaccounted(Bytes::from_static(b"aaa"));
+        tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+            Bytes::from_static(b"bbb"),
+        )))
+        .unwrap();
+        tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+            Bytes::from_static(b"ccc"),
+        )))
+        .unwrap();
+        write_coalesced(
+            &mut write_half,
+            first,
+            &mut rx,
+            &mut batch,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), &[b"aaabbbccc".to_vec()]);
+        assert_eq!(flushes.load(Ordering::SeqCst), 2);
+
+        // First frame followed immediately by Shutdown writes `first` and seals `rx`.
+        writes.lock().unwrap().clear();
+        let last = ResponseFrame::unaccounted(Bytes::from_static(b"last"));
+        tx.try_send(LynnUserSignal::Shutdown).unwrap();
+        write_coalesced(
+            &mut write_half,
+            last,
+            &mut rx,
+            &mut batch,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), &[b"last".to_vec()]);
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn write_coalesced_failure_counts_full_batch_and_releases_quota() {
+        let (_owner, tasks) = ServerTasks::new();
+        let bp = crate::application::server::backpressure::Backpressure::new(
+            crate::application::server::backpressure::BackpressurePolicy::Wait,
+            30,
+            64,
+            64,
+            64,
+        );
+        let conn = bp.quota.connection_state();
+        let (tx, mut rx) = channel(8);
+        let target = ResponseTarget {
+            sender: tx.clone(),
+            conn: conn.clone(),
+            quota: bp.quota.clone(),
+            close: watch::channel(false).0,
+            last_active: new_last_active(),
+            tasks: tasks.clone(),
+        };
+        target.try_enqueue(Bytes::from(vec![b'a'; 20])).unwrap();
+        target.try_enqueue(Bytes::from(vec![b'b'; 20])).unwrap();
+        target.try_enqueue(Bytes::from(vec![b'c'; 20])).unwrap();
+        let first = match rx.try_recv().unwrap() {
+            LynnUserSignal::SendResponse(first) => first,
+            LynnUserSignal::Shutdown => unreachable!("expected first frame"),
+        };
+        let mut failing: BoxedWriteHalf = Box::new(RecordingWriter {
+            writes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            flushes: Arc::new(AtomicUsize::new(0)),
+            fail: true,
+        });
+        let mut batch = BytesMut::new();
+        let dropped_before = METRICS.messages.dropped_total.get();
+        let err = write_coalesced(
+            &mut failing,
+            first,
+            &mut rx,
+            &mut batch,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(METRICS.messages.dropped_total.get() >= dropped_before + 3.0);
+        // Entire 60-byte batch quota must be released on failure so 60 bytes fit again.
+        target.try_enqueue(Bytes::from(vec![b'd'; 60])).unwrap();
     }
 }
