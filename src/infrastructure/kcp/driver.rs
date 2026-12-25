@@ -10,6 +10,25 @@ use tokio::{
 
 use super::{KCP_HEADER_OVERHEAD, KcpConfig, Mode, validate_datagram};
 
+const KCP_PENDING_SHRINK_THRESHOLD: usize = 64 * 1024;
+
+fn shrink_kcp_pending(pending: &mut Vec<u8>) {
+    pending.clear();
+    if pending.capacity() > KCP_PENDING_SHRINK_THRESHOLD {
+        *pending = Vec::new();
+    }
+}
+
+async fn recv_incoming(incoming: &mut Option<mpsc::Receiver<Vec<u8>>>) -> io::Result<Vec<u8>> {
+    match incoming {
+        Some(incoming) => incoming
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "KCP listener stopped")),
+        None => std::future::pending().await,
+    }
+}
+
 pub(crate) struct Driver {
     kcp: Kcp,
     socket: Arc<UdpSocket>,
@@ -63,6 +82,21 @@ impl Driver {
         })
     }
 
+    fn handle_datagram(&mut self, packet: &[u8], start: Instant) -> io::Result<bool> {
+        let Some((header, _, _)) = validate_datagram(packet, self.mtu, Some(self.max_fragments))
+        else {
+            return Err(io::Error::other(
+                "invalid KCP datagram length or fragmentation",
+            ));
+        };
+        if header.conv != self.kcp.conv {
+            return Ok(false);
+        }
+        self.kcp.current = start.elapsed().as_millis() as u64;
+        self.kcp.input(packet).map_err(io::Error::other)?;
+        Ok(true)
+    }
+
     pub(crate) async fn run(
         &mut self,
         io: &mut DuplexStream,
@@ -83,14 +117,19 @@ impl Driver {
         let mut last_packet = start;
         let mut tick = interval(Duration::from_millis(self.kcp.interval));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut input = vec![0; 65536];
-        let mut data = vec![0; self.chunk_size];
+        let mut input = if client {
+            vec![0; self.mtu + 1]
+        } else {
+            Vec::new()
+        };
+        let mut data = vec![0; self.chunk_size + 1];
+        data[0] = 1;
         if client {
             self.kcp.send(self.mode.hello()).map_err(io::Error::other)?;
         }
         loop {
             if offset == pending.len() {
-                pending.clear();
+                shrink_kcp_pending(&mut pending);
                 offset = 0;
                 match self.kcp.recv() {
                     Ok(message) if !established => {
@@ -139,32 +178,25 @@ impl Driver {
                     self.kcp.update(start.elapsed().as_millis() as u64).await.map_err(io::Error::other)?;
                     if self.kcp.state != 0 { return Err(io::Error::other("KCP retransmission limit reached")); }
                 },
-                packet = async {
-                    match &mut self.incoming {
-                        Some(incoming) => incoming.recv().await.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe,"KCP listener stopped")),
-                        None => self.socket.recv(&mut input).await.map(|n| input[..n].to_vec()),
-                    }
-                } => {
+                packet = recv_incoming(&mut self.incoming), if !client => {
                     let packet = packet?;
-                    let Some((header, _, _)) =
-                        validate_datagram(&packet, self.mtu, Some(self.max_fragments))
-                    else {
-                        return Err(io::Error::other(
-                            "invalid KCP datagram length or fragmentation",
-                        ));
-                    };
-                    if header.conv != self.kcp.conv { continue; }
-                    self.kcp.current = start.elapsed().as_millis() as u64;
-                    self.kcp.input(&packet).map_err(io::Error::other)?;
-                    output_ready = true;
-                    last_packet = Instant::now();
+                    if self.handle_datagram(&packet, start)? {
+                        output_ready = true;
+                        last_packet = Instant::now();
+                    }
                 },
-                n = read.read(&mut data), if established && !local_eof && self.kcp.waitsnd() < usize::from(self.kcp.snd_wnd) => {
+                received = self.socket.recv(&mut input), if client => {
+                    let n = received?;
+                    if self.handle_datagram(&input[..n], start)? {
+                        output_ready = true;
+                        last_packet = Instant::now();
+                    }
+                },
+                n = read.read(&mut data[1..]), if established && !local_eof && self.kcp.waitsnd() < usize::from(self.kcp.snd_wnd) => {
                     let n = n?;
                     if n == 0 { self.kcp.send(&[2]).map_err(io::Error::other)?; local_eof = true; }
                     else {
-                        let mut message = Vec::with_capacity(n+1); message.push(1); message.extend_from_slice(&data[..n]);
-                        self.kcp.send(&message).map_err(io::Error::other)?;
+                        self.kcp.send(&data[..n + 1]).map_err(io::Error::other)?;
                         consumed += n as u64;
                     }
                     output_ready = true;
@@ -176,5 +208,25 @@ impl Driver {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrink_kcp_pending_keeps_small_capacity_and_releases_oversized_buffer() {
+        let mut small = Vec::with_capacity(KCP_PENDING_SHRINK_THRESHOLD);
+        small.extend_from_slice(&[1u8; 256]);
+        shrink_kcp_pending(&mut small);
+        assert!(small.is_empty());
+        assert_eq!(small.capacity(), KCP_PENDING_SHRINK_THRESHOLD);
+
+        let mut large = Vec::with_capacity(KCP_PENDING_SHRINK_THRESHOLD + 1);
+        large.extend_from_slice(&[2u8; 1024]);
+        shrink_kcp_pending(&mut large);
+        assert!(large.is_empty());
+        assert_eq!(large.capacity(), 0);
     }
 }

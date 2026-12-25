@@ -173,14 +173,17 @@ fn drain_tls_peer(
     cx: &mut Context<'_>,
     peer: &mut TlsMuxPeer,
     out: &mut BytesMut,
-    scratch: &mut [u8],
+    scratch: &mut Vec<u8>,
     marks: (u16, u16),
 ) -> io::Result<()> {
     if peer.read_eof {
         return Ok(());
     }
+    if scratch.len() < READ_CHUNK_SIZE {
+        scratch.resize(READ_CHUNK_SIZE, 0);
+    }
     while out.len() < READ_OUT_BUDGET {
-        let mut read_buf = ReadBuf::new(scratch);
+        let mut read_buf = ReadBuf::new(scratch.as_mut_slice());
         match Pin::new(&mut peer.stream).poll_read(cx, &mut read_buf) {
             Poll::Ready(Ok(())) => {
                 let filled = read_buf.filled();
@@ -279,7 +282,7 @@ impl SpateTlsMuxStream {
             pending: BytesMut::new(),
             write_offset: 0,
             out: BytesMut::new(),
-            scratch: vec![0; READ_CHUNK_SIZE],
+            scratch: Vec::new(),
             last_read: None,
             accept: None,
             accept_closed: false,

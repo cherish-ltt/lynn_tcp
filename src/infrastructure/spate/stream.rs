@@ -94,7 +94,7 @@ impl MuxState {
             pending: BytesMut::new(),
             write_offset: 0,
             out: BytesMut::new(),
-            scratch: vec![0; READ_CHUNK_SIZE],
+            scratch: Vec::new(),
             last_read: None,
         }
     }
@@ -211,6 +211,7 @@ fn dispatch(
     loop {
         if mux.pending.is_empty() {
             mux.write_offset = 0;
+            shrink_idle_buffer(&mut mux.pending);
             return Poll::Ready(Ok(Dispatch::Drained));
         }
         if mux.pending.len() < 10 {
@@ -291,13 +292,16 @@ fn drain_peer(
     cx: &mut Context<'_>,
     peer: &mut MuxPeer,
     out: &mut BytesMut,
-    scratch: &mut [u8],
+    scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     if peer.read_eof {
         return Ok(());
     }
+    if scratch.len() < READ_CHUNK_SIZE {
+        scratch.resize(READ_CHUNK_SIZE, 0);
+    }
     while out.len() < READ_OUT_BUDGET {
-        let mut read_buf = ReadBuf::new(scratch);
+        let mut read_buf = ReadBuf::new(scratch.as_mut_slice());
         match Pin::new(&mut peer.stream).poll_read(cx, &mut read_buf) {
             Poll::Ready(Ok(())) => {
                 let filled = read_buf.filled();
@@ -681,5 +685,101 @@ impl AsyncWrite for SpateStream {
             this.shutdown_done = true;
         }
         result
+    }
+}
+
+#[cfg(all(test, feature = "client", feature = "server"))]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn mux_state_starts_with_empty_scratch_and_shrinks_pending_after_large_frame() {
+        let mut config = SpateConfig::default();
+        config.endpoint.max_concurrent_streams = 4;
+
+        let server_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+            .await
+            .unwrap();
+        let addr = server_ep.local_addr().unwrap();
+        let server_cfg = config.clone();
+        let server_task = tokio::spawn(async move {
+            let conn = server_ep.accept().await.unwrap();
+            let stream = SpateStream::accept(conn, &server_cfg, Mode::Plain)
+                .await
+                .unwrap();
+            (server_ep, stream)
+        });
+
+        let mut client = timeout(
+            Duration::from_secs(3),
+            SpateStream::connect(addr, &config, Mode::Plain),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (_server_ep, mut server) = timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        match &client.inner {
+            Inner::Mux(mux) => assert_eq!(mux.scratch.capacity(), 0),
+            Inner::Single(_) => panic!("expected mux stream"),
+        }
+        match &server.inner {
+            Inner::Mux(mux) => assert_eq!(mux.scratch.capacity(), 0),
+            Inner::Single(_) => panic!("expected mux stream"),
+        }
+
+        // Build a valid protocol frame larger than IDLE_BUFFER_SHRINK_THRESHOLD (64 KiB).
+        let body_len = 80 * 1024usize;
+        let declared_len = (1 + 2 + body_len + 2) as u64;
+        let mut frame = Vec::with_capacity(10 + declared_len as usize);
+        frame.extend_from_slice(&9177u16.to_le_bytes());
+        frame.extend_from_slice(&declared_len.to_le_bytes());
+        frame.push(1); // constructor_id
+        frame.extend_from_slice(&1u16.to_le_bytes()); // method_id
+        frame.resize(13 + body_len, 0x5A);
+        frame.extend_from_slice(&7719u16.to_le_bytes());
+
+        let expected = frame.clone();
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; expected.len()];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected);
+            match &server.inner {
+                Inner::Mux(mux) => assert_eq!(mux.scratch.len(), READ_CHUNK_SIZE),
+                Inner::Single(_) => panic!("expected mux stream"),
+            }
+            server
+        });
+
+        timeout(Duration::from_secs(5), async {
+            client.write_all(&frame).await.unwrap();
+            client.flush().await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        match &client.inner {
+            Inner::Mux(mux) => {
+                assert!(mux.pending.is_empty());
+                assert_eq!(
+                    mux.pending.capacity(),
+                    0,
+                    "mux.pending must shrink after draining a >64 KiB frame"
+                );
+            },
+            Inner::Single(_) => panic!("expected mux stream"),
+        }
+
+        let _server = timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
