@@ -4,7 +4,7 @@ use crate::domain::handler::{
     request_context::MiddlewareRequest,
 };
 use crate::domain::model::handler_result::HandlerResult;
-use crate::infrastructure::metrics::metrics::METRICS;
+use crate::infrastructure::metrics::metrics::{METRICS, observe_processing_duration_local};
 use dashmap::DashMap;
 use std::{
     collections::HashMap,
@@ -36,6 +36,43 @@ impl Drop for DurationGuard {
     }
 }
 
+/// Thread-local duration guard for synchronous handler fast paths.
+///
+/// Observes elapsed time into the thread-local `LocalHistogram` on drop
+/// (including unwind on handler panic) without calling `start_timer()`,
+/// avoiding per-request heap allocations and global CAS contention. If the
+/// handler yields `Poll::Pending`, convert via [`Self::into_global`] before
+/// spawning so completion observes the global histogram immediately.
+pub(crate) struct LocalDurationGuard {
+    started: Instant,
+    active: bool,
+}
+
+impl LocalDurationGuard {
+    #[inline(always)]
+    pub(crate) fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            active: true,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_global(mut self) -> DurationGuard {
+        self.active = false;
+        DurationGuard(self.started)
+    }
+}
+
+impl Drop for LocalDurationGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.active {
+            observe_processing_duration_local(self.started.elapsed().as_secs_f64());
+        }
+    }
+}
+
 pub(crate) struct Route {
     handler: Arc<dyn IHandler>,
     pub(crate) middleware: Option<Box<[Arc<dyn Middleware>]>>,
@@ -48,14 +85,14 @@ impl Route {
     }
 
     #[inline(always)]
-    pub(crate) fn start_handler(
+    pub(crate) fn start_handler_local(
         &self,
         context: &ParamContext<'_>,
     ) -> (
-        DurationGuard,
+        LocalDurationGuard,
         Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>,
     ) {
-        let guard = DurationGuard::start();
+        let guard = LocalDurationGuard::start();
         let fut = self.handler.handler(context);
         (guard, fut)
     }
