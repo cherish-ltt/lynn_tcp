@@ -1,6 +1,5 @@
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
     net::SocketAddr,
     sync::Arc,
 };
@@ -10,7 +9,81 @@ use crate::domain::state::app_state::AppState;
 
 use super::handler_system::HandlerContext;
 
-type RequestData = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
+type AnyValue = Arc<dyn Any + Send + Sync>;
+
+#[derive(Clone)]
+enum RequestData {
+    One(TypeId, AnyValue),
+    Many(Arc<Vec<(TypeId, AnyValue)>>),
+}
+
+impl RequestData {
+    fn get(&self, target: TypeId) -> Option<&AnyValue> {
+        match self {
+            Self::One(type_id, value) => (*type_id == target).then_some(value),
+            Self::Many(entries) => entries
+                .iter()
+                .find(|(type_id, _)| *type_id == target)
+                .map(|(_, value)| value),
+        }
+    }
+}
+
+enum StagedData {
+    None,
+    One(TypeId, AnyValue),
+    Many(Vec<(TypeId, AnyValue)>),
+}
+
+impl StagedData {
+    fn insert(&mut self, type_id: TypeId, value: AnyValue) -> Option<AnyValue> {
+        match std::mem::replace(self, Self::None) {
+            Self::None => {
+                *self = Self::One(type_id, value);
+                None
+            },
+            Self::One(existing_id, existing_value) if existing_id == type_id => {
+                *self = Self::One(existing_id, value);
+                Some(existing_value)
+            },
+            Self::One(first_id, first_value) => {
+                *self = Self::Many(vec![(first_id, first_value), (type_id, value)]);
+                None
+            },
+            Self::Many(mut entries) => {
+                let previous = if let Some((_, existing)) =
+                    entries.iter_mut().find(|(id, _)| *id == type_id)
+                {
+                    Some(std::mem::replace(existing, value))
+                } else {
+                    entries.push((type_id, value));
+                    None
+                };
+                *self = Self::Many(entries);
+                previous
+            },
+        }
+    }
+
+    fn get(&self, target: TypeId) -> Option<&AnyValue> {
+        match self {
+            Self::None => None,
+            Self::One(type_id, value) => (*type_id == target).then_some(value),
+            Self::Many(entries) => entries
+                .iter()
+                .find(|(type_id, _)| *type_id == target)
+                .map(|(_, value)| value),
+        }
+    }
+
+    fn freeze(self) -> Option<RequestData> {
+        match self {
+            Self::None => None,
+            Self::One(type_id, value) => Some(RequestData::One(type_id, value)),
+            Self::Many(entries) => Some(RequestData::Many(Arc::new(entries))),
+        }
+    }
+}
 
 /// Read-only metadata and typed data belonging to one matched request.
 ///
@@ -20,7 +93,7 @@ pub struct RequestContext {
     method_id: u16,
     peer_addr: SocketAddr,
     session: SessionHandle,
-    data: Option<Arc<RequestData>>,
+    data: Option<RequestData>,
 }
 
 impl RequestContext {
@@ -50,7 +123,7 @@ impl RequestContext {
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.data
             .as_ref()?
-            .get(&TypeId::of::<T>())?
+            .get(TypeId::of::<T>())?
             .clone()
             .downcast()
             .ok()
@@ -60,14 +133,14 @@ impl RequestContext {
 /// An owned request passed through middleware without changing its route or payload.
 pub struct MiddlewareRequest {
     context: HandlerContext,
-    data: Option<RequestData>,
+    data: StagedData,
 }
 
 impl MiddlewareRequest {
     pub(crate) fn new(context: HandlerContext) -> Self {
         Self {
             context,
-            data: None,
+            data: StagedData::None,
         }
     }
 
@@ -95,23 +168,17 @@ impl MiddlewareRequest {
     /// Replaces data of the same type and returns the previous value, if any.
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> Option<Arc<T>> {
         self.data
-            .get_or_insert_with(HashMap::new)
             .insert(TypeId::of::<T>(), Arc::new(value))?
             .downcast()
             .ok()
     }
 
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.data
-            .as_ref()?
-            .get(&TypeId::of::<T>())?
-            .clone()
-            .downcast()
-            .ok()
+        self.data.get(TypeId::of::<T>())?.clone().downcast().ok()
     }
 
     pub(crate) fn into_context(mut self) -> HandlerContext {
-        self.context.request_context.data = self.data.map(Arc::new);
+        self.context.request_context.data = self.data.freeze();
         self.context
     }
 }
@@ -139,22 +206,64 @@ mod tests {
         let context = context();
         assert!(context.request_context.data.is_none());
         let request = MiddlewareRequest::new(context);
-        assert!(request.data.is_none());
+        assert!(matches!(request.data, StagedData::None));
         assert_eq!(request.payload(), &[42]);
         assert!(request.get::<u32>().is_none());
-        assert!(request.into_context().request_context.data.is_none());
+        let frozen = request.into_context().request_context;
+        assert!(frozen.data.is_none());
+        assert!(frozen.get::<u32>().is_none());
+        let cloned = frozen.clone();
+        assert!(cloned.data.is_none());
+        assert!(cloned.get::<u32>().is_none());
     }
 
     #[test]
-    fn inserted_data_is_replaced_and_frozen_only_for_its_request() {
+    fn single_entry_replaces_in_place_and_preserves_clone_ptr_eq() {
         let mut first = MiddlewareRequest::new(context());
         let second = MiddlewareRequest::new(context());
         assert!(first.insert(10_u32).is_none());
+        assert!(matches!(first.data, StagedData::One(_, _)));
         assert_eq!(*first.insert(20_u32).unwrap(), 10);
+        assert!(matches!(first.data, StagedData::One(_, _)));
         let value = first.get::<u32>().unwrap();
+        assert!(first.get::<u64>().is_none());
         let frozen = first.into_context().request_context;
-        assert!(Arc::ptr_eq(&value, &frozen.get::<u32>().unwrap()));
+        assert!(matches!(frozen.data, Some(RequestData::One(_, _))));
+        let frozen_val = frozen.get::<u32>().unwrap();
+        assert!(Arc::ptr_eq(&value, &frozen_val));
+        let cloned = frozen.clone();
+        assert!(Arc::ptr_eq(&frozen_val, &cloned.get::<u32>().unwrap()));
         assert!(second.get::<u32>().is_none());
         assert!(frozen.get::<u64>().is_none());
+        assert!(cloned.get::<u64>().is_none());
+    }
+
+    #[test]
+    fn many_entries_support_insert_replace_missing_and_clone_ptr_eq() {
+        let mut request = MiddlewareRequest::new(context());
+        assert!(request.insert(1_u32).is_none());
+        assert!(request.insert("alice".to_string()).is_none());
+        assert!(matches!(request.data, StagedData::Many(_)));
+        assert!(request.insert(true).is_none());
+        assert_eq!(*request.insert(2_u32).unwrap(), 1);
+        assert_eq!(*request.insert("bob".to_string()).unwrap(), "alice");
+
+        let num = request.get::<u32>().unwrap();
+        let name = request.get::<String>().unwrap();
+        let flag = request.get::<bool>().unwrap();
+        assert_eq!(*num, 2);
+        assert_eq!(name.as_str(), "bob");
+        assert!(*flag);
+        assert!(request.get::<u64>().is_none());
+
+        let frozen = request.into_context().request_context;
+        assert!(matches!(frozen.data, Some(RequestData::Many(_))));
+        let cloned = frozen.clone();
+        assert!(Arc::ptr_eq(&num, &frozen.get::<u32>().unwrap()));
+        assert!(Arc::ptr_eq(&num, &cloned.get::<u32>().unwrap()));
+        assert!(Arc::ptr_eq(&name, &cloned.get::<String>().unwrap()));
+        assert!(Arc::ptr_eq(&flag, &cloned.get::<bool>().unwrap()));
+        assert!(frozen.get::<u64>().is_none());
+        assert!(cloned.get::<u64>().is_none());
     }
 }

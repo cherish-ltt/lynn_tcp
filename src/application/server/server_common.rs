@@ -530,16 +530,16 @@ fn dispatch_with_permit_sync(
         states.clone(),
         RequestContext::new(method_id, addr, session.clone()),
     );
-    match task_slots.clone().try_acquire_owned() {
+    match task_slots.try_acquire() {
         Ok(task_permit) => {
-            let mut fut = Box::pin(handler_method.run(context));
+            let mut fut = handler_method.start_middleware(context);
             let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut cx = Context::from_waker(Waker::noop());
                 fut.as_mut().poll(&mut cx)
             }));
+            drop(task_permit);
             match poll_result {
                 Ok(Poll::Ready(Ok(result))) => {
-                    drop(task_permit);
                     let pending = try_finish_inline_sync(
                         result,
                         addr,
@@ -566,31 +566,16 @@ fn dispatch_with_permit_sync(
                 Ok(Poll::Pending) => {
                     let work = tasks.request();
                     drop(admission);
-                    let (clients, request_tasks, backpressure) =
-                        (clients.clone(), tasks.clone(), backpressure.clone());
-                    tasks.spawn(async move {
-                        let _task_permit = task_permit;
-                        match fut.await {
-                            Ok(result) => {
-                                check_handler_result(
-                                    result,
-                                    clients,
-                                    message_header_mark,
-                                    message_tail_mark,
-                                    &request_tasks,
-                                    &backpressure,
-                                )
-                                .await;
-                            },
-                            Err(error) => {
-                                METRICS.messages.dropped_total.inc();
-                                error!("Request middleware failed: {error}");
-                                request_tasks.record_failure();
-                            },
-                        }
-                        drop(owned_proc);
-                        work.complete();
-                    });
+                    spawn_deferred_result(
+                        fut,
+                        task_slots,
+                        clients,
+                        (message_header_mark, message_tail_mark),
+                        tasks,
+                        owned_proc,
+                        work,
+                        backpressure.clone(),
+                    );
                 },
             }
         },
@@ -598,7 +583,7 @@ fn dispatch_with_permit_sync(
             let work = tasks.request();
             drop(admission);
             spawn_deferred_result(
-                async move { handler_method.run(context).await },
+                async move { handler_method.start_middleware(context).await },
                 task_slots,
                 clients,
                 (message_header_mark, message_tail_mark),
