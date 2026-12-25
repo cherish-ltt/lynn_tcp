@@ -1,5 +1,22 @@
 # Version Note
 
+### v2.15.0
+
+#### v2.15.0
+
+Release notes dated 2026-12-26. This minor release upgrades optional `spate-udp` from `=0.3.2026122406` to `=0.3.2026122516` and raises the minimum Rust version from **1.100.1 to 1.101.0 for every build**, including default TCP. See the [full changelog](update_logs/v2.15.0.md).
+
+1.build — Spate UDP and Rust 1.101.0
+
+- Upstream adds batched UDP I/O on supported platforms, fixes flow-control budget leaks, and adds stream splitting, telemetry and close-reason notifications. The adapter does not adopt the new split, telemetry or `Connection::closed()` APIs. No end-to-end performance comparison was run.
+- `SpateConfig.endpoint` passes through `keep_alive_interval: Option<Duration>` (default `None`). If enabled, it must be positive and strictly shorter than `idle_timeout` when that timeout is set. Keep-alive probes do not extend the local idle deadline by themselves.
+
+2.compatibility
+
+- Add `keep_alive_interval: None` to full `SpateOptions` / `EndpointConfig` literals. Include the field or `..` in exhaustive patterns. `SpateConfig::default()` and `..SpateOptions::default()` need no changes.
+- Direct users of upstream `ConnectionStats` / `EndpointStats` must replace struct literals with `stats()` or a default value for tests, and use `..` in patterns. Both types are now `#[non_exhaustive]`.
+- The v0.3.x wire format is unchanged. On macOS arm64 loopback, v2.14.0 and v2.15.0 clients each talked to a separate server process running the other version. Plain Spate and TLS 1.3 over Spate passed in both directions (16 clients × 50 byte-checked echoes per pairing, 3,200 total). This covers the default Spate settings on loopback, not other releases or networks.
+
 ### v2.14.0
 
 #### v2.14.0

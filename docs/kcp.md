@@ -2,13 +2,13 @@
 
 ## 概述
 
-适用 lynn_tcp **v2.14.0**，锁定 kcp-ovo **0.14.0**（24 字节小端标准 KCP 线格式 + 原生多段合包收发）；v2.12.0 使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
+适用 lynn_tcp **v2.15.0**，锁定 kcp-ovo **0.14.0**（24 字节小端标准 KCP 线格式 + 原生多段合包收发）；v2.12.0 使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
 
 ## 配置与用法
 
 ### 从 TCP 或早期 PR 迁移
 
-1. 使用 Rust 1.100.1，更新依赖与 lock；本项目继续精确锁定 Tokio/bytes 为 `=1.54.1` / `=1.12.2`，即使保持 TCP 也需验证下游依赖解析。kcp-ovo 0.14.0 已放宽为兼容版本范围，但本项目的精确约束仍有效；应用直接依赖 Tokio/bytes 时须与此组合兼容。
+1. 使用 Rust 1.101.0 或更高版本，更新依赖与 lock；本项目继续精确锁定 Tokio/bytes 为 `=1.54.1` / `=1.12.2`，即使保持 TCP 也需验证下游依赖解析。kcp-ovo 0.14.0 已放宽为兼容版本范围，但本项目的精确约束仍有效；应用直接依赖 Tokio/bytes 时须与此组合兼容。
 2. 双端显式启用 `kcp`，通过公开 builder 选择同一适配；只启用 feature 不会把默认 TCP 自动改成 KCP。无需直接依赖 kcp-ovo 或替换业务 handler。
 3. 对应地址须允许 UDP 流量；TCP 端口可达不代表 UDP 可达，框架不会穿透 NAT 或自动回退 TCP。生产灰度保留独立 TCP/TCP+TLS 实例和部署配置，客户端明确选择目标传输；不要把敏感数据从 TLS 迁移为明文 KCP。
 4. 从默认 fast 和窗口 32/128 开始，保留既有协议标记、心跳及应用层回复检查，再按下文逐项测量调整。旧 PR 中 `KcpConfig { idle_timeout_secs: n }` 字面量补 `..KcpConfig::default()`；不继续使用旧 tick-only 性能结果或 kcp-ovo 0.5.0。
@@ -21,7 +21,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.14.0", features = ["kcp"] }
+lynn_tcp = { version = "=2.15.0", features = ["kcp"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -75,7 +75,7 @@ fn main() -> lynn_tcp::Result<()> {
 - 固定 kcp-ovo `=0.14.0`，直接使用 `core::kcp::Kcp`；继续由本适配管理 accept、会话及 driver 所有权，不接入上游高层 KcpStream/KcpListener、诊断、发送句柄、close_session 或 drain API。0.13.0 的 24 字节小端标准 KCP 线格式与单调相对时钟，以及 0.14.0 的原生多段合包收发均适用于本适配。
 - `KcpConfig.protocol` 暴露上游配置类型；应用若另外依赖旧版 kcp-ovo（如 0.12.0 / 0.11.0 / 0.8.0）并直接传入配置，需同步升级至 0.14.0，或改用本库的 `lynn_kcp::KcpOptions` 重导出，避免两个版本的 Rust 类型不匹配。**注意：0.13.0 起 24 字节小端线格式与 0.12.x 及更早版本的 28 字节大端报文不互通，升级时通信双端需同步更新。**
 - 上游字节 API 改用标准库类型：头部解析接收 `&mut &[u8]`，接收及编码/输出返回 `Vec<u8>`；本适配对单段与多段合包数据报逐段校验声明长度、conv 与分片上限，继续维护 HELLO/DATA/EOF 消息边界。
-- Rust 1.100.1；本项目保留 Tokio/bytes 的 `=1.54.1` / `=1.12.2` 精确约束。上游 0.14.0 使用兼容版本范围，本项目并未随之放宽自身依赖。
+- Rust 1.101.0 或更高版本；本项目保留 Tokio/bytes 的 `=1.54.1` / `=1.12.2` 精确约束。上游 0.14.0 使用兼容版本范围，本项目并未随之放宽自身依赖。
 - 上游 [#36](https://github.com/cherish-ltt/kcp-ovo/issues/36) 已修复；0.5.2 起不再强制全局 mimalloc，下游自定义全局分配器可与 `kcp` 共存，已有实际编译/运行回归。上游仍启用 Tokio `full`。没有修改、fork 或发布上游。
 
 ### Fast、Normal 与流模式

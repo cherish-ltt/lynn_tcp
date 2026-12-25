@@ -14,6 +14,7 @@ fn defaults_and_validation_cover_stream_routing_and_bounded_flush() {
     assert_eq!(config.endpoint.max_concurrent_streams, 1);
     assert!(!config.endpoint.log_migrations);
     assert_eq!(config.endpoint.idle_timeout, Some(Duration::from_secs(60)));
+    assert_eq!(config.endpoint.keep_alive_interval, None);
     assert_eq!(config.flush_timeout, Some(Duration::from_secs(30)));
     assert_eq!(config.stream_id, 1);
     assert!(config.stream_routes.is_empty());
@@ -300,8 +301,7 @@ async fn connect_times_out_when_peer_never_echoes_hello() {
 #[tokio::test]
 async fn listener_bounds_handshakes_and_releases_failed_permits() {
     use spate_udp::{Connection, Endpoint, Stream};
-    use std::{sync::Arc, time::Duration};
-    use tokio::{io::AsyncReadExt, sync::mpsc};
+    use std::{net::SocketAddr, sync::Arc};
 
     use super::listener::SpateListener;
     use crate::{
@@ -309,18 +309,22 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
         infrastructure::connection::connection_limiter::ConnectionLimiter,
     };
 
-    async fn raw_connect(
-        addr: std::net::SocketAddr,
-        cid: u64,
-        hello: &[u8],
-    ) -> (Endpoint, Connection, Stream) {
+    const LIMIT: Duration = Duration::from_secs(2);
+    const PREFIX: usize = 3;
+
+    async fn send_hello(addr: SocketAddr, cid: u64, data: &[u8]) -> (Endpoint, Connection, Stream) {
         let endpoint = Endpoint::bind_with_config("127.0.0.1:0", fast_config())
             .await
             .unwrap();
         let connection = endpoint.connect(addr, cid).await.unwrap();
         let mut stream = connection.open_stream(1).await.unwrap();
-        stream.write_all(hello).await.unwrap();
+        stream.write_all(data).await.unwrap();
         connection.flush().await.unwrap();
+        (endpoint, connection, stream)
+    }
+
+    async fn raw_connect(addr: SocketAddr, cid: u64) -> (Endpoint, Connection, Stream) {
+        let (endpoint, connection, mut stream) = send_hello(addr, cid, HELLO).await;
         let mut echo = [0; HELLO.len()];
         stream.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, HELLO);
@@ -328,8 +332,12 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
     }
 
     let config = SpateConfig {
-        endpoint: fast_config(),
-        flush_timeout: Some(Duration::from_secs(2)),
+        // 在拒绝 HELLO 前确认控制帧，避免其重传用旧 CID 重新占用唯一的握手槽。
+        endpoint: EndpointConfig {
+            ack_batch_threshold: 1,
+            ..fast_config()
+        },
+        flush_timeout: Some(LIMIT),
         ..SpateConfig::default()
     };
     let listener = SpateListener::bind("127.0.0.1:0", config, Some(1), Mode::Plain)
@@ -343,85 +351,75 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
     let acceptor = Arc::new(crate::infrastructure::tcp::stream::StreamAcceptor::Plain);
     let task = tokio::spawn(listener.run(
         Some(1),
-        Some(limiter),
+        Some(limiter.clone()),
         queue.clone(),
         #[cfg(feature = "spate-tls")]
         acceptor,
-        tasks,
+        tasks.clone(),
         1,
     ));
 
-    // A malformed HELLO fails the handshake and must release every admission permit.
-    let endpoint = Endpoint::bind_with_config("127.0.0.1:0", fast_config())
+    // 传输 ACK 不代表已准入。先发前缀，等唯一的每 IP 许可被占用后再补齐 HELLO。
+    let begin_handshake = async |cid, hello: &[u8]| {
+        timeout(LIMIT, async {
+            let peer = send_hello(addr, cid, &hello[..PREFIX]).await;
+            while let Some(permit) = limiter.acquire(addr.ip()).await {
+                drop(permit);
+                tokio::task::yield_now().await;
+            }
+            peer
+        })
         .await
-        .unwrap();
-    let bad = endpoint.connect(addr, 11).await.unwrap();
-    let mut bad_stream = bad.open_stream(1).await.unwrap();
-    bad_stream
-        .write_all(&vec![b'x'; HELLO.len()])
-        .await
-        .unwrap();
-    bad.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(queue.is_empty());
+        .expect("partial HELLO must acquire admission")
+    };
+    let wait_finished = async || {
+        timeout(LIMIT, tasks.finished())
+            .await
+            .expect("handshake task must release its resources");
+    };
 
-    let first = timeout(Duration::from_secs(2), raw_connect(addr, 12, HELLO))
-        .await
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while queue.len() != 1 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let invalid = [b'x'; HELLO.len()];
+    let (endpoint, bad, mut bad_stream) = begin_handshake(11, &invalid).await;
+    bad_stream.write_all(&invalid[PREFIX..]).await.unwrap();
+    timeout(LIMIT, bad.flush()).await.unwrap().unwrap();
+    wait_finished().await;
+    assert!(queue.is_empty());
+    assert!(limiter.acquire(addr.ip()).await.is_some());
+    drop((endpoint, bad, bad_stream));
+
+    let first = timeout(LIMIT, raw_connect(addr, 12)).await.unwrap();
+    wait_finished().await;
     assert_eq!(queue.len(), 1);
     drop(first);
     drop(queue.steal().success().unwrap());
-    tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // A partial HELLO holds the only handshake slot until the client completes it.
-    let partial_endpoint = Endpoint::bind_with_config("127.0.0.1:0", fast_config())
-        .await
-        .unwrap();
-    let partial_connection = partial_endpoint.connect(addr, 13).await.unwrap();
-    let mut partial_stream = partial_connection.open_stream(1).await.unwrap();
-    partial_stream.write_all(&HELLO[..3]).await.unwrap();
-    partial_connection.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (partial_endpoint, partial_connection, mut partial_stream) =
+        begin_handshake(13, HELLO).await;
     assert!(
-        timeout(Duration::from_millis(150), raw_connect(addr, 14, HELLO))
+        timeout(Duration::from_millis(150), raw_connect(addr, 14))
             .await
             .is_err(),
         "second concurrent handshake must be rejected while the slot is held"
     );
-    partial_stream.write_all(&HELLO[3..]).await.unwrap();
-    partial_connection.flush().await.unwrap();
+    partial_stream.write_all(&HELLO[PREFIX..]).await.unwrap();
+    timeout(LIMIT, partial_connection.flush())
+        .await
+        .unwrap()
+        .unwrap();
     let mut echo = [0; HELLO.len()];
-    timeout(Duration::from_secs(2), partial_stream.read_exact(&mut echo))
+    timeout(LIMIT, partial_stream.read_exact(&mut echo))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(&echo, HELLO);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while queue.len() != 1 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    drop((
-        endpoint,
-        partial_endpoint,
-        partial_connection,
-        partial_stream,
-    ));
+    wait_finished().await;
+    assert_eq!(queue.len(), 1);
+    drop((partial_endpoint, partial_connection, partial_stream));
     drop(queue.steal().success().unwrap());
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let third = timeout(Duration::from_secs(2), raw_connect(addr, 15, HELLO))
-        .await
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while queue.len() != 1 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+
+    let third = timeout(LIMIT, raw_connect(addr, 15)).await.unwrap();
+    wait_finished().await;
+    assert_eq!(queue.len(), 1);
     drop(third);
     task.abort();
     let _ = task.await;
