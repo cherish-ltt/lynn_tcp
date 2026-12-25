@@ -1,6 +1,6 @@
 use crate::domain::handler::{
     handler_system::{HandlerContext, IHandler, IntoSystem, ParamContext},
-    middleware::{Middleware, MiddlewareChain, Next},
+    middleware::{Middleware, MiddlewareChain, MiddlewareFuture, Next},
     request_context::MiddlewareRequest,
 };
 use crate::domain::model::handler_result::HandlerResult;
@@ -95,6 +95,24 @@ impl Route {
         let guard = LocalDurationGuard::start();
         let fut = self.handler.handler(context);
         (guard, fut)
+    }
+
+    pub(crate) fn start_middleware(self: Arc<Self>, context: HandlerContext) -> MiddlewareFuture {
+        let first = self
+            .middleware
+            .as_ref()
+            .and_then(|entries| entries.first())
+            .cloned();
+        match first {
+            Some(middleware) => middleware.call(
+                MiddlewareRequest::new(context),
+                Next {
+                    route: self,
+                    index: 1,
+                },
+            ),
+            None => Box::pin(async move { Ok(self.run_handler(context).await) }),
+        }
     }
 
     pub(crate) async fn run(

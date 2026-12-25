@@ -7,7 +7,8 @@ use crate::{
 
 use super::request_context::MiddlewareRequest;
 
-type MiddlewareFuture = Pin<Box<dyn Future<Output = Result<HandlerResult>> + Send + 'static>>;
+pub(crate) type MiddlewareFuture =
+    Pin<Box<dyn Future<Output = Result<HandlerResult>> + Send + 'static>>;
 
 pub(crate) trait Middleware: Send + Sync + 'static {
     fn call(&self, request: MiddlewareRequest, next: Next) -> MiddlewareFuture;
