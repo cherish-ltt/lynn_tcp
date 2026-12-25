@@ -252,7 +252,7 @@ pub(crate) struct SpateTlsMuxStream {
     accept: Option<AcceptFuture>,
     accept_closed: bool,
     half_close_deadline: Option<Pin<Box<Sleep>>>,
-    shutdown_deadline: Option<Instant>,
+    shutdown_deadline: Option<Pin<Box<Sleep>>>,
     shutdown_flush: Option<Flush>,
     shutdown_done: bool,
     failed: bool,
@@ -475,6 +475,8 @@ impl SpateTlsMuxStream {
         self.write_offset = 0;
         self.out = BytesMut::new();
         self.half_close_deadline = None;
+        self.shutdown_deadline = None;
+        self.shutdown_flush = None;
         for peer in self.streams.values_mut() {
             peer.buffer = BytesMut::new();
         }
@@ -654,6 +656,32 @@ impl SpateTlsMuxStream {
         }
     }
 
+    fn poll_half_close_expired(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some(deadline) = self.half_close_deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            self.fail();
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Spate TLS-mux half-close timed out waiting for remaining streams",
+            ));
+        }
+        Ok(())
+    }
+
+    fn poll_shutdown_deadline_expired(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some(deadline) = self.shutdown_deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            self.fail();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Spate flush timed out",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn max_peer_buffer_capacity(&self) -> usize {
         self.streams
@@ -679,6 +707,9 @@ impl AsyncRead for SpateTlsMuxStream {
         }
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
+        }
+        if let Err(error) = this.poll_half_close_expired(cx) {
+            return Poll::Ready(Err(error));
         }
         if !this.out.is_empty() {
             let copied = buf.remaining().min(this.out.len());
@@ -708,6 +739,9 @@ impl AsyncRead for SpateTlsMuxStream {
         let all_eof = !this.streams.is_empty() && this.streams.values().all(|peer| peer.read_eof);
         if any_eof && !all_eof {
             this.ensure_half_close_timer();
+            if let Err(error) = this.poll_half_close_expired(cx) {
+                return Poll::Ready(Err(error));
+            }
         }
         if !this.out.is_empty() {
             let copied = buf.remaining().min(this.out.len());
@@ -719,16 +753,6 @@ impl AsyncRead for SpateTlsMuxStream {
         if all_eof {
             this.half_close_deadline = None;
             return Poll::Ready(Ok(()));
-        }
-        if any_eof
-            && let Some(deadline) = this.half_close_deadline.as_mut()
-            && deadline.as_mut().poll(cx).is_ready()
-        {
-            this.fail();
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Spate TLS-mux half-close timed out waiting for remaining streams",
-            )));
         }
         Poll::Pending
     }
@@ -785,7 +809,7 @@ impl AsyncWrite for SpateTlsMuxStream {
         if this.shutdown_deadline.is_none()
             && let Some(timeout) = this.flush_timeout
         {
-            this.shutdown_deadline = Some(Instant::now() + timeout);
+            this.shutdown_deadline = Some(Box::pin(tokio::time::sleep(timeout)));
         }
         match this.dispatch(cx) {
             Poll::Ready(Ok(Dispatch::Drained)) => {},
@@ -797,7 +821,12 @@ impl AsyncWrite for SpateTlsMuxStream {
                 )));
             },
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                if let Err(error) = this.poll_shutdown_deadline_expired(cx) {
+                    return Poll::Ready(Err(error));
+                }
+                return Poll::Pending;
+            },
         }
         let mut any_pending = false;
         for peer in this.streams.values_mut() {
@@ -819,13 +848,18 @@ impl AsyncWrite for SpateTlsMuxStream {
             }
         }
         if any_pending {
+            if let Err(error) = this.poll_shutdown_deadline_expired(cx) {
+                return Poll::Ready(Err(error));
+            }
             return Poll::Pending;
         }
         if this.shutdown_flush.is_none() {
             let remaining = this
                 .shutdown_deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+                .as_ref()
+                .map(|sleep| sleep.deadline().saturating_duration_since(Instant::now()));
             if remaining.is_some_and(|duration| duration.is_zero()) {
+                this.fail();
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Spate flush timed out",
@@ -833,11 +867,18 @@ impl AsyncWrite for SpateTlsMuxStream {
             }
             this.shutdown_flush = Some(SpateStream::flush_future(&this.connection, remaining));
         }
-        let result = this.shutdown_flush.as_mut().unwrap().as_mut().poll(cx);
-        if let Poll::Ready(Ok(())) = &result {
-            this.shutdown_flush = None;
-            this.shutdown_done = true;
+        match this.shutdown_flush.as_mut().unwrap().as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => {
+                this.shutdown_flush = None;
+                this.shutdown_deadline = None;
+                this.shutdown_done = true;
+                Poll::Ready(Ok(()))
+            },
+            Poll::Ready(Err(error)) => {
+                this.fail();
+                Poll::Ready(Err(error))
+            },
+            Poll::Pending => Poll::Pending,
         }
-        result
     }
 }

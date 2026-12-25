@@ -821,3 +821,217 @@ async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_no
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
+
+#[tokio::test]
+async fn shutdown_timeout_fails_cleanly_and_subsequent_polls_never_panic() {
+    let certs = Certificates::new();
+    let mut config = mux_config(&[(2, 2)]);
+    config.flush_timeout = Some(Duration::from_millis(150));
+    let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
+    let server_tls = Arc::new(
+        build_server_acceptor_mode(
+            &TlsServerConfig::new(certs.server_cert.clone(), certs.server_key.clone()),
+            true,
+        )
+        .unwrap(),
+    );
+    let server_ep = Endpoint::bind_with_config(
+        "127.0.0.1:0",
+        config.effective_endpoint_config(Mode::TlsMux),
+    )
+    .await
+    .unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    // Place a UDP relay between client and server so we can blackhole datagrams after
+    // handshake without triggering OS ICMP Port Unreachable (ConnectionAborted).
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let drop_packets = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_flag = Arc::clone(&drop_packets);
+    let relay_task = tokio::spawn(async move {
+        let mut client_addr = None;
+        let mut buf = [0u8; 65536];
+        loop {
+            let Ok((n, src)) = relay.recv_from(&mut buf).await else {
+                break;
+            };
+            let dst = if src == server_addr {
+                match client_addr {
+                    Some(addr) => addr,
+                    None => continue,
+                }
+            } else {
+                client_addr = Some(src);
+                server_addr
+            };
+            if drop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let _ = relay.send_to(&buf[..n], dst).await;
+        }
+    });
+
+    let client_tls = build_client_tls_mode(
+        &TlsClientConfigBuilder::new()
+            .with_ca_cert_path(certs.ca.clone())
+            .build(),
+        &relay_addr.to_string(),
+        true,
+    )
+    .unwrap();
+
+    let server_cfg = config.clone();
+    let accept = async {
+        let conn = server_ep.accept().await.unwrap();
+        SpateTlsMuxStream::accept(conn, &server_cfg, &server_tls, marks)
+            .await
+            .unwrap()
+    };
+    let connect = async {
+        SpateTlsMuxStream::connect(relay_addr, &config, &client_tls, marks)
+            .await
+            .unwrap()
+    };
+    let (_server, mut client) = timeout(Duration::from_secs(5), async {
+        tokio::join!(accept, connect)
+    })
+    .await
+    .unwrap();
+
+    // Blackhole all subsequent UDP datagrams so Connection::flush() during shutdown times out.
+    drop_packets.store(true, std::sync::atomic::Ordering::Release);
+
+    // First shutdown must hit TimedOut cleanly rather than hanging.
+    let err = timeout(Duration::from_secs(2), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    // Re-polling shutdown, read, and write after a failed shutdown must return an error
+    // immediately without panicking on a completed future.
+    let err2 = timeout(Duration::from_secs(1), client.shutdown())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+
+    let mut read_buf = [0u8; 16];
+    let read_err = timeout(Duration::from_secs(1), client.read(&mut read_buf))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(read_err.kind(), io::ErrorKind::InvalidData);
+
+    let f = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 1, b"after-fail");
+    let write_err = timeout(Duration::from_secs(1), client.write(&f))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(write_err.kind(), io::ErrorKind::InvalidData);
+
+    relay_task.abort();
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn half_close_deadline_cannot_be_bypassed_by_continuous_frames_on_open_stream() {
+    let certs = Certificates::new();
+    let mut config = mux_config(&[(2, 2)]);
+    config.flush_timeout = Some(Duration::from_millis(200));
+    let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
+    let server_tls = Arc::new(
+        build_server_acceptor_mode(
+            &TlsServerConfig::new(certs.server_cert.clone(), certs.server_key.clone()),
+            true,
+        )
+        .unwrap(),
+    );
+    let server_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+        .await
+        .unwrap();
+    let addr = server_ep.local_addr().unwrap();
+    let client_tls = build_client_tls_mode(
+        &TlsClientConfigBuilder::new()
+            .with_ca_cert_path(certs.ca.clone())
+            .build(),
+        &addr.to_string(),
+        true,
+    )
+    .unwrap();
+
+    let server_cfg = config.clone();
+    let server_task = tokio::spawn(async move {
+        let conn = server_ep.accept().await.unwrap();
+        let stream = SpateTlsMuxStream::accept(conn, &server_cfg, &server_tls, marks)
+            .await
+            .unwrap();
+        (stream, server_ep)
+    });
+
+    let client_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+        .await
+        .unwrap();
+    let conn = client_ep.connect(addr, 1001).await.unwrap();
+    let expected: BTreeSet<u64> = [1, 2].into_iter().collect();
+    let ready = encode_tls_mux_ready(&expected);
+    let mut streams = std::collections::BTreeMap::new();
+    for id in [1u64, 2] {
+        let mut raw = conn.open_stream(id).await.unwrap();
+        raw.write_all(Mode::TlsMux.hello()).await.unwrap();
+        raw.flush().await.unwrap();
+        let mut echo = vec![0; Mode::TlsMux.hello().len()];
+        raw.read_exact(&mut echo).await.unwrap();
+        let mut tls = client_tls
+            .connector
+            .connect(client_tls.server_name.clone(), TransportFlush(raw))
+            .await
+            .unwrap();
+        tls.write_all(&ready).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut server_ready = vec![0; ready.len()];
+        tls.read_exact(&mut server_ready).await.unwrap();
+        streams.insert(id, tls);
+    }
+
+    let (mut server_stream, _server_ep) = timeout(Duration::from_secs(3), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Cleanly close stream 1 while continuously sending valid complete frames on stream 2
+    // beyond the 200ms flush_timeout window.
+    streams.get_mut(&1).unwrap().shutdown().await.unwrap();
+    let mut s2 = streams.remove(&2).unwrap();
+    let spammer = tokio::spawn(async move {
+        let payload = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 2, b"keep-open");
+        for _ in 0..40 {
+            if s2.write_all(&payload).await.is_err() || s2.flush().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        s2
+    });
+
+    // Server keeps reading continuously; it must still fail with UnexpectedEof shortly after
+    // the 200ms half-close deadline despite continuous frames arriving on stream 2.
+    let mut buf = [0u8; 64];
+    let err = timeout(Duration::from_secs(2), async {
+        loop {
+            match server_stream.read(&mut buf).await {
+                Ok(0) => panic!("unexpected clean EOF while stream 2 stayed open"),
+                Ok(_) => continue,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("half-close deadline must not be bypassed by continuous frames");
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(err.to_string().contains("half-close timed out"));
+
+    spammer.abort();
+    let _ = spammer.await;
+}
