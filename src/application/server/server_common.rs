@@ -85,7 +85,6 @@ pub(super) async fn spawn_check_heart(
     }
 }
 
-#[inline(always)]
 pub(crate) async fn check_handler_result(
     mut handler_result: HandlerResult,
     clients: ClientsStructType,
@@ -116,7 +115,6 @@ pub(crate) async fn check_handler_result(
     }
 }
 
-#[inline(always)]
 async fn send_response(
     response: &Bytes,
     addrs: &[SocketAddr],
@@ -136,7 +134,9 @@ async fn send_response(
     delay_socket
 }
 
-#[inline(always)]
+const ENCODE_BUF_BYPASS_THRESHOLD: usize = 4096;
+const ENCODE_BUF_ALLOC_CAPACITY: usize = 8192;
+
 fn encode_into_response(
     mut result: HandlerResult,
     message_header_mark: u16,
@@ -152,8 +152,16 @@ fn encode_into_response(
     if result.addrs_slice().map_or(0, <[SocketAddr]>::len) == 0 {
         return None;
     }
-    if encode_buf.capacity() < 256 {
-        encode_buf.reserve(8192);
+    let frame_len = result.encoded_len()?;
+    if frame_len > ENCODE_BUF_BYPASS_THRESHOLD {
+        let mut exact = BytesMut::with_capacity(frame_len);
+        if !result.encode_into(&mut exact) {
+            return None;
+        }
+        return Some((exact.freeze(), result));
+    }
+    if encode_buf.capacity() < frame_len {
+        encode_buf.reserve(ENCODE_BUF_ALLOC_CAPACITY);
     }
     encode_buf.clear();
     if !result.encode_into(encode_buf) {
@@ -176,7 +184,6 @@ enum InlineEnqueue {
     },
 }
 
-#[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
@@ -232,7 +239,6 @@ fn try_finish_inline_sync(
     }
 }
 
-#[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
@@ -432,7 +438,6 @@ enum FrameStep {
     NeedsAsync(PendingFrameAction),
 }
 
-#[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
@@ -713,7 +718,6 @@ fn drain_ready_frames(
     }
 }
 
-#[inline(always)]
 pub(crate) async fn add_client(
     clients: ClientsStructType,
     stream: LynnStream,
@@ -766,7 +770,93 @@ pub(crate) async fn add_client(
     ))
 }
 
-#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal pipeline helpers mirror the dispatch context"
+)]
+async fn handle_wait_process_permit(
+    addr: SocketAddr,
+    method_id: u16,
+    input_buf_vo: InputBufVO,
+    handler_method: Arc<Route>,
+    process_permit: &Arc<Semaphore>,
+    task_slots: &Arc<Semaphore>,
+    self_target: &ResponseTarget,
+    clients: &ClientsStructType,
+    states: &Arc<StateRegistry>,
+    tasks: &ServerTasks,
+    session_handle: &SessionHandle,
+    message_header_mark: u16,
+    message_tail_mark: u16,
+    encode_buf: &mut BytesMut,
+    backpressure: &Backpressure,
+    last_communicate_time: &LastActive,
+) -> bool {
+    let owned_proc =
+        match wait_for_process_permit(process_permit, backpressure, last_communicate_time, addr)
+            .await
+        {
+            PermitAcquisition::Acquired(permit) => permit,
+            PermitAcquisition::Dropped => return true,
+            PermitAcquisition::TimedOut => {
+                tasks.record_failure();
+                return false;
+            },
+        };
+    let pending = {
+        let _metrics_guard = BatchMetricsGuard::new();
+        dispatch_with_permit_sync(
+            addr,
+            method_id,
+            input_buf_vo,
+            owned_proc,
+            task_slots,
+            self_target,
+            clients,
+            handler_method,
+            states,
+            tasks,
+            session_handle,
+            message_header_mark,
+            message_tail_mark,
+            encode_buf,
+            backpressure,
+        )
+    };
+    if let Some((pending, owned_proc)) = pending {
+        complete_pending_inline(
+            pending,
+            addr,
+            self_target,
+            clients,
+            tasks,
+            owned_proc,
+            backpressure,
+        )
+        .await;
+    }
+    true
+}
+
+async fn finish_and_close_connection(
+    session: &mut ConnectionSession,
+    tasks: &ServerTasks,
+    process_permit: Arc<Semaphore>,
+    process_limit: usize,
+) {
+    let drain = ConnectionSession::finish_requests(process_permit, process_limit);
+    let drained = tokio::select! {
+        biased;
+        _ = tasks.draining() => true,
+        _ = drain => true,
+        _ = &mut session.writer => { tasks.record_failure(); false },
+        _ = session.closed.changed() => { tasks.record_failure(); false },
+    };
+    if drained {
+        session.close_writer().await;
+    }
+}
+
 pub(crate) async fn read_connection(
     mut read_half: BoxedReadHalf,
     process_permit: Arc<Semaphore>,
@@ -794,7 +884,7 @@ pub(crate) async fn read_connection(
             message_tail_mark,
             max_receive_bytes_size,
         );
-        let mut encode_buf = BytesMut::with_capacity(8192);
+        let mut encode_buf = BytesMut::new();
 
         'read_loop: loop {
             let result =
@@ -836,7 +926,7 @@ pub(crate) async fn read_connection(
                                 pending,
                                 owned_proc,
                             }) => {
-                                complete_pending_inline(
+                                Box::pin(complete_pending_inline(
                                     pending,
                                     addr,
                                     &self_target,
@@ -844,7 +934,7 @@ pub(crate) async fn read_connection(
                                     &tasks,
                                     owned_proc,
                                     &backpressure,
-                                )
+                                ))
                                 .await;
                             },
                             FrameStep::NeedsAsync(PendingFrameAction::WaitProcessPermit {
@@ -852,58 +942,33 @@ pub(crate) async fn read_connection(
                                 input_buf_vo,
                                 handler_method,
                             }) => {
-                                let owned_proc = match wait_for_process_permit(
+                                let keep_reading = Box::pin(handle_wait_process_permit(
+                                    addr,
+                                    method_id,
+                                    input_buf_vo,
+                                    handler_method,
                                     &process_permit,
+                                    &task_slots,
+                                    &self_target,
+                                    &clients,
+                                    &states,
+                                    &tasks,
+                                    &session.handle,
+                                    message_header_mark,
+                                    message_tail_mark,
+                                    &mut encode_buf,
                                     &backpressure,
                                     &last_communicate_time,
-                                    addr,
-                                )
-                                .await
-                                {
-                                    PermitAcquisition::Acquired(permit) => permit,
-                                    PermitAcquisition::Dropped => continue,
-                                    PermitAcquisition::TimedOut => {
-                                        tasks.record_failure();
-                                        if received_in_chunk > 0 {
-                                            METRICS
-                                                .messages
-                                                .received_total
-                                                .inc_by(received_in_chunk as f64);
-                                        }
-                                        break 'read_loop false;
-                                    },
-                                };
-                                let pending = {
-                                    let _metrics_guard = BatchMetricsGuard::new();
-                                    dispatch_with_permit_sync(
-                                        addr,
-                                        method_id,
-                                        input_buf_vo,
-                                        owned_proc,
-                                        &task_slots,
-                                        &self_target,
-                                        &clients,
-                                        handler_method,
-                                        &states,
-                                        &tasks,
-                                        &session.handle,
-                                        message_header_mark,
-                                        message_tail_mark,
-                                        &mut encode_buf,
-                                        &backpressure,
-                                    )
-                                };
-                                if let Some((pending, owned_proc)) = pending {
-                                    complete_pending_inline(
-                                        pending,
-                                        addr,
-                                        &self_target,
-                                        &clients,
-                                        &tasks,
-                                        owned_proc,
-                                        &backpressure,
-                                    )
-                                    .await;
+                                ))
+                                .await;
+                                if !keep_reading {
+                                    if received_in_chunk > 0 {
+                                        METRICS
+                                            .messages
+                                            .received_total
+                                            .inc_by(received_in_chunk as f64);
+                                    }
+                                    break 'read_loop false;
                                 }
                             },
                         }
@@ -933,15 +998,110 @@ pub(crate) async fn read_connection(
     if !graceful {
         return;
     }
-    let drain = ConnectionSession::finish_requests(process_permit, process_limit);
-    let drained = tokio::select! {
-        biased;
-        _ = tasks.draining() => true,
-        _ = drain => true,
-        _ = &mut session.writer => { tasks.record_failure(); false },
-        _ = session.closed.changed() => { tasks.record_failure(); false },
-    };
-    if drained {
-        session.close_writer().await;
+    Box::pin(finish_and_close_connection(
+        &mut session,
+        &tasks,
+        process_permit,
+        process_limit,
+    ))
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::model::lynn_user::new_last_active;
+    use crate::infrastructure::connection::connection_limiter::ConnectionLimiter;
+    use dashmap::DashMap;
+
+    #[tokio::test]
+    async fn read_connection_future_size_stays_under_2kb() {
+        let (_owner, tasks) = ServerTasks::new();
+        let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
+        let clients = Arc::new(DashMap::new());
+        let time = new_last_active();
+        let limiter = Arc::new(ConnectionLimiter::new(0, 1));
+        let permit = limiter.acquire(addr.ip()).await;
+        let (user, writer, closed) = LynnUser::new(
+            Box::new(tokio::io::sink()),
+            time.clone(),
+            0,
+            64,
+            tasks.clone(),
+            crate::application::server::backpressure::test_backpressure(),
+        );
+        clients.insert(addr, user);
+        let session = ConnectionSession {
+            handle: SessionHandle::closed_for_test(),
+            writer,
+            closed,
+            clients: clients.clone(),
+            addr,
+            last_communicate_time: time.clone(),
+            permit: ConnectionPermits {
+                per_ip: permit,
+                global: None,
+                observation: None,
+            },
+            tasks: tasks.clone(),
+        };
+        let (read, _peer) = tokio::io::duplex(64);
+        let fut = read_connection(
+            Box::new(read),
+            Arc::new(Semaphore::new(1)),
+            addr,
+            clients,
+            9177,
+            7719,
+            Arc::new(LynnRouter::new()),
+            Arc::new(Semaphore::new(1)),
+            time,
+            Arc::new(StateRegistry::new()),
+            session,
+            1,
+            0,
+            16384,
+            crate::application::server::backpressure::test_backpressure(),
+        );
+        let fut_size = std::mem::size_of_val(&fut);
+        assert!(
+            fut_size < 2048,
+            "read_connection future size must stay < 2048 B, got {fut_size} B"
+        );
+        drop(fut);
+    }
+
+    #[test]
+    fn encode_into_response_bypasses_encode_buf_for_large_frames() {
+        let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
+        let mut encode_buf = BytesMut::new();
+        assert_eq!(encode_buf.capacity(), 0);
+
+        // Large response (> 4096 B) bypasses `encode_buf` completely.
+        let large_payload = Bytes::from(vec![b'x'; 256 * 1024]);
+        let large = HandlerResult::new_with_send(1, large_payload, vec![addr]).unwrap();
+        let (encoded_large, _) = encode_into_response(large, 9177, 7719, &mut encode_buf).unwrap();
+        assert_eq!(encoded_large.len(), 256 * 1024 + 15);
+        assert_eq!(
+            encode_buf.capacity(),
+            0,
+            "large response must bypass encode_buf without allocating it"
+        );
+
+        // Small response (<= 4096 B) uses 8 KiB slab amortization.
+        let small =
+            HandlerResult::new_with_send(1, Bytes::from(vec![b'a'; 128]), vec![addr]).unwrap();
+        let (encoded_small, _) = encode_into_response(small, 9177, 7719, &mut encode_buf).unwrap();
+        assert_eq!(encoded_small.len(), 128 + 15);
+        assert!(encode_buf.capacity() > 0 && encode_buf.capacity() <= ENCODE_BUF_ALLOC_CAPACITY);
+        let cap_after_small = encode_buf.capacity();
+
+        // Another large response after small ones must still not grow `encode_buf`.
+        let large2 =
+            HandlerResult::new_with_send(2, Bytes::from(vec![b'y'; 8192]), vec![addr]).unwrap();
+        let (encoded_large2, _) =
+            encode_into_response(large2, 9177, 7719, &mut encode_buf).unwrap();
+        assert_eq!(encoded_large2.len(), 8192 + 15);
+        assert_eq!(encode_buf.capacity(), cap_after_small);
     }
 }

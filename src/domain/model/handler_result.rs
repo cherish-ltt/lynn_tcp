@@ -127,6 +127,11 @@ impl HandlerResult {
         self.message_tail_mark = Some(message_tail_mark);
     }
 
+    /// Returns the total encoded wire length (`payload + 15` bytes) when a payload exists.
+    pub(crate) fn encoded_len(&self) -> Option<usize> {
+        self.result_data.as_ref().map(|(_, bytes)| bytes.len() + 15)
+    }
+
     /// Encodes the response frame directly into `dst`, returning `true` if a payload existed.
     pub(crate) fn encode_into(&self, dst: &mut BytesMut) -> bool {
         let Some((method_id, bytes)) = &self.result_data else {
