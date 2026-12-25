@@ -18,7 +18,7 @@ feature 只决定可编译能力，builder 决定运行时传输；单实例只�
 | `spate` + `tls`（不启用 `spate-tls`） | 同时 `with_spate` 与 `with_tls` / `with_tls_cert_paths` | 显式拒绝：`Spate cannot be combined with TLS` |
 | `spate-tls` | 仅 `with_spate` | 原明文 Spate，HELLO `\0lynn-spate/1` |
 | `spate-tls` | 仅 `with_tls` | TCP+TLS 1.3 |
-| `spate-tls` | 同时 `with_spate` 与 `with_tls` / `with_tls_cert_paths` | Spate+TLS，HELLO `\0lynn-spate/2` |
+| `spate-tls` | 同时 `with_spate` 与 `with_tls` / `with_tls_cert_paths` | Spate+TLS：单流 HELLO `\0lynn-spate/2`，多流（`2..=16`）HELLO `\0lynn-spate/3` |
 
 `with_spate(SpateConfig)` 与 `with_kcp` 的混用始终显式拒绝；与 `with_tls` 的混用在未启用 `spate-tls` 时同样返回 `LynnError::Config`（服务端 `TransportListener::bind` 与客户端 `ConnectionParams::from_config`）。启用 `spate-tls` 后，同时配置 `with_spate` 与 `with_tls` 选择 TLS 1.3 over Spate，详见 [Spate + TLS 1.3](spate-tls.md)。该检查只在运行时进行，**不使用 `compile_error!`**，因为 CI 的 `--all-features` 会同时启用 `tls`、`kcp`、`kcp-tls`、`spate` 与 `spate-tls`；feature 组合本身不是传输选择，配置了不兼容传输也不会静默回退到 TCP 或明文降级。
 
@@ -66,7 +66,7 @@ let client = LynnClientConfigBuilder::new()
 | `endpoint.max_inflight_bytes` | `None` | 可设 `Some(bytes)`（必须非零）；为 `None` 时自动跟踪连接动态发送池份额 |
 | `endpoint.fast_loss_threshold` | `Some(3)` | 可设 `None`；上游未在 `validate()` 中校验 |
 | `endpoint.max_connections` | `1_024` | 必须非零；服务端 `Some(max)` 时进一步压到 `<= max.max(1)`；默认受全局预算约束，调高时须同时调大 `global_buffer_bytes` |
-| `endpoint.max_concurrent_streams` | `1` | 必须非零，且不小于 `stream_id` 与 `stream_routes` 使用的不同 stream id 数；TLS-over-Spate 强制为 1 |
+| `endpoint.max_concurrent_streams` | `1` | 必须非零，且不小于 `stream_id` 与 `stream_routes` 使用的不同 stream id 数；TLS-over-Spate 最多支持 16 条不同 stream（单流 `/2` 底层自动钳制为 1） |
 | `endpoint.global_buffer_bytes` | `256 MiB` | 必须非零；按 `send_budget_ratio` 拆分为发送池与接收池，并需分别覆盖 `max_connections * 64 KiB` |
 | `endpoint.send_budget_ratio` | `50` | `1..=99`；发送池占比（百分比），其余为接收池 |
 | `endpoint.single_conn_budget_ratio` | `60` | `1..=100`；单连接最多可占用的单向池百分比，多连接可充分利用 100% 池容量 |
@@ -88,7 +88,7 @@ let client = LynnClientConfigBuilder::new()
 - `flush_timeout` 为 `Some(0)`：`Spate flush_timeout must be greater than zero when enabled`。
 - `handshake_timeout_secs == 0`：`Spate handshake_timeout_secs must be greater than zero`。
 - 使用的不同 stream id 数超过 `max_concurrent_streams`：`Spate stream routing uses {required} distinct stream ids but max_concurrent_streams is {max}`。
-- 启用 `spate-tls` 且同时配置 TLS 时，`max_concurrent_streams != 1` 或使用多个不同 stream id：`TLS over Spate requires max_concurrent_streams = 1 and a single stream id`。
+- 启用 `spate-tls` 且同时配置 TLS 时，不同 stream id 数超过 16：`TLS over Spate supports at most 16 distinct stream ids, got {required}`。
 
 自定义与多流路由配置示例：
 
@@ -114,7 +114,7 @@ let _ = SpateOptions::default();
 - 读侧按 stream 分别缓存未完整帧，以轮转方式排空所有 stream，并把完整帧重新组装为统一字节流交给现有帧解析器。因此一个 stream 上的半帧或慢流不会阻塞其他 stream 上已完整的帧；单个 stream 在 EOF 时仍有残留半帧会显式返回 `UnexpectedEof` 错误，而不是静默丢弃。
 - 写侧仍由框架单一 writer 队列顺序提交，适配内部最多缓存 `10 MiB + 10 + 64 KiB` 的待分派字节，按完整帧依次写入对应 stream；连接写路径的 `flush` 只把完整帧派发到对应上游 stream/传输层缓冲，不逐帧等待整条连接 ACK，连续帧由 Spate 发送窗口流水线处理；底层 `SpateStream::poll_flush` 仍保留等待 ACK 语义。写侧仍可能因前一帧背压而排队。跨 stream 的主要收益在接收侧隔离半帧与慢流，不承诺写侧完全消除队头阻塞。
 - `stream_routes` 是各端点对本端出站帧的路由表：例如双端都配置 `with_stream_route(2, 2)` 时，方法 2 的请求和响应都在 stream 2 上传输；只配置一端时，仅该端的出站帧按路由选择 stream。
-- TLS-over-Spate 只能承载一条 TLS 字节流，因此必须保持单 stream（`max_concurrent_streams = 1` 且只使用一个 stream id）；多流配置在启动或客户端连接前以 `LynnError::Config` 显式拒绝。
+- TLS-over-Spate 根据 `{stream_id} ∪ stream_routes.values()` 去重流数自动选择单流 `/2`（1 条流）或多流 `/3`（`2..=16` 条流，每条流独立完整 TLS 1.3 会话）；超过 16 条流在启动或客户端连接前以 `LynnError::Config` 显式拒绝，详见 [Spate + TLS 1.3](spate-tls.md)。
 
 两端必须使用相同协议标记与帧格式；Spate 不改变 Lynn 的帧边界、10 MiB body 上限（业务 payload 最大 10 MiB - 5）或路由语义。
 
@@ -158,7 +158,7 @@ let _ = SpateOptions::default();
 3. **连接迁移无路径校验。** 任意携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`（不要求挑战/验证），并重置 PMTUD 状态。CID 由客户端本地端口哈希生成，不是秘密，不能作为认证凭据。Lynn 服务端的在线表、广播和 `InputBufVO::get_input_addr()` 仍以握手时的初始 `SocketAddr` 为键，迁移后不会重新映射；业务若按地址识别会话或授权，必须自行考虑该差异，不能假设地址稳定或已验证。默认 `log_migrations = false` 可避免迁移日志打印到 stdout 泄露对端地址。
 4. **DPLPMTUD 探测阶梯不可独立关闭。** 上游默认 `max_chunk_size = 1337`，候选阶梯为 `4096` 与 `9181` 字节（`PMTU_MAX_CANDIDATE = 9181`，即 `MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19`，`max_chunk_size` 合法范围 `1..=9181`）。即使保持默认 1337，预热 `2` 个已确认包后上游仍会自动探测 4096，再探测 9181，并把实际有效分块提升到 `4096`/`9181`；探测失败/超限重传会回退到配置分块，达到重试上限后停止探测。没有独立开关可禁用该探测：只有把 `max_chunk_size` 设为 `9181` 时上游初始即视为完成、不再探测，但此时有效分块一开始就是 9181，并非关闭探测而保留 1337。评估 MTU/UDP 分片与流量开销时必须计入该行为。上游 `0.1.2026122109` 起（`0.3.2026122516` 保持）仅在待发字节达到探测目标时才合并为探测包，普通小写入不会再被合并至 4096 字节（`spate#8` 已修复）；探测失败按退避间隔重试直至上限。
 5. **空闲回收与不可达对端。** `idle_timeout` 默认 60 秒，`keep_alive_interval` 默认关闭。启用保活后，空闲且无可靠报文在途时，上游重发当前 `MaxData` 通告，不扩大窗口。发送保活探测、重传、纯 ACK 或流控探测本身不会延长本端空闲期限。传输保活不代替 Lynn 心跳，也不证明对端应用仍在处理请求。`0.2.2026122207` 起 connected socket 接收错误会使 demux 退出并终止既有连接，读端得到 EOF/错误。适配的 `flush_timeout`（默认 30 秒）只约束 `flush`/`shutdown` 的 ACK 等待。Drop/abort 异步取消，不等待对端。
-6. **多流边界与上游队列。** 明文模式可按 `max_concurrent_streams` 与 `stream_routes` 使用多 stream，但 TLS-over-Spate 强制单 stream；适配的读侧按 stream 重组完整帧并轮转排空，单个 stream 的半帧或 EOF 残留半帧会显式报错，写侧仍按单一 writer 队列顺序写入对应 stream，因此只保证读侧跨 stream 隔离，不保证写侧完全消除队头阻塞。上游 `Endpoint` 默认 `max_connections = 1_024`、`max_accept_backlog = 1_024`，每连接有界写通道（容量 8，单块写分片上限 256 KiB，在途字节上限由 `max_inflight_bytes` 控制，默认 `None` 跟踪动态发送池份额）与有界 demux 批通道（128 批，slab 1 MiB）；发送/接收缓冲分别受每连接 `max_send_buffer_bytes`/`max_conn_recv_bytes` 与全局动态预算约束（单连接受 `single_conn_budget_ratio` 默认 60% 限制），单流时发送流可使用完整连接预算，多流时按活跃流均分（下限 16 KiB）；超窗 `Stream` 帧严格丢弃且不回 ACK，依赖重传与窗口更新恢复；这些边界不等于接收端应用内存有界。
+6. **多流边界与上游队列。** 明文模式可按 `max_concurrent_streams` 与 `stream_routes` 使用多 stream，TLS-over-Spate 支持 `2..=16` 条流（每流独立 TLS 1.3 会话，见 [Spate + TLS 1.3](spate-tls.md)）；适配的读侧按 stream 重组完整帧并轮转排空（空闲大缓冲超 64 KiB 自动缩容），单个 stream 的半帧或 EOF 残留半帧会显式报错，写侧仍按单一 writer 队列顺序写入对应 stream，因此只保证读侧跨 stream 隔离，不保证写侧完全消除队头阻塞。上游 `Endpoint` 默认 `max_connections = 1_024`、`max_accept_backlog = 1_024`，每连接有界写通道（容量 8，单块写分片上限 256 KiB，在途字节上限由 `max_inflight_bytes` 控制，默认 `None` 跟踪动态发送池份额）与有界 demux 批通道（128 批，slab 1 MiB）；发送/接收缓冲分别受每连接 `max_send_buffer_bytes`/`max_conn_recv_bytes` 与全局动态预算约束（单连接受 `single_conn_budget_ratio` 默认 60% 限制），单流时发送流可使用完整连接预算，多流时按活跃流均分（下限 16 KiB）；超窗 `Stream` 帧严格丢弃且不回 ACK，依赖重传与窗口更新恢复；这些边界不等于接收端应用内存有界。
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入传输层缓冲并完成缓冲刷出后增加，不等待传输 ACK。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
 8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。本版 `spate-udp` 在 Unix 上增加对 `libc` 的依赖，复用已锁定的 `0.2.192`。v0.3.x 线协议不变，仍兼容 `0.2.x` 控制帧，不兼容 `0.1.x` 对端。v2.14.0 与 v2.15.0 的双向回环互通实测见 [v2.15.0 变更日志](update_logs/v2.15.0.md#向后兼容性)。v0.3 将拥塞窗口改为按字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`，移除按包计数的 `initial_cwnd`/`min_cwnd`/`max_cwnd`），新增 `single_conn_budget_ratio`（默认 60），并将 `max_inflight_bytes`/`max_conn_recv_bytes`/`max_send_buffer_bytes` 改为 `Option<usize>`（默认 `None`，从 2 MiB 起按动态池份额自动调谐），同时为 UDP socket 尝试设置 2 MiB 收发缓冲并启用按字节 pacing。后续上游升级仍需重新核对 API 与上述限制。
 
@@ -190,7 +190,7 @@ LYNN_BENCH_TRANSPORT=spate cargo bench --features spate --bench benchmark -- --m
 - `tests/spate_draining.rs` 与 `src/application/server/server_shutdown_spate_tests.rs`：在途响应排空并拒绝新会话、缺失 DATA/FIN ACK 时使用总期限。
 - `tests/spate_process.rs`：独立 `bench_echo_server` 进程支持 TCP、Spate（及启用 feature 时的 KCP），业务 Handler 不变。
 - `src/infrastructure/spate/tests.rs`：默认与校验、多流路由、真实 flush ACK、不可达 `flush_timeout`、shutdown FIN ACK、HELLO 拒收/超时、握手信号量与许可释放。
-- `tests/configurable_transport_config.rs`：多流自定义 `stream_id` 与按方法路由真实往返、原始 Spate 对端验证请求/响应 stream 分离及半帧不阻塞其他 stream 读侧、Spate+TLS 多流拒绝。
+- `tests/configurable_transport_config.rs`：多流自定义 `stream_id` 与按方法路由真实往返、原始 Spate 对端验证请求/响应 stream 分离及半帧不阻塞其他 stream 读侧、Spate+TLS 超 16 流与超 `max_concurrent_streams` 拒绝。
 - 既有 `server_readiness`、`background_broadcast`、`session_handles`、`middleware_transport` 的 Spate 分支回归。
 
 ## 相关文档
