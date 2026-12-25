@@ -212,6 +212,10 @@ name = "spate_tls_transport"
 required-features = ["server", "client", "spate-tls"]
 
 [[test]]
+name = "spate_tls_mux_transport"
+required-features = ["server", "client", "spate-tls"]
+
+[[test]]
 name = "readme_spate_tls_config"
 required-features = ["server", "client", "spate-tls"]
 

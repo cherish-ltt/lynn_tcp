@@ -680,3 +680,11 @@ docs/
 - `SpateConfig.endpoint` 和 `lynn_spate::SpateOptions` 仍直接透传 `EndpointConfig`。新增 `keep_alive_interval: Option<Duration>`，默认 `None`；启用时必须为正，设置 `idle_timeout` 时必须严格小于该期限。`tests/spate_dependency_contract.rs` 覆盖默认值和有无空闲期限时的校验边界。适配层不接入上游读写拆分、关闭通知或遥测接口。
 - Spate 单槽握手测试通过每 IP 许可和 `ServerTasks::finished()` 确认准入与释放，不用固定延时推测任务进度。仅该测试的监听端设置 `ack_batch_threshold = 1`，避免迟到的控制帧重传以旧 CID 再次占槽，生产配置不变。
 - v0.3.x 线协议不变。v2.14.0 与 v2.15.0 在 macOS arm64 回环上通过明文 Spate 和 Spate + TLS 1.3 双向独立进程互通验证（4 组，3,200 次精确回显）。全字段构造、穷举解构及上游统计快照的迁移见 [v2.15.0 变更日志](docs/update_logs/v2.15.0.md) 与 [英文版本历史](docs/version.md)。保留历史性能样本，不引用上游基准作为本项目实测。
+
+### 10.51 多流 TLS-over-Spate（Mode::TlsMux /3，Issue #115）
+
+- 在 `spate-tls` 下新增 `Mode::TlsMux`（HELLO `\0lynn-spate/3`）与独立模块 `src/infrastructure/spate/tls_mux.rs`（`SpateTlsMuxStream`），`LynnStream` 扩展 `SpateTlsMux(Box<SpateTlsMuxStream>)` 变体，不新增 Cargo feature、密码库或公开配置字段。
+- **模式判定与流数上限**：以 `{stream_id} ∪ stream_routes.values()` 去重集合判定模式：`len == 1` 保持单流 `Mode::Tls`（`/2`）且双端底层 `EndpointConfig.max_concurrent_streams` 钳制为 `1`、`SpateStream` 仅在 `Mode::Plain` 启用 `Inner::Mux`；`len in 2..=16` 进入 `Mode::TlsMux`（`/3`）；`len > 16`（`MAX_TLS_MUX_STREAMS = 16`）在 `SpateConfig::validate_tls()` 返回 `LynnError::Config`。
+- **并发握手与加密层流集合绑定**：每条 Spate stream 独立执行完整 TLS 1.3 握手（流级 `flush`，不调用等待全连接 ACK 的 `Connection::flush()`），随后在加密层双向交换并校验排序后的流集合确认（`TLS_READY` + `u8 count` + `[u64_le; count]`），服务端共享单个握手信号量许可与单一总期限 `min(SpateConfig.handshake_timeout_secs, TlsServerConfig.handshake_timeout_secs)`；运行期 `poll_read` 非阻塞轮询 `accept_stream()` 拒绝任何额外入站流。
+- **数据路径、缩容与优雅关闭**：心跳帧（`constructor_id == 2`）固定路由到默认 `stream_id`；`SpateListener` 链路透传实例级 `(message_header_mark, message_tail_mark)` 执行快速失败帧校验；写路径跟踪脏子流并驱动 `TlsStream::poll_flush`（依赖 `impl FlushToTransport for spate_udp::Stream`），不逐帧等待 ACK；空闲读缓冲超过 `64 KiB` 自动缩容（同步明文 `SpateStream::Mux`）；`poll_shutdown` 并发推进全流 `close_notify` + FIN 后共享单次 `flush_timeout` 执行 `Connection::flush()`；读侧任一子流干净 EOF 后启动有界半关排空期限（复用 `flush_timeout`）。
+- 同步更新 `docs/spate-tls.md`、`docs/spate.md`、`docs/configuration.md`、`examples/spate_tls_echo.rs`，新增单元测试 `src/infrastructure/spate/tls_mux_tests.rs` 与端到端集成测试 `tests/spate_tls_mux_transport.rs`。
