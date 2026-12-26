@@ -95,6 +95,27 @@ async fn client_with(addr: SocketAddr, spate: SpateConfig) -> LynnClient<'static
     .unwrap()
 }
 
+async fn client_with_timeout(
+    addr: SocketAddr,
+    spate: SpateConfig,
+    connect_timeout_secs: &'static u64,
+) -> LynnClient<'static> {
+    let config = LynnClientConfigBuilder::new()
+        .with_server_addr(addr)
+        .unwrap()
+        .with_spate(spate)
+        .with_server_check_heart_interval(&1)
+        .with_reconnect_max_attempts(&1)
+        .with_connect_timeout_secs(connect_timeout_secs)
+        .build();
+    timeout(
+        Duration::from_secs(*connect_timeout_secs + 2),
+        LynnClient::new_with_config(config).await.start(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn client(addr: SocketAddr) -> LynnClient<'static> {
     client_with(
         addr,
@@ -601,10 +622,13 @@ async fn per_ip_connection_limit_rejects_second_client_until_first_closes() {
     let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = probe.local_addr().unwrap();
     drop(probe);
+    // Keep server idle_timeout strictly above both the 1s client heartbeat and
+    // the rejected client's 1s connect timeout so `first` cannot idle out while
+    // `rejected` is still retransmitting.
     let config = LynnServerConfigBuilder::new()
         .with_addr(addr)
         .unwrap()
-        .with_spate(spate_config(Duration::from_secs(1), Duration::from_secs(5)))
+        .with_spate(spate_config(Duration::from_secs(2), Duration::from_secs(5)))
         .with_server_max_taskpool_size(&64)
         .with_connection_rate_limit(&0)
         .with_max_connections_per_ip(&1)
@@ -620,10 +644,19 @@ async fn per_ip_connection_limit_rejects_second_client_until_first_closes() {
     let mut first = client(addr).await;
     assert!(first.is_connected());
     exchange(&mut first, 1, b"first".to_vec()).await;
-    let rejected = client(addr).await;
+    let rejected = client_with_timeout(
+        addr,
+        spate_config(Duration::from_secs(5), Duration::from_secs(5)),
+        &1,
+    )
+    .await;
     assert!(!rejected.is_connected());
-    drop(first);
+    // Drop the rejected client before closing `first` and verify `first` still
+    // owns the sole per-IP slot so late retransmits from `rejected` cannot
+    // reclaim the slot right as `first` closes.
     drop(rejected);
+    exchange(&mut first, 1, b"still-alive".to_vec()).await;
+    drop(first);
     inactive().await;
     let mut next = client(addr).await;
     assert!(next.is_connected());
