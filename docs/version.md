@@ -4,18 +4,31 @@
 
 #### v2.15.0
 
-Release notes dated 2026-12-26. This minor release upgrades optional `spate-udp` from `=0.3.2026122406` to `=0.3.2026122516` and raises the minimum Rust version from **1.100.1 to 1.101.0 for every build**, including default TCP. See the [full changelog](update_logs/v2.15.0.md).
+Release notes dated 2026-12-26. This minor release raises the minimum Rust version to **1.101.0 for every build** (including default TCP), adds multi-stream TLS-over-Spate (`Mode::TlsMux /3`), delivers a 3-stage throughput and memory-efficiency optimization pass without weakening backpressure or adding `unsafe`, upgrades optional `spate-udp` to `=0.3.2026122516` and `kcp-ovo` to `=0.15.0`, and fixes a Spate per-IP limit test race. See the [full changelog](update_logs/v2.15.0.md).
 
-1.build — Spate UDP and Rust 1.101.0
+1.feat — multi-stream TLS-over-Spate (`Mode::TlsMux /3`, Issue #115, PR #123)
 
-- Upstream adds batched UDP I/O on supported platforms, fixes flow-control budget leaks, and adds stream splitting, telemetry and close-reason notifications. The adapter does not adopt the new split, telemetry or `Connection::closed()` APIs. No end-to-end performance comparison was run.
-- `SpateConfig.endpoint` passes through `keep_alive_interval: Option<Duration>` (default `None`). If enabled, it must be positive and strictly shorter than `idle_timeout` when that timeout is set. Keep-alive probes do not extend the local idle deadline by themselves.
+- Adds `Mode::TlsMux` (HELLO `\0lynn-spate/3`) and `SpateTlsMuxStream` under the existing `spate-tls` feature when `2..=16` distinct stream IDs are configured (`1` stays on single-stream `/2`; `> 16` returns `LynnError::Config`).
+- Runs independent TLS 1.3 handshakes per stream with encrypted stream-set binding, shared handshake semaphore/deadline, fixed default-stream heartbeat routing, idle buffer shrink, and coordinated `close_notify` + FIN shutdown.
 
-2.compatibility
+2.perf — 3-stage throughput & memory optimization (PR #124 / #125 / #126)
 
-- Add `keep_alive_interval: None` to full `SpateOptions` / `EndpointConfig` literals. Include the field or `..` in exhaustive patterns. `SpateConfig::default()` and `..SpateOptions::default()` need no changes.
-- Direct users of upstream `ConnectionStats` / `EndpointStats` must replace struct literals with `stats()` or a default value for tests, and use `..` in patterns. Both types are now `#[non_exhaustive]`.
-- The v0.3.x wire format is unchanged. On macOS arm64 loopback, v2.14.0 and v2.15.0 clients each talked to a separate server process running the other version. Plain Spate and TLS 1.3 over Spate passed in both directions (16 clients × 50 byte-checked echoes per pairing, 3,200 total). This covers the default Spate settings on loopback, not other releases or networks.
+- **Stage 1**: thread-local `LocalMessageHistograms` + `!Send` `BatchMetricsGuard` and `LocalDurationGuard` to eliminate cross-core CAS contention on hot paths, sampled queue watermarks (`METRICS.md`), and `LynnUser::write_coalesced` first-frame `try_recv()` coalescing.
+- **Stage 2**: `Box::pin` cold-path isolation in `read_connection` (`< 2 KiB` Future), `BigBufReader` 2 KiB stack-probe zero-heap suspend with two-tier jitter-free shrink, `encode_buf` large-response bypass (`> 4096 B`), and idle shrink for server `batch` (`> 8 KiB`) and client `scratch` (`> 16 KiB`).
+- **Stage 3**: inline single-entry `StagedData`/`RequestData` replacing `HashMap` in `RequestContext` (preserving `Arc::ptr_eq`), `Route::start_middleware` outer `Box::pin` removal, borrowed `task_slots.try_acquire()` on first poll, KCP server `0 B` `input` / client `mtu + 1` (preserving truncation defense without `to_vec()`) / `data` reuse / `pending` shrink, and Spate `mux.pending` shrink + lazy `scratch`.
+- Same-config `middleware_bench_server` (128 B, 2s+5s): Model 2 `empty` throughput **+26.0% / +9.8% / +35.0%** (c=64/256/1024), Model 1 `empty` Peak RSS **-19.5% to -40.5%** (c=64..4096), Model 1 `composed` allocations **-30.0%** (`10.01 → 7.01` allocs/req), and 128-conn live heap **-70.7% / -81.2% / -97.0%** (`idle` / `burst64` / `large256k`).
+
+3.build & fix — Rust 1.101.0, `spate-udp =0.3.2026122516`, `kcp-ovo =0.15.0`, and test race fix (PR #122, PR #127)
+
+- Unifies Rust `1.101.0` across `Cargo.toml`, `.clippy.toml`, CI, and release workflows.
+- Upgrades `spate-udp` from `=0.3.2026122406` to `=0.3.2026122516` (`SpateConfig.endpoint` passes through `keep_alive_interval: Option<Duration>`, default `None`).
+- Upgrades `kcp-ovo` from `=0.14.0` to `=0.15.0` (upstream flush buffer reuse, stack-inline `InlineCommits`, and idle deque shrink; wire format remains 24-byte little-endian KCP).
+- Fixes a timing race in `tests/spate_transport.rs::per_ip_connection_limit_rejects_second_client_until_first_closes`.
+
+4.compatibility
+
+- Upgrade toolchains to Rust `1.101.0+`. Add `keep_alive_interval: None` to full `SpateOptions` / `EndpointConfig` struct literals and update exhaustive patterns (`SpateConfig::default()` / `..SpateOptions::default()` need no changes). Direct users of `ConnectionStats` / `EndpointStats` should use `stats()` / `default()` and `..` patterns (`#[non_exhaustive]`). Direct `kcp-ovo` callers should align on `0.15.0` or use `lynn_kcp::KcpOptions`.
+- Wire formats for Spate v0.3.x plain/`/2` and KCP 24-byte little-endian remain compatible with `v2.14.0` (verified on macOS arm64 loopback across 4 pairings, 3,200 echoes for Spate plain & `/2`).
 
 ### v2.14.0
 

@@ -688,3 +688,9 @@ docs/
 - **并发握手与加密层流集合绑定**：每条 Spate stream 独立执行完整 TLS 1.3 握手（流级 `flush`，不调用等待全连接 ACK 的 `Connection::flush()`），随后在加密层双向交换并校验排序后的流集合确认（`TLS_READY` + `u8 count` + `[u64_le; count]`），服务端共享单个握手信号量许可与单一总期限 `min(SpateConfig.handshake_timeout_secs, TlsServerConfig.handshake_timeout_secs)`；运行期 `poll_read` 非阻塞轮询 `accept_stream()` 拒绝任何额外入站流。
 - **数据路径、缩容与优雅关闭**：心跳帧（`constructor_id == 2`）固定路由到默认 `stream_id`；`SpateListener` 链路透传实例级 `(message_header_mark, message_tail_mark)` 执行快速失败帧校验；写路径跟踪脏子流并驱动 `TlsStream::poll_flush`（依赖 `impl FlushToTransport for spate_udp::Stream`），不逐帧等待 ACK；空闲读缓冲超过 `64 KiB` 自动缩容（同步明文 `SpateStream::Mux`）；`poll_shutdown` 并发推进全流 `close_notify` + FIN 后共享单次 `flush_timeout` 执行 `Connection::flush()`；读侧任一子流干净 EOF 后启动有界半关排空期限（复用 `flush_timeout`）。
 - 同步更新 `docs/spate-tls.md`、`docs/spate.md`、`docs/configuration.md`、`examples/spate_tls_echo.rs`，新增单元测试 `src/infrastructure/spate/tls_mux_tests.rs` 与端到端集成测试 `tests/spate_tls_mux_transport.rs`。
+
+### 10.52 v2.15.0 综合发布记录（kcp-ovo 0.15.0 + 三阶段内存性能均衡优化 + 多流 TLS-over-Spate + spate-udp 0.3.2026122516）
+
+- 将 `kcp-ovo` 从 `=0.14.0` 升级锁定至 `=0.15.0`（上游优化底层 `core::kcp::Kcp` 发送合包缓冲复用、`InlineCommits` 栈内联提交记录与发送/接收队列空闲缩容 `shrink_if_idle`，24 字节小端线格式与公开 API 兼容），并连同 `spate-udp =0.3.2026122516` + Rust `1.101.0`（PR #122，§10.50）、多流 TLS-over-Spate `Mode::TlsMux /3`（PR #123，§10.51）、三阶段内存与性能均衡深度优化（PR #124 / #125 / #126，GITHUB-20）以及 Spate per-IP 限流测试竞态修复（PR #127）统一归入 `v2.15.0` 发布。
+- 同步更新 `Cargo.toml`、`Cargo.lock`、`docs/update_logs/v2.15.0.md`、`docs/version.md`、双语 README、`docs/configuration.md`、`docs/kcp.md`、`docs/kcp-tls.md` 与本节；不改写历史更新日志或历史性能存档。
+- 发布前执行 `cargo fmt --all -- --check`、默认与 `--all-features` 严格 `clippy`、全量测试与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.15.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
