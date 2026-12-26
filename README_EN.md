@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-v2.15.0 requires Rust 1.101.0 or later for all builds, including default TCP. The optional `spate-udp` dependency is now `0.3.2026122516`. Its new `SpateOptions` field, `keep_alive_interval`, is disabled by default. See the [v2.15.0 migration notes](docs/update_logs/v2.15.0.md) and [version history](docs/version.md).
+v2.15.0 requires Rust 1.101.0+ for all builds (including default TCP), adds multi-stream TLS-over-Spate (`Mode::TlsMux /3`), delivers 3-stage throughput & memory optimizations (lock-free TLS histograms, per-connection memory shrink, middleware & UDP zero-copy cleanup), and upgrades `spate-udp` to `0.3.2026122516` and `kcp-ovo` to `0.15.0`. See the [v2.15.0 changelog](docs/update_logs/v2.15.0.md) and [version history](docs/version.md).
 
 ---
 
