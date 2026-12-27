@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-v2.16.0 upgrades optional `spate-udp` to `=0.4.2026122706` (BBRv2 congestion control, unified `BytePacer`, non-contiguous SACK budget release, DF-flagged standalone PMTU probing, and opt-in bounded XOR FEC `fec_mode`; breaking wire protocol incompatible with `0.3.x`), syncing contract tests and documentation. See the [v2.16.0 changelog](docs/update_logs/v2.16.0.md) and [version history](docs/version.md).
+v2.16.1 upgrades optional `spate-udp` to `=0.4.2026122716` (RACK-TLP reordering/jitter tolerance and spurious retx rollback, ACK pacing with coalesced flow-control frames, 1500B Internet MTU probing, and BBRv2 shallow-queue tail-drop mitigation; fully wire-compatible with `v2.16.0`), syncing tests and documentation. See the [v2.16.1 changelog](docs/update_logs/v2.16.1.md) and [version history](docs/version.md).
 
 ---
 
@@ -59,7 +59,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.16.0"
+lynn_tcp = "=2.16.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

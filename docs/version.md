@@ -1,5 +1,22 @@
 # Version Note
 
+### v2.16.1
+
+#### v2.16.1
+
+Release notes dated 2026-12-28. This patch release upgrades the optional `spate-udp` transport dependency from `=0.4.2026122706` to **`=0.4.2026122716`** (PR #130), bringing upstream RACK-TLP reordering/jitter tolerance with closed-loop spurious retransmission rollback, event-driven ACK pacing with coalesced flow-control frames, client-socket rejection of late control packets reopening inbound routes, DPLPMTUD 1500B Internet MTU probing (`1437B` / `1417B` fallback -> `4096B` -> `9181B` with `failed_ceiling`), and BBRv2 shallow-queue tail-drop mitigation. Default TCP, TLS, KCP, `kcp-tls`, MSRV (`1.101.0`), and all other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.16.1.md).
+
+1.build — upgrade `spate-udp` to `=0.4.2026122716` (PR #130)
+
+- Pins `spate-udp = "=0.4.2026122716"` in `Cargo.toml` / `Cargo.lock` with no production adapter changes required (`SpateConfig.endpoint` / `lynn_spate::SpateOptions` continue passing through `spate_udp::EndpointConfig` unchanged).
+- Sets `ack_batch_threshold = 1` on the single-slot test server in `src/infrastructure/spate/tls_frame_tests.rs` so dropping a connection on an invalid frame cannot leave it unacked and trigger a client PTO retransmit reclaiming the sole slot (production defaults unchanged).
+- Syncs `docs/spate.md`, `docs/spate-tls.md`, `docs/configuration.md`, `docs/quickstart.md`, `docs/kcp.md`, `docs/tls.md`, bilingual READMEs, and `AGENTS.md`.
+
+2.compatibility
+
+- **Fully wire- and API-compatible with `v2.16.0`** (`spate-udp 0.4.2026122706`); remains wire-incompatible with `0.3.x` (`v2.15.0` and earlier).
+- `ConnectionStats` (`#[non_exhaustive]`) adds `spurious_retransmissions: u64`; `EndpointConfig` fields and defaults are unchanged. TCP, TLS, KCP, and KCP+TLS wire protocols and APIs are unchanged.
+
 ### v2.16.0
 
 #### v2.16.0

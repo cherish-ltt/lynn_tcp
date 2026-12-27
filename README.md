@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-v2.16.0：升级可选 `spate-udp` 至 `=0.4.2026122706`（引入 BBRv2 拥塞控制、统一 `BytePacer`、非连续 SACK 预算释放、带 DF 位独立 PMTU 探测与可选有界 XOR FEC `fec_mode`；线协议破坏性升级，不与 `0.3.x` 互通），同步依赖契约测试与文档。详见 [v2.16.0 变更日志](docs/update_logs/v2.16.0.md) 与 [版本历史](docs/version.md)。
+v2.16.1：升级可选 `spate-udp` 至 `=0.4.2026122716`（RACK-TLP 乱序/抖动容忍与假重传闭环、丢包态 ACK 节流与流控合并、1500B 公网 MTU 阶梯探测及 BBRv2 浅队列尾丢治理；与 `v2.16.0` 线协议完全兼容），同步测试与文档。详见 [v2.16.1 变更日志](docs/update_logs/v2.16.1.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -59,7 +59,7 @@ v2.16.0：升级可选 `spate-udp` 至 `=0.4.2026122706`（引入 BBRv2 拥塞�
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.16.0"
+lynn_tcp = "=2.16.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
