@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.101.0+-orange.svg" alt="rust version"/>
   </a>
 </p>
 </div>
@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-Latest release: v2.14.0 — upgrades optional `spate-udp` to `0.3.2026122406` (byte-based congestion window, `single_conn_budget_ratio`, and dynamically auto-tuned buffer budgets) with full `EndpointConfig` pass-through. See the [v2.14.0 changelog](docs/update_logs/v2.14.0.md) and [version history](docs/version.md).
+v2.15.0 requires Rust 1.101.0+ for all builds (including default TCP), adds multi-stream TLS-over-Spate (`Mode::TlsMux /3`), delivers 3-stage throughput & memory optimizations (lock-free TLS histograms, per-connection memory shrink, middleware & UDP zero-copy cleanup), and upgrades `spate-udp` to `0.3.2026122516` and `kcp-ovo` to `0.15.0`. See the [v2.15.0 changelog](docs/update_logs/v2.15.0.md) and [version history](docs/version.md).
 
 ---
 
@@ -59,7 +59,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.14.0"
+lynn_tcp = "=2.15.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

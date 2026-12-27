@@ -16,7 +16,9 @@ use tracing::{error, warn};
 use crate::{
     application::server::server_tasks::ServerTasks,
     domain::model::lynn_user::{LastActive, LynnUserSignal, ResponseFrame, now_millis},
-    infrastructure::metrics::metrics::METRICS,
+    infrastructure::metrics::metrics::{
+        METRICS, observe_response_watermarks_local, should_sample_low_watermark,
+    },
 };
 
 /// How the server handles full processing permits and response queues.
@@ -110,6 +112,25 @@ impl ResponseQuota {
         conn: &Arc<ConnectionQuota>,
         bytes: usize,
     ) -> Result<ResponseByteGuard, QuotaError> {
+        self.try_reserve_inner(conn, bytes, false)
+    }
+
+    #[inline(always)]
+    fn try_reserve_batched(
+        self: &Arc<Self>,
+        conn: &Arc<ConnectionQuota>,
+        bytes: usize,
+    ) -> Result<ResponseByteGuard, QuotaError> {
+        self.try_reserve_inner(conn, bytes, true)
+    }
+
+    #[inline(always)]
+    fn try_reserve_inner(
+        self: &Arc<Self>,
+        conn: &Arc<ConnectionQuota>,
+        bytes: usize,
+        batched: bool,
+    ) -> Result<ResponseByteGuard, QuotaError> {
         let prev_global = self.global_used.0.fetch_add(bytes, Ordering::AcqRel);
         let Some(next_global) = prev_global.checked_add(bytes) else {
             self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
@@ -140,16 +161,28 @@ impl ResponseQuota {
         }
 
         let frames = conn.frames.fetch_add(1, Ordering::Relaxed) + 1;
-        if frames == 1 || frames.is_multiple_of(16) || next_conn >= self.base_limit / 2 {
-            METRICS
-                .messages
-                .global_response_bytes
-                .observe(next_global as f64);
-            METRICS
-                .messages
-                .response_queue_bytes
-                .observe(next_conn as f64);
-            METRICS.messages.response_queue_len.observe(frames as f64);
+        let should_sample = frames == 2
+            || frames.is_multiple_of(16)
+            || next_conn >= self.base_limit / 2
+            || (frames == 1 && should_sample_low_watermark());
+        if should_sample {
+            if batched {
+                observe_response_watermarks_local(
+                    next_global as f64,
+                    next_conn as f64,
+                    frames as f64,
+                );
+            } else {
+                METRICS
+                    .messages
+                    .global_response_bytes
+                    .observe(next_global as f64);
+                METRICS
+                    .messages
+                    .response_queue_bytes
+                    .observe(next_conn as f64);
+                METRICS.messages.response_queue_len.observe(frames as f64);
+            }
         }
         Ok(ResponseByteGuard {
             conn: conn.clone(),
@@ -298,10 +331,21 @@ where
 
 impl ResponseTarget {
     pub(crate) fn try_enqueue(&self, bytes: Bytes) -> Result<(), TryEnqueueError> {
-        let guard = self
-            .quota
-            .try_reserve(&self.conn, bytes.len())
-            .map_err(|_| TryEnqueueError::Full)?;
+        self.try_enqueue_inner(bytes, false)
+    }
+
+    pub(crate) fn try_enqueue_batched(&self, bytes: Bytes) -> Result<(), TryEnqueueError> {
+        self.try_enqueue_inner(bytes, true)
+    }
+
+    #[inline(always)]
+    fn try_enqueue_inner(&self, bytes: Bytes, batched: bool) -> Result<(), TryEnqueueError> {
+        let guard = if batched {
+            self.quota.try_reserve_batched(&self.conn, bytes.len())
+        } else {
+            self.quota.try_reserve(&self.conn, bytes.len())
+        }
+        .map_err(|_| TryEnqueueError::Full)?;
         match self.sender.try_reserve() {
             Ok(permit) => {
                 permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
@@ -678,5 +722,33 @@ mod tests {
         target
             .try_enqueue(Bytes::from_static(b"c"))
             .expect("released");
+    }
+
+    #[test]
+    fn batched_watermark_sampling_flushes_on_guard_drop() {
+        use crate::infrastructure::metrics::metrics::BatchMetricsGuard;
+
+        let quota = ResponseQuota::new(1024, 2048, 4096);
+        let (target, mut receiver, _closed) = make_target(&quota, 8);
+        let before_len = METRICS.messages.response_queue_len.get_sample_count();
+        let before_bytes = METRICS.messages.response_queue_bytes.get_sample_count();
+        let before_global = METRICS.messages.global_response_bytes.get_sample_count();
+
+        {
+            let _guard = BatchMetricsGuard::new();
+            target
+                .try_enqueue_batched(Bytes::from_static(b"f1"))
+                .unwrap();
+            // Second in-flight frame (`frames == 2`) is always sampled into TLS.
+            target
+                .try_enqueue_batched(Bytes::from_static(b"f2"))
+                .unwrap();
+        }
+
+        assert!(METRICS.messages.response_queue_len.get_sample_count() > before_len);
+        assert!(METRICS.messages.response_queue_bytes.get_sample_count() > before_bytes);
+        assert!(METRICS.messages.global_response_bytes.get_sample_count() > before_global);
+
+        while receiver.try_recv().is_ok() {}
     }
 }

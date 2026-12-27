@@ -133,3 +133,45 @@ async fn tls_single_frame_flushes_after_backpressure_without_another_write() {
     assert_eq!(received, expected);
     drop(tx);
 }
+
+#[tokio::test]
+async fn client_scratch_shrinks_after_large_frame_or_burst_when_queue_empties() {
+    let mut writer = tokio::io::sink();
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut scratch = BytesMut::new();
+    assert_eq!(scratch.capacity(), 0);
+
+    // Large 128 KiB frame followed by empty queue shrinks `scratch` back to 0 B.
+    let large = HandlerResult::new_with_send_to_server(1, vec![b'a'; 128 * 1024].into()).unwrap();
+    let closed = write_client_batch(&mut writer, large, 9177, 7719, &mut rx, &mut scratch)
+        .await
+        .unwrap();
+    assert!(!closed);
+    assert_eq!(scratch.capacity(), 0);
+
+    // Burst of 70 x 1 KiB frames keeps `scratch` while more frames remain queued, then shrinks on empty.
+    for _ in 0..70 {
+        tx.try_send(HandlerResult::new_with_send_to_server(1, vec![b'b'; 1024].into()).unwrap())
+            .unwrap();
+    }
+    let first = rx.try_recv().unwrap();
+    let closed = write_client_batch(&mut writer, first, 9177, 7719, &mut rx, &mut scratch)
+        .await
+        .unwrap();
+    assert!(!closed);
+    assert!(!rx.is_empty());
+    assert!(
+        scratch.capacity() > MAX_IDLE_CLIENT_SCRATCH_CAPACITY
+            && scratch.capacity() < MAX_CLIENT_BATCH_BYTES * 2,
+        "burst should keep reusable scratch below 128 KiB while queue is non-empty, got {}",
+        scratch.capacity()
+    );
+
+    while let Ok(next) = rx.try_recv() {
+        write_client_batch(&mut writer, next, 9177, 7719, &mut rx, &mut scratch)
+            .await
+            .unwrap();
+    }
+    assert!(rx.is_empty());
+    assert_eq!(scratch.capacity(), 0);
+}

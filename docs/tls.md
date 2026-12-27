@@ -6,9 +6,11 @@ TLS **默认关闭**。启用 `tls` feature 并配置证书即手动开启 —�
 
 ## 配置与用法
 
+使用 Rust 1.101.0 或更高版本，在 `Cargo.toml` 中启用 `tls`：
+
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.14.0", features = ["tls"] }
+lynn_tcp = { version = "=2.15.0", features = ["tls"] }
 ```
 
 ```rust

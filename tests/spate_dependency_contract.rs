@@ -34,6 +34,7 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.max_send_buffer_bytes, None);
     assert_eq!(config.max_accept_backlog, 1024);
     assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
+    assert_eq!(config.keep_alive_interval, None);
     assert!(!config.log_migrations);
     assert!(config.outbound_filter.is_none());
     config.validate().unwrap();
@@ -184,6 +185,33 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         let error = config.validate().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn keep_alive_interval_must_be_positive_and_shorter_than_any_idle_timeout() {
+    let timeout = Duration::from_secs(30);
+    let tick = Duration::from_nanos(1);
+    let config = |idle_timeout, interval| EndpointConfig {
+        idle_timeout,
+        keep_alive_interval: Some(interval),
+        ..EndpointConfig::default()
+    };
+
+    config(Some(timeout), timeout - tick).validate().unwrap();
+    config(None, timeout + tick).validate().unwrap();
+    for (idle_timeout, interval) in [
+        (Some(timeout), Duration::ZERO),
+        (Some(timeout), timeout),
+        (Some(timeout), timeout + tick),
+        (None, Duration::ZERO),
+    ] {
+        let error = config(idle_timeout, interval).validate().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "keep_alive_interval must be positive and less than idle_timeout when set"
+        );
     }
 }
 
