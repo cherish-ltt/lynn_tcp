@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-v2.15.0：所有构建（含默认 TCP）均需 Rust 1.101.0+；新增多流 TLS-over-Spate（`Mode::TlsMux /3`），落地热路径无锁指标/写合并、每连接常驻内存瘦身与大包缩容、中间件减配等三阶段深度优化，并升级 `spate-udp` 至 `0.3.2026122516`、`kcp-ovo` 至 `0.15.0`。详见 [v2.15.0 变更日志](docs/update_logs/v2.15.0.md) 与 [版本历史](docs/version.md)。
+v2.16.0：升级可选 `spate-udp` 至 `=0.4.2026122706`（引入 BBRv2 拥塞控制、统一 `BytePacer`、非连续 SACK 预算释放、带 DF 位独立 PMTU 探测与可选有界 XOR FEC `fec_mode`；线协议破坏性升级，不与 `0.3.x` 互通），同步依赖契约测试与文档。详见 [v2.16.0 变更日志](docs/update_logs/v2.16.0.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -59,7 +59,7 @@ v2.15.0：所有构建（含默认 TCP）均需 Rust 1.101.0+；新增多流 TLS
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.15.0"
+lynn_tcp = "=2.16.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

@@ -1,5 +1,22 @@
 # Version Note
 
+### v2.16.0
+
+#### v2.16.0
+
+Release notes dated 2026-12-27. This minor release upgrades the optional `spate-udp` transport dependency from `=0.3.2026122516` to **`=0.4.2026122706`** (bringing upstream BBRv2 congestion control, unified `BytePacer`, non-contiguous SACK budget release, DF-flagged standalone `Frame::PmtuProbe`, CID-batched demux routing, and opt-in bounded XOR FEC via `fec_mode`). Default TCP, TLS, KCP, `kcp-tls`, MSRV (`1.101.0`), and all other pinned dependencies remain unchanged. See the [full changelog](update_logs/v2.16.0.md).
+
+1.build — upgrade `spate-udp` to `=0.4.2026122706`
+
+- Pins `spate-udp = "=0.4.2026122706"` in `Cargo.toml` / `Cargo.lock` while keeping `SpateConfig.endpoint` / `lynn_spate::SpateOptions` passing through the full `spate_udp::EndpointConfig` (now including `fec_mode: FecMode`, default `FecMode::Off`).
+- Updates `tests/spate_dependency_contract.rs` for the new hybrid Range + optional 128-bit Bitmap `Frame::Ack` layout and `fec_mode` default/validation bounds.
+- Syncs `docs/spate.md`, `docs/spate-tls.md`, `docs/configuration.md`, `docs/quickstart.md`, `docs/kcp.md`, `docs/tls.md`, bilingual READMEs, and `AGENTS.md`.
+
+2.compatibility
+
+- **Breaking Spate wire protocol**: `spate-udp 0.4.x` is not wire-compatible with `0.3.x` (`v2.15.0` and earlier); upgrade both Spate servers and clients together.
+- Full `SpateOptions` / `EndpointConfig` struct literals and exhaustive patterns must add `fec_mode` (or `..`); callers using `SpateConfig::default()` or `..SpateOptions::default()` require no changes. TCP, TLS, KCP, and KCP+TLS wire protocols and APIs are unchanged.
+
 ### v2.15.0
 
 #### v2.15.0
