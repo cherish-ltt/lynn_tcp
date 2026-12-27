@@ -389,3 +389,83 @@ async fn connection_flush_hands_bytes_to_transport_without_waiting_for_ack() {
         Poll::Ready(Ok(()))
     ));
 }
+
+#[tokio::test]
+async fn client_rejects_oversized_mtu_plus_one_udp_datagram() {
+    let config = KcpConfig::default();
+    let mtu = config.protocol.mtu as usize;
+    let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_addr = client_sock.local_addr().unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+    client_sock.connect(peer_addr).await.unwrap();
+
+    let (_stream, ready) =
+        KcpStream::start(client_sock, peer_addr, 77, config, Mode::Plain, None).unwrap();
+
+    // Wait for the client's initial HELLO packet so the driver loop is active.
+    let mut hello = [0u8; 2048];
+    let _ = timeout(Duration::from_secs(2), peer_sock.recv_from(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Build a valid-header KCP datagram whose total length is mtu + 1.
+    // If the client's recv buffer were shrunk to `mtu`, UDP recv would silently
+    // truncate it to `mtu` bytes and bypass the `data.len() > mtu` guard.
+    let payload_len = (mtu - super::KCP_HEADER_OVERHEAD) as u32;
+    let header = KcpPacketHeader {
+        conv: 77,
+        cmd: KcpCmd::Push,
+        frg: 0,
+        wnd: 128,
+        ts: 1,
+        sn: 0,
+        una: 0,
+        len: payload_len,
+    };
+    let mut oversized = Vec::with_capacity(mtu + 1);
+    oversized.extend_from_slice(&header.to_bytes().unwrap());
+    oversized.resize(mtu + 1, 0xAB);
+    peer_sock.send_to(&oversized, client_addr).await.unwrap();
+
+    let result = timeout(Duration::from_secs(2), ready).await.unwrap();
+    assert!(
+        matches!(result, Ok(Err(_)) | Err(_)),
+        "client driver must reject mtu + 1 UDP datagram without silent truncation"
+    );
+}
+
+#[tokio::test]
+async fn prefix_reused_large_payload_round_trips_bidirectionally() {
+    let config = KcpConfig::default();
+    let payload_len = config.chunk_size * 3 + 513;
+    let client_payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+    let server_payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+
+    timeout(Duration::from_secs(5), async {
+        let (mut client, mut server) = pair_with_config(config).await;
+        let expected_c = client_payload.clone();
+        let expected_s = server_payload.clone();
+
+        let writer = tokio::spawn(async move {
+            client.write_all(&client_payload).await.unwrap();
+            client.flush().await.unwrap();
+            let mut got = vec![0u8; expected_s.len()];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected_s);
+        });
+
+        let mut got = vec![0u8; expected_c.len()];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected_c);
+        server.write_all(&server_payload).await.unwrap();
+        server.flush().await.unwrap();
+
+        writer.await.unwrap();
+    })
+    .await
+    .expect("large KCP payload round-trip should complete");
+}

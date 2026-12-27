@@ -16,12 +16,16 @@ use crate::{
 #[cfg(feature = "spate-tls")]
 use crate::infrastructure::tcp::stream::StreamAcceptor;
 
+#[cfg(feature = "spate-tls")]
+use super::tls_mux::SpateTlsMuxStream;
 use super::{Mode, SpateConfig, stream::SpateStream};
 
 pub(crate) struct SpateListener {
     endpoint: Endpoint,
     config: Box<SpateConfig>,
     mode: Mode,
+    #[cfg(feature = "spate-tls")]
+    marks: (u16, u16),
 }
 
 impl SpateListener {
@@ -29,13 +33,36 @@ impl SpateListener {
         self.endpoint.local_addr()
     }
 
+    #[cfg(test)]
     pub(crate) async fn bind(
         addr: &str,
         config: SpateConfig,
         max_connections: Option<usize>,
         mode: Mode,
     ) -> io::Result<Self> {
-        let mut endpoint = config.endpoint.clone();
+        Self::bind_with_marks(
+            addr,
+            config,
+            max_connections,
+            mode,
+            (
+                crate::const_config::DEFAULT_MESSAGE_HEADER_MARK,
+                crate::const_config::DEFAULT_MESSAGE_TAIL_MARK,
+            ),
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with_marks(
+        addr: &str,
+        config: SpateConfig,
+        max_connections: Option<usize>,
+        mode: Mode,
+        marks: (u16, u16),
+    ) -> io::Result<Self> {
+        #[cfg(not(feature = "spate-tls"))]
+        let _ = marks;
+        let mut endpoint = config.effective_endpoint_config(mode);
         if let Some(max) = max_connections {
             endpoint.max_connections = endpoint.max_connections.min(max.max(1));
         }
@@ -43,6 +70,8 @@ impl SpateListener {
             endpoint: Endpoint::bind_with_config(addr, endpoint).await?,
             config: Box::new(config),
             mode,
+            #[cfg(feature = "spate-tls")]
+            marks,
         })
     }
 
@@ -130,6 +159,8 @@ impl SpateListener {
             let mode = self.mode;
             #[cfg(feature = "spate-tls")]
             let acceptor = acceptor.clone();
+            #[cfg(feature = "spate-tls")]
+            let marks = self.marks;
             tasks.spawn(async move {
                 let _handshake_permit = handshake_permit;
                 let deadline = admission + Duration::from_secs(config.handshake_timeout_secs);
@@ -137,6 +168,23 @@ impl SpateListener {
                     biased;
                     _ = setup_tasks.draining() => return,
                     result = tokio::time::timeout_at(deadline, async {
+                        #[cfg(feature = "spate-tls")]
+                        if matches!(mode, Mode::TlsMux) {
+                            let Some(tls_acceptor) = acceptor.spate_tls_acceptor() else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "missing Spate TLS acceptor",
+                                ));
+                            };
+                            let stream = SpateTlsMuxStream::accept(
+                                connection,
+                                &config,
+                                tls_acceptor,
+                                marks,
+                            )
+                            .await?;
+                            return Ok(Some(LynnStream::SpateTlsMux(Box::new(stream))));
+                        }
                         let stream = SpateStream::accept(connection, &config, mode).await?;
                         #[cfg(feature = "spate-tls")]
                         if matches!(mode, Mode::Tls) {
