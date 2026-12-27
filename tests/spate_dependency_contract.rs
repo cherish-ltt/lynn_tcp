@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use spate_udp::{
-    EndpointConfig, Frame, Packet, PacketHeader, ProtocolError,
+    EndpointConfig, FecMode, Frame, Packet, PacketHeader, ProtocolError,
     connection::ReliabilityState,
     protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN},
     stream::StreamRecvBuffer,
@@ -35,6 +35,7 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.max_accept_backlog, 1024);
     assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
     assert_eq!(config.keep_alive_interval, None);
+    assert_eq!(config.fec_mode, FecMode::Off);
     assert!(!config.log_migrations);
     assert!(config.outbound_filter.is_none());
     config.validate().unwrap();
@@ -155,6 +156,35 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         (
             EndpointConfig {
                 idle_timeout: Some(Duration::ZERO),
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                fec_mode: FecMode::Adaptive {
+                    loss_threshold_pct: 0,
+                    group_size: 8,
+                },
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                fec_mode: FecMode::Adaptive {
+                    loss_threshold_pct: 10,
+                    group_size: 1,
+                },
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                fec_mode: FecMode::TailOnly {
+                    loss_threshold_pct: 51,
+                },
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",
@@ -288,9 +318,15 @@ fn reliability_state_tracks_inflight_acks_cwnd_and_fast_loss() {
         ack,
         Frame::Ack {
             largest_acked: 3,
-            ref acked_pns
-        } if acked_pns == &[3]
+            first_range: 0,
+            ref ranges,
+            bitmap: None,
+            truncated: false,
+            ..
+        } if ranges.is_empty()
     ));
+    assert!(ack.ack_contains(3));
+    assert!(!ack.ack_contains(2));
     assert!(!state.has_pending_acks());
     assert!(state.take_ack_frame(128).is_none());
 

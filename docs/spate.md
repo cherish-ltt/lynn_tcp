@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate` 是默认关闭的纯 Spate UDP 传输适配。`lynn_tcp` v2.15.0 要求 Rust 1.101.0 或更高版本，精确锁定 `spate-udp =0.3.2026122516`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。纯 Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
+`spate` 是默认关闭的纯 Spate UDP 传输适配。`lynn_tcp` v2.16.0 要求 Rust 1.101.0 或更高版本，精确锁定 `spate-udp =0.4.2026122706`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。纯 Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 
 ## 配置与用法
 
@@ -26,7 +26,7 @@ CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,serv
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.15.0", features = ["spate"] }
+lynn_tcp = { version = "=2.16.0", features = ["spate"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -75,6 +75,7 @@ let client = LynnClientConfigBuilder::new()
 | `endpoint.max_accept_backlog` | `1_024` | 必须非零；`Endpoint::accept()` 队列容量，满时新连接首包直接丢弃 |
 | `endpoint.idle_timeout` | `Some(60s)` | 上游默认 30s；可设 `None` 或非零时长 |
 | `endpoint.keep_alive_interval` | `None` | 传输层空闲保活间隔（`Option<Duration>`）。启用时必须为正；若同时设置 `idle_timeout`，间隔必须严格小于该期限，才能在空闲回收前探测。`idle_timeout = None` 时仍不允许零间隔 |
+| `endpoint.fec_mode` | `FecMode::Off` | 可选系统码 XOR FEC 冗余模式（`Off` / `Adaptive { loss_threshold_pct, group_size }` / `TailOnly { loss_threshold_pct }`）；默认关闭（0% 冗余开销），启用时 `loss_threshold_pct` 须在 `1..=50`、`group_size` 须在 `2..=16` |
 | `endpoint.log_migrations` | `false` | 上游默认 `false`，适配层显式保持关闭，避免污染 `READY <port>` stdout 及泄露对端地址 |
 | `endpoint.outbound_filter` | `None` | 测试用出站丢包钩子，默认关闭 |
 | `flush_timeout` | `Some(30s)` | `flush`/`shutdown` 等待传输 ACK 的期限；`None` 表示无限等待，`Some(0)` 拒绝 |
@@ -84,7 +85,7 @@ let client = LynnClientConfigBuilder::new()
 
 `SpateConfig` 的校验在服务端绑定与客户端首次连接前执行，错误保留为 `LynnError::Config`：
 
-- 上游 `EndpointConfig::validate()` 失败：`invalid Spate endpoint: {error}`（例如 `max_chunk_size` 越界、`initial_cwnd_bytes == 0`、`min_cwnd_bytes == 0`、`max_inflight_bytes == Some(0)`、RTO 为零、`ack_batch_threshold`/`max_connections`/`max_concurrent_streams`/`global_buffer_bytes`/`max_accept_backlog` 为零、`max_conn_recv_bytes`/`max_send_buffer_bytes` 为 `Some(0)`、`send_budget_ratio` 不在 `1..=99`、`single_conn_budget_ratio` 不在 `1..=100` 或 `idle_timeout` 为零；另含 `per-connection send/receive cap must be at least 64 KiB` 与 `global_buffer_bytes split must cover max_connections * 64 KiB per side`）。
+- 上游 `EndpointConfig::validate()` 失败：`invalid Spate endpoint: {error}`（例如 `max_chunk_size` 越界、`initial_cwnd_bytes == 0`、`min_cwnd_bytes == 0`、`max_inflight_bytes == Some(0)`、RTO 为零、`ack_batch_threshold`/`max_connections`/`max_concurrent_streams`/`global_buffer_bytes`/`max_accept_backlog` 为零、`max_conn_recv_bytes`/`max_send_buffer_bytes` 为 `Some(0)`、`send_budget_ratio` 不在 `1..=99`、`single_conn_budget_ratio` 不在 `1..=100`、`idle_timeout` 为零或 `fec_mode` 参数越界；另含 `per-connection send/receive cap must be at least 64 KiB` 与 `global_buffer_bytes split must cover max_connections * 64 KiB per side`）。
 - `flush_timeout` 为 `Some(0)`：`Spate flush_timeout must be greater than zero when enabled`。
 - `handshake_timeout_secs == 0`：`Spate handshake_timeout_secs must be greater than zero`。
 - 使用的不同 stream id 数超过 `max_concurrent_streams`：`Spate stream routing uses {required} distinct stream ids but max_concurrent_streams is {max}`。
@@ -120,7 +121,7 @@ let _ = SpateOptions::default();
 
 ### 迁移与适用场景
 
-- 从 v2.14.0 升级：全字段构造 `SpateOptions` / `EndpointConfig` 时补 `keep_alive_interval: None`，穷举解构时加入新字段或 `..`。使用 `SpateConfig::default()` 或 `..SpateOptions::default()` 无需改动。直接使用上游统计快照的迁移步骤见 [v2.15.0 升级指南](update_logs/v2.15.0.md#升级指南)。
+- 从 `spate-udp 0.3.x` 升级：`spate-udp 0.4.2026122706` 为线协议破坏性升级（混合 Range + 128-bit Bitmap `Frame::Ack` 及独立 `Frame::PmtuProbe`/`Frame::FecParity` 帧），**不与 `0.3.x` 节点互通，客户端与服务端须同步升级**。全字段构造 `SpateOptions` / `EndpointConfig` 时需补齐 `fec_mode: FecMode::Off`，穷举解构时加入 `fec_mode` 或 `..`；使用 `SpateConfig::default()` 或 `..SpateOptions::default()` 无需改动。
 - 从 TCP 迁移：启用 `spate`，双端加 `.with_spate(SpateConfig::default())`，确保地址允许 UDP 且双端都支持；业务 Handler、帧标记、路由、状态、中间件、广播与排空 API 不变。
 - 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。
 - 需要加密/认证：保持 Spate 传输可双端启用 `spate-tls` 并同时配置 `with_spate` 与 `with_tls`（见 [Spate + TLS 1.3](spate-tls.md)）；不启用 `spate-tls` 时 `with_spate` 与 `with_tls` 混用仍会被拒绝。也可继续使用既有 TCP+TLS 或 `kcp-tls`。
@@ -151,16 +152,16 @@ let _ = SpateOptions::default();
 
 ### 原生限制与安全边界
 
-以下限制来自 `spate-udp 0.3.2026122516` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
+以下限制来自 `spate-udp 0.4.2026122706` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
 
 1. **纯 Spate 明文、无认证、无加密。** HELLO 只是适配兼容与双向就绪校验，不是身份认证或安全令牌。任意能向服务端 UDP 端口发送合法 `spate-udp` 数据报的客户端都可以触发服务端创建连接与握手任务（受连接/握手配额约束）；服务端不验证源地址、不提供 cookie 握手、抗放大或公网 DoS 防护。服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不发送关闭帧，对端迟到数据报可让上游 demux 重新创建入站路由并触发新连接/握手（受配额与 `handshake_timeout_secs` 握手期限约束）。只在可信内网/回环/实验环境使用；需要业务加密与身份校验时启用 `spate-tls` 并在双端配置 TLS（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 2. **接收窗口按字节流控，不按消息数限流。** `0.2.2026122207` 起上游提供 `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` 控制帧与按字节接收窗口：每连接窗口受 `max_conn_recv_bytes`（v0.3 默认 `None`，从 2 MiB 起按动态池份额自动调谐）与全局 `global_buffer_bytes` 动态份额约束，应用读取后按阈值归还额度，慢读端通过窗口背压对端；丢弃 `Stream` 会释放未读额度并发送 `StopSending`。窗口只约束字节数，不约束已缓存的消息/分块数量，且下游队列若已满仍不能丢弃已读数据（字节已确认且窗口已推进），应在下游队列满时停止读取；不可信对端仍需限制请求速率/payload。
 3. **连接迁移无路径校验。** 任意携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`（不要求挑战/验证），并重置 PMTUD 状态。CID 由客户端本地端口哈希生成，不是秘密，不能作为认证凭据。Lynn 服务端的在线表、广播和 `InputBufVO::get_input_addr()` 仍以握手时的初始 `SocketAddr` 为键，迁移后不会重新映射；业务若按地址识别会话或授权，必须自行考虑该差异，不能假设地址稳定或已验证。默认 `log_migrations = false` 可避免迁移日志打印到 stdout 泄露对端地址。
-4. **DPLPMTUD 探测阶梯不可独立关闭。** 上游默认 `max_chunk_size = 1337`，候选阶梯为 `4096` 与 `9181` 字节（`PMTU_MAX_CANDIDATE = 9181`，即 `MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19`，`max_chunk_size` 合法范围 `1..=9181`）。即使保持默认 1337，预热 `2` 个已确认包后上游仍会自动探测 4096，再探测 9181，并把实际有效分块提升到 `4096`/`9181`；探测失败/超限重传会回退到配置分块，达到重试上限后停止探测。没有独立开关可禁用该探测：只有把 `max_chunk_size` 设为 `9181` 时上游初始即视为完成、不再探测，但此时有效分块一开始就是 9181，并非关闭探测而保留 1337。评估 MTU/UDP 分片与流量开销时必须计入该行为。上游 `0.1.2026122109` 起（`0.3.2026122516` 保持）仅在待发字节达到探测目标时才合并为探测包，普通小写入不会再被合并至 4096 字节（`spate#8` 已修复）；探测失败按退避间隔重试直至上限。
+4. **DPLPMTUD 探测阶梯不可独立关闭。** 上游默认 `max_chunk_size = 1337`，候选阶梯为 `4096` 与 `9181` 字节（`PMTU_MAX_CANDIDATE = 9181`，即 `MAX_DATAGRAM_SIZE - PACKET_HEADER_LEN - 19`，`max_chunk_size` 合法范围 `1..=9181`）。即使保持默认 1337，预热后上游仍会自动探测 4096，再探测 9181，并把实际有效分块提升到 `4096`/`9181`；探测失败/超限重传会回退到配置分块，达到重试上限后停止探测。没有独立开关可禁用该探测：只有把 `max_chunk_size` 设为 `9181` 时上游初始即视为完成、不再探测，但此时有效分块一开始就是 9181，并非关闭探测而保留 1337。评估 MTU/UDP 分片与流量开销时必须计入该行为。上游 `0.4.2026122706` 改用带 DF 位的独立非业务 `Frame::PmtuProbe` 探测路径 MTU（遇 `EMSGSIZE` 立即停止，探测丢失不污染丢包率与拥塞窗口）。
 5. **空闲回收与不可达对端。** `idle_timeout` 默认 60 秒，`keep_alive_interval` 默认关闭。启用保活后，空闲且无可靠报文在途时，上游重发当前 `MaxData` 通告，不扩大窗口。发送保活探测、重传、纯 ACK 或流控探测本身不会延长本端空闲期限。传输保活不代替 Lynn 心跳，也不证明对端应用仍在处理请求。`0.2.2026122207` 起 connected socket 接收错误会使 demux 退出并终止既有连接，读端得到 EOF/错误。适配的 `flush_timeout`（默认 30 秒）只约束 `flush`/`shutdown` 的 ACK 等待。Drop/abort 异步取消，不等待对端。
 6. **多流边界与上游队列。** 明文模式可按 `max_concurrent_streams` 与 `stream_routes` 使用多 stream，TLS-over-Spate 支持 `2..=16` 条流（每流独立 TLS 1.3 会话，见 [Spate + TLS 1.3](spate-tls.md)）；适配的读侧按 stream 重组完整帧并轮转排空（空闲大缓冲超 64 KiB 自动缩容），单个 stream 的半帧或 EOF 残留半帧会显式报错，写侧仍按单一 writer 队列顺序写入对应 stream，因此只保证读侧跨 stream 隔离，不保证写侧完全消除队头阻塞。上游 `Endpoint` 默认 `max_connections = 1_024`、`max_accept_backlog = 1_024`，每连接有界写通道（容量 8，单块写分片上限 256 KiB，在途字节上限由 `max_inflight_bytes` 控制，默认 `None` 跟踪动态发送池份额）与有界 demux 批通道（128 批，slab 1 MiB）；发送/接收缓冲分别受每连接 `max_send_buffer_bytes`/`max_conn_recv_bytes` 与全局动态预算约束（单连接受 `single_conn_budget_ratio` 默认 60% 限制），单流时发送流可使用完整连接预算，多流时按活跃流均分（下限 16 KiB）；超窗 `Stream` 帧严格丢弃且不回 ACK，依赖重传与窗口更新恢复；这些边界不等于接收端应用内存有界。
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入传输层缓冲并完成缓冲刷出后增加，不等待传输 ACK。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
-8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。本版 `spate-udp` 在 Unix 上增加对 `libc` 的依赖，复用已锁定的 `0.2.192`。v0.3.x 线协议不变，仍兼容 `0.2.x` 控制帧，不兼容 `0.1.x` 对端。v2.14.0 与 v2.15.0 的双向回环互通实测见 [v2.15.0 变更日志](update_logs/v2.15.0.md#向后兼容性)。v0.3 将拥塞窗口改为按字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`，移除按包计数的 `initial_cwnd`/`min_cwnd`/`max_cwnd`），新增 `single_conn_budget_ratio`（默认 60），并将 `max_inflight_bytes`/`max_conn_recv_bytes`/`max_send_buffer_bytes` 改为 `Option<usize>`（默认 `None`，从 2 MiB 起按动态池份额自动调谐），同时为 UDP socket 尝试设置 2 MiB 收发缓冲并启用按字节 pacing。后续上游升级仍需重新核对 API 与上述限制。
+8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。`spate-udp 0.4.2026122706` 升级为混合 Range + 128-bit Bitmap `Frame::Ack` 并新增 `Frame::PmtuProbe` / `Frame::FecParity` 帧，**不与 `0.3.x` 及更早版本对端互通**，须双端同步升级；拥塞控制升级为 BBRv2 与统一 `BytePacer`，支持非连续 SACK 预算释放与可选有界 XOR FEC（`fec_mode`，默认 `FecMode::Off`）。后续上游升级仍需重新核对 API 与上述限制。
 
 ### 启动、排空与关闭
 

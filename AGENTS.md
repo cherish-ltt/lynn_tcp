@@ -347,7 +347,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.3.2026122516`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.35 / §10.38 / §10.50 | ❌ |
+| `spate` | `spate-udp`（`=0.4.2026122706`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.35 / §10.38 / §10.50 / §10.53 | ❌ |
 | `spate-tls` | `spate` + `tls` | TLS 1.3 over Spate UDP，需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；复用 `spate`、`tls` 依赖，详见 §10.35 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
@@ -694,3 +694,9 @@ docs/
 - 将 `kcp-ovo` 从 `=0.14.0` 升级锁定至 `=0.15.0`（上游优化底层 `core::kcp::Kcp` 发送合包缓冲复用、`InlineCommits` 栈内联提交记录与发送/接收队列空闲缩容 `shrink_if_idle`，24 字节小端线格式与公开 API 兼容），并连同 `spate-udp =0.3.2026122516` + Rust `1.101.0`（PR #122，§10.50）、多流 TLS-over-Spate `Mode::TlsMux /3`（PR #123，§10.51）、三阶段内存与性能均衡深度优化（PR #124 / #125 / #126，GITHUB-20）以及 Spate per-IP 限流测试竞态修复（PR #127）统一归入 `v2.15.0` 发布。
 - 同步更新 `Cargo.toml`、`Cargo.lock`、`docs/update_logs/v2.15.0.md`、`docs/version.md`、双语 README、`docs/configuration.md`、`docs/kcp.md`、`docs/kcp-tls.md` 与本节；不改写历史更新日志或历史性能存档。
 - 发布前执行 `cargo fmt --all -- --check`、默认与 `--all-features` 严格 `clippy`、全量测试与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.15.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.53 v2.16.0 发布记录（spate-udp 0.4.2026122706 升级）
+
+- 将可选依赖 `spate-udp` 从 `=0.3.2026122516` 升级并精确锁定至 `=0.4.2026122706`，随 `v2.16.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.16.0`，其余工具链与依赖（Rust `1.101.0`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.15.0`）保持不变。
+- 上游 v0.4 变更：线协议破坏性升级（`Frame::Ack` 改为规范 LEB128 混合 Range + 可选 128-bit Bitmap 并带 `ack_delay_us`/`truncated`，新增 `Frame::PmtuProbe` 与 `Frame::FecParity`，不与 `0.3.x` 对端互通）；`EndpointConfig` 新增 `fec_mode: FecMode`（默认 `FecMode::Off`，`Adaptive`/`TailOnly` 校验 `loss_threshold_pct in 1..=50`、`group_size in 2..=16`）；引入 BBRv2 拥塞控制、统一 `BytePacer`、非连续 SACK 预算释放、带 DF 位独立 PMTU 探测与按 CID 聚批路由。`SpateConfig.endpoint` 与 `lynn_spate::SpateOptions` 仍直接透传 `EndpointConfig`，适配层生产代码无需改动；`tests/spate_dependency_contract.rs` 同步 `Frame::Ack` 新字段与 `fec_mode` 默认值及越界校验断言。
+- 同步新增 `docs/update_logs/v2.16.0.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节；推送 `v2.16.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
