@@ -14,7 +14,7 @@ v2.15.0 起，所有构建（含默认 TCP）均需 Rust 1.101.0 或更高版本
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.16.0"
+lynn_tcp = "=2.16.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -23,7 +23,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.16.0", default-features = false, features = ["server"] }
+lynn_tcp = { version = "=2.16.1", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -32,7 +32,7 @@ tracing-subscriber = "0.3"
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.16.0", default-features = false, features = ["client"] }
+lynn_tcp = { version = "=2.16.1", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
