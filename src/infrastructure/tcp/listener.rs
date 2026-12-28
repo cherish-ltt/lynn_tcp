@@ -38,7 +38,7 @@ impl TransportListener {
             let mode = crate::infrastructure::spate::Mode::Plain;
             #[cfg(feature = "spate-tls")]
             let mode = if config.tls.is_some() {
-                crate::infrastructure::spate::Mode::Tls
+                spate.tls_mode()
             } else {
                 mode
             };
@@ -47,7 +47,11 @@ impl TransportListener {
             #[cfg(feature = "spate-tls")]
             let spate = {
                 let mut spate = spate.clone();
-                if matches!(mode, crate::infrastructure::spate::Mode::Tls) {
+                if matches!(
+                    mode,
+                    crate::infrastructure::spate::Mode::Tls
+                        | crate::infrastructure::spate::Mode::TlsMux
+                ) {
                     spate.validate_tls()?;
                     if let Some(tls) = &config.tls {
                         spate.handshake_timeout_secs =
@@ -57,11 +61,12 @@ impl TransportListener {
                 spate
             };
             return Ok(Self::Spate(
-                crate::infrastructure::spate::listener::SpateListener::bind(
+                crate::infrastructure::spate::listener::SpateListener::bind_with_marks(
                     &config.server_addr.to_string(),
                     spate,
                     config.server_max_connections.copied(),
                     mode,
+                    (*config.message_header_mark, *config.message_tail_mark),
                 )
                 .await?,
             ));
