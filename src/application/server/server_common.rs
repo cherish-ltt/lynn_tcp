@@ -7,14 +7,15 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc::Sender},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc::Sender},
     time::{Instant, interval},
 };
 use tracing::{error, info, warn};
 
 use crate::application::server::{
     backpressure::{
-        Backpressure, BackpressurePolicy, ResponseTarget, TryEnqueueError, wait_with_heartbeat,
+        Backpressure, BackpressurePolicy, ResponseTarget, TryEnqueueError, TryEnqueueOwnedError,
+        wait_with_heartbeat,
     },
     connection_session::ConnectionSession,
     lynn_user::{ClientsStructType, LastActive, LynnUser, LynnUserSignal, now_millis},
@@ -277,18 +278,18 @@ fn try_finish_inline_sync(
         return InlineEnqueue::Done;
     };
     if addrs.len() == 1 && addrs[0] == self_addr {
-        match self_target.try_enqueue_batched(response.clone()) {
+        match self_target.try_enqueue_batched(response) {
             Ok(()) => {
                 drop(admission);
                 return InlineEnqueue::Done;
             },
-            Err(TryEnqueueError::Closed) => {
+            Err(TryEnqueueOwnedError::Closed) => {
                 METRICS.messages.dropped_total.inc();
                 tasks.record_failure();
                 drop(admission);
                 return InlineEnqueue::Done;
             },
-            Err(TryEnqueueError::Full) => {
+            Err(TryEnqueueOwnedError::Full(response)) => {
                 let work = tasks.request();
                 drop(admission);
                 return InlineEnqueue::PendingSelf {
@@ -506,19 +507,105 @@ enum FrameStep {
     NeedsAsync(PendingFrameAction),
 }
 
+enum RouteRef<'a> {
+    Borrowed(&'a Arc<Route>),
+    Owned(Arc<Route>),
+}
+
+impl RouteRef<'_> {
+    #[inline(always)]
+    fn as_route(&self) -> &Route {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+
+    #[inline(always)]
+    fn into_arc(self) -> Arc<Route> {
+        match self {
+            Self::Borrowed(r) => Arc::clone(r),
+            Self::Owned(r) => r,
+        }
+    }
+}
+
+/// Process permit held during synchronous frame dispatch.
+///
+/// The fast path borrows a `SemaphorePermit<'_>` (avoiding `Arc::clone` / `Arc::drop`
+/// atomic refcount churn on every request). Only when execution escapes into an async
+/// continuation (`Pending` handler or backpressured enqueue) is it promoted to an
+/// `OwnedSemaphorePermit` with zero permit leakage.
+enum SyncProcessPermit<'a> {
+    Borrowed {
+        permit: SemaphorePermit<'a>,
+        semaphore: &'a Arc<Semaphore>,
+    },
+    Owned(OwnedSemaphorePermit),
+}
+
+impl<'a> SyncProcessPermit<'a> {
+    /// Returns the underlying borrowed permit for reuse within the same synchronous batch,
+    /// or drops an owned permit immediately.
+    #[inline(always)]
+    fn into_reusable(self) -> Option<SemaphorePermit<'a>> {
+        match self {
+            Self::Borrowed { permit, .. } => Some(permit),
+            Self::Owned(owned) => {
+                drop(owned);
+                None
+            },
+        }
+    }
+
+    /// Transfers the held permit slot into an `'static` `OwnedSemaphorePermit` without
+    /// changing total available permits.
+    #[inline]
+    fn into_owned(self) -> OwnedSemaphorePermit {
+        match self {
+            Self::Owned(owned) => owned,
+            Self::Borrowed { permit, semaphore } => {
+                // Try acquiring a second permit first while holding `permit` so net
+                // held permits never drop to 0 if another waiter exists; drop `permit`
+                // immediately after so total held stays 1.
+                if let Ok(owned) = Arc::clone(semaphore).try_acquire_owned() {
+                    drop(permit);
+                    return owned;
+                }
+                // Last remaining permit in the semaphore: `read_connection` is the sole
+                // task calling `acquire` on `process_permit` while `read` is active, so
+                // dropping `permit` makes that exact permit immediately available.
+                drop(permit);
+                Arc::clone(semaphore)
+                    .try_acquire_owned()
+                    .expect("sole reader holds the only active waiter on process_permit")
+            },
+        }
+    }
+}
+
+enum SyncDispatchOutcome<'a> {
+    Done(Option<SemaphorePermit<'a>>),
+    CompleteInline {
+        pending: InlineEnqueue,
+        owned_proc: OwnedSemaphorePermit,
+    },
+    Spawned,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
 )]
-fn dispatch_with_permit_sync(
+fn dispatch_with_permit_sync<'a>(
     addr: SocketAddr,
     method_id: u16,
     input_buf_vo: InputBufVO,
-    owned_proc: OwnedSemaphorePermit,
+    proc_permit: SyncProcessPermit<'a>,
     task_slots: &Arc<Semaphore>,
     self_target: &ResponseTarget,
     clients: &ClientsStructType,
-    handler_method: Arc<Route>,
+    handler_method: RouteRef<'_>,
     states: &Arc<StateRegistry>,
     tasks: &ServerTasks,
     session: &SessionHandle,
@@ -526,10 +613,12 @@ fn dispatch_with_permit_sync(
     message_tail_mark: u16,
     encode_buf: &mut BytesMut,
     backpressure: &Backpressure,
-) -> Option<(InlineEnqueue, OwnedSemaphorePermit)> {
-    let admission = tasks.try_admit()?;
+) -> SyncDispatchOutcome<'a> {
+    let Some(admission) = tasks.try_admit() else {
+        return SyncDispatchOutcome::Done(None);
+    };
 
-    if !handler_method.has_middleware() {
+    if !handler_method.as_route().has_middleware() {
         let param_ctx = ParamContext {
             input_buf_vo: &input_buf_vo,
             clients: Some(clients as &dyn ClientsDirectorySource),
@@ -541,7 +630,7 @@ fn dispatch_with_permit_sync(
         };
         let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let guard = LocalDurationGuard::start();
-            let mut fut = handler_method.start_handler(&param_ctx);
+            let mut fut = handler_method.as_route().start_handler(&param_ctx);
             let mut cx = Context::from_waker(Waker::noop());
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(result) => {
@@ -551,7 +640,7 @@ fn dispatch_with_permit_sync(
                 Poll::Pending => Err((guard.into_global(), fut)),
             }
         }));
-        match poll_result {
+        return match poll_result {
             Ok(Ok(result)) => {
                 let pending = try_finish_inline_sync(
                     result,
@@ -563,8 +652,13 @@ fn dispatch_with_permit_sync(
                     encode_buf,
                     admission,
                 );
-                if !matches!(pending, InlineEnqueue::Done) {
-                    return Some((pending, owned_proc));
+                if matches!(pending, InlineEnqueue::Done) {
+                    SyncDispatchOutcome::Done(proc_permit.into_reusable())
+                } else {
+                    SyncDispatchOutcome::CompleteInline {
+                        pending,
+                        owned_proc: proc_permit.into_owned(),
+                    }
                 }
             },
             Ok(Err((guard, fut))) => {
@@ -580,19 +674,21 @@ fn dispatch_with_permit_sync(
                     clients,
                     (message_header_mark, message_tail_mark),
                     tasks,
-                    owned_proc,
+                    proc_permit.into_owned(),
                     work,
                     backpressure.clone(),
                 );
+                SyncDispatchOutcome::Spawned
             },
             Err(_) => {
                 error!("Handler task panicked on initial poll");
                 tasks.record_failure();
+                SyncDispatchOutcome::Done(None)
             },
-        }
-        return None;
+        };
     }
 
+    let handler_method = handler_method.into_arc();
     let context = HandlerContext::new(
         input_buf_vo,
         ClientsContext::new(Arc::clone(clients) as ClientsDirectoryRef),
@@ -619,18 +715,25 @@ fn dispatch_with_permit_sync(
                         encode_buf,
                         admission,
                     );
-                    if !matches!(pending, InlineEnqueue::Done) {
-                        return Some((pending, owned_proc));
+                    if matches!(pending, InlineEnqueue::Done) {
+                        SyncDispatchOutcome::Done(proc_permit.into_reusable())
+                    } else {
+                        SyncDispatchOutcome::CompleteInline {
+                            pending,
+                            owned_proc: proc_permit.into_owned(),
+                        }
                     }
                 },
                 Ok(Poll::Ready(Err(error))) => {
                     METRICS.messages.dropped_total.inc();
                     error!("Request middleware failed: {error}");
                     tasks.record_failure();
+                    SyncDispatchOutcome::Done(proc_permit.into_reusable())
                 },
                 Err(_) => {
                     error!("Handler task panicked on initial poll");
                     tasks.record_failure();
+                    SyncDispatchOutcome::Done(None)
                 },
                 Ok(Poll::Pending) => {
                     let work = tasks.request();
@@ -641,10 +744,11 @@ fn dispatch_with_permit_sync(
                         clients,
                         (message_header_mark, message_tail_mark),
                         tasks,
-                        owned_proc,
+                        proc_permit.into_owned(),
                         work,
                         backpressure.clone(),
                     );
+                    SyncDispatchOutcome::Spawned
                 },
             }
         },
@@ -657,13 +761,13 @@ fn dispatch_with_permit_sync(
                 clients,
                 (message_header_mark, message_tail_mark),
                 tasks,
-                owned_proc,
+                proc_permit.into_owned(),
                 work,
                 backpressure.clone(),
             );
+            SyncDispatchOutcome::Spawned
         },
     }
-    None
 }
 
 #[allow(
@@ -691,6 +795,9 @@ fn drain_ready_frames(
 ) -> FrameStep {
     let _metrics_guard = BatchMetricsGuard::new();
     let mut saw_business_frame = false;
+    // Amortize `process_permit` acquire/release across consecutive synchronous
+    // inline frames in the same read batch; dropped automatically on return.
+    let mut cached_permit: Option<SemaphorePermit<'_>> = None;
     let step = loop {
         let payload = match big_buf.next_frame() {
             Ok(Some(payload)) => payload,
@@ -715,33 +822,47 @@ fn drain_ready_frames(
                 1 => {
                     if let Some(method_id) = input_buf_vo.get_method_id() {
                         saw_business_frame = true;
-                        if let Some(handler_method) =
-                            lynn_router.get_handler_by_method_id(&method_id)
-                        {
-                            let owned_proc = match process_permit.clone().try_acquire_owned() {
-                                Ok(permit) => permit,
-                                Err(_) => match backpressure.policy {
-                                    BackpressurePolicy::Drop => {
-                                        METRICS.messages.dropped_total.inc();
-                                        warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
-                                        continue;
-                                    },
-                                    BackpressurePolicy::Wait => {
-                                        break FrameStep::NeedsAsync(
-                                            PendingFrameAction::WaitProcessPermit {
-                                                method_id,
-                                                input_buf_vo,
-                                                handler_method,
-                                            },
-                                        );
+                        let route = if lynn_router.is_frozen() {
+                            lynn_router
+                                .get_frozen_ref(method_id)
+                                .map(RouteRef::Borrowed)
+                        } else {
+                            lynn_router
+                                .get_handler_by_method_id(&method_id)
+                                .map(RouteRef::Owned)
+                        };
+                        if let Some(handler_method) = route {
+                            let permit = match cached_permit.take() {
+                                Some(permit) => permit,
+                                None => match process_permit.try_acquire() {
+                                    Ok(permit) => permit,
+                                    Err(_) => match backpressure.policy {
+                                        BackpressurePolicy::Drop => {
+                                            METRICS.messages.dropped_total.inc();
+                                            warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
+                                            continue;
+                                        },
+                                        BackpressurePolicy::Wait => {
+                                            break FrameStep::NeedsAsync(
+                                                PendingFrameAction::WaitProcessPermit {
+                                                    method_id,
+                                                    input_buf_vo,
+                                                    handler_method: handler_method.into_arc(),
+                                                },
+                                            );
+                                        },
                                     },
                                 },
                             };
-                            if let Some((pending, owned_proc)) = dispatch_with_permit_sync(
+                            let proc_permit = SyncProcessPermit::Borrowed {
+                                permit,
+                                semaphore: process_permit,
+                            };
+                            match dispatch_with_permit_sync(
                                 addr,
                                 method_id,
                                 input_buf_vo,
-                                owned_proc,
+                                proc_permit,
                                 task_slots,
                                 self_target,
                                 clients,
@@ -754,10 +875,21 @@ fn drain_ready_frames(
                                 encode_buf,
                                 backpressure,
                             ) {
-                                break FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
+                                SyncDispatchOutcome::Done(reusable) => {
+                                    cached_permit = reusable;
+                                },
+                                SyncDispatchOutcome::Spawned => {},
+                                SyncDispatchOutcome::CompleteInline {
                                     pending,
                                     owned_proc,
-                                });
+                                } => {
+                                    break FrameStep::NeedsAsync(
+                                        PendingFrameAction::CompleteInline {
+                                            pending,
+                                            owned_proc,
+                                        },
+                                    );
+                                },
                             }
                         } else {
                             METRICS.messages.dropped_total.inc();
@@ -868,15 +1000,15 @@ async fn handle_wait_process_permit(
         };
     let pending = {
         let _metrics_guard = BatchMetricsGuard::new();
-        dispatch_with_permit_sync(
+        match dispatch_with_permit_sync(
             addr,
             method_id,
             input_buf_vo,
-            owned_proc,
+            SyncProcessPermit::Owned(owned_proc),
             task_slots,
             self_target,
             clients,
-            handler_method,
+            RouteRef::Owned(handler_method),
             states,
             tasks,
             session_handle,
@@ -884,7 +1016,13 @@ async fn handle_wait_process_permit(
             message_tail_mark,
             encode_buf,
             backpressure,
-        )
+        ) {
+            SyncDispatchOutcome::CompleteInline {
+                pending,
+                owned_proc,
+            } => Some((pending, owned_proc)),
+            SyncDispatchOutcome::Done(_) | SyncDispatchOutcome::Spawned => None,
+        }
     };
     if let Some((pending, owned_proc)) = pending {
         complete_pending_inline(
@@ -1337,5 +1475,123 @@ mod tests {
             "connection actively sending business frames must not be evicted by spawn_check_heart"
         );
         heart_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_process_permit_conserves_permits_across_batch_reuse_panic_and_escape() {
+        let addr: SocketAddr = "127.0.0.1:9201".parse().unwrap();
+        let (_owner, tasks) = ServerTasks::new();
+        let clients = Arc::new(DashMap::new());
+        let last_active = new_last_active();
+        let backpressure = crate::application::server::backpressure::test_backpressure();
+        let (user, _writer, _closed) = LynnUser::new(
+            Box::new(tokio::io::sink()).into(),
+            last_active.clone(),
+            0,
+            1, // channel capacity = 1 so the 2nd response triggers InlineEnqueue::PendingSelf
+            tasks.clone(),
+            backpressure.clone(),
+        );
+        let self_target = user.response_target();
+        clients.insert(addr, user);
+
+        let router = LynnRouter::new();
+        router.add_router(1, |input: InputBufVO| async move {
+            input.reply(1, Bytes::from_static(b"ok")).unwrap()
+        });
+        router.add_router(2, || async {
+            panic!("intentional sync handler panic");
+        });
+        router.freeze(crate::domain::handler::middleware::MiddlewareChain::new());
+
+        let process_permit = Arc::new(Semaphore::new(1));
+        let task_slots = Arc::new(Semaphore::new(4));
+        let states = Arc::new(StateRegistry::new());
+        let session = SessionHandle::closed_for_test();
+        let mut encode_buf = BytesMut::new();
+        let mut last_refresh_ms = last_active.load(Ordering::Relaxed);
+
+        let mk_req = |method: u16| {
+            HandlerResult::new_with_send(method, Bytes::from_static(b"x"), vec![addr])
+                .unwrap()
+                .get_response_data()
+                .unwrap()
+        };
+
+        // 1. Panic frame followed by a normal frame must not leak the single permit.
+        let mut big_buf = BigBufReader::new(9177, 7719);
+        big_buf.extend_from_slice(&mk_req(2)).unwrap();
+        big_buf.extend_from_slice(&mk_req(1)).unwrap();
+        let mut received = 0u64;
+        let step = drain_ready_frames(
+            &mut big_buf,
+            &mut received,
+            addr,
+            &process_permit,
+            &task_slots,
+            &self_target,
+            &clients,
+            &router,
+            &states,
+            &tasks,
+            &session,
+            9177,
+            7719,
+            &mut encode_buf,
+            &backpressure,
+            &last_active,
+            &mut last_refresh_ms,
+        );
+        assert!(matches!(step, FrameStep::Drained));
+        assert_eq!(received, 2);
+        assert_eq!(
+            process_permit.available_permits(),
+            1,
+            "permit must be returned after drain_ready_frames completes"
+        );
+
+        // 2. When the single-slot response channel is full, the cached borrowed permit
+        //    is promoted into an OwnedSemaphorePermit without exceeding limit = 1.
+        big_buf.extend_from_slice(&mk_req(1)).unwrap();
+        big_buf.extend_from_slice(&mk_req(1)).unwrap();
+        let step = drain_ready_frames(
+            &mut big_buf,
+            &mut received,
+            addr,
+            &process_permit,
+            &task_slots,
+            &self_target,
+            &clients,
+            &router,
+            &states,
+            &tasks,
+            &session,
+            9177,
+            7719,
+            &mut encode_buf,
+            &backpressure,
+            &last_active,
+            &mut last_refresh_ms,
+        );
+        match step {
+            FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
+                pending,
+                owned_proc,
+            }) => {
+                assert!(matches!(pending, InlineEnqueue::PendingSelf { .. }));
+                assert_eq!(
+                    process_permit.available_permits(),
+                    0,
+                    "promoted OwnedSemaphorePermit must hold the sole permit"
+                );
+                drop(owned_proc);
+                assert_eq!(
+                    process_permit.available_permits(),
+                    1,
+                    "dropping promoted permit restores exact permit count"
+                );
+            },
+            _ => panic!("expected NeedsAsync(CompleteInline) when response channel is full"),
+        }
     }
 }
