@@ -23,7 +23,10 @@ use crate::{
 
 use super::{
     SpateConfig,
-    stream::{SpateStream, shrink_idle_buffer},
+    stream::{
+        OutQueue, READ_OUT_BUDGET, READ_PEER_RAW_BUDGET, SpateStream, poll_read_into_buffer,
+        shrink_idle_buffer,
+    },
 };
 
 #[cfg(any(feature = "client", feature = "server"))]
@@ -34,7 +37,6 @@ type Flush = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 type AcceptFuture = Pin<Box<dyn Future<Output = Option<Stream>> + Send>>;
 
 const READ_CHUNK_SIZE: usize = 16 * 1024;
-const READ_OUT_BUDGET: usize = 64 * 1024;
 const MAX_PENDING_BYTES: usize = MAX_MESSAGE_SIZE + 10 + 64 * 1024;
 const HEARTBEAT_CONSTRUCTOR_ID: u8 = 2;
 
@@ -129,7 +131,7 @@ where
 
 fn parse_marked_frames(
     buffer: &mut BytesMut,
-    out: &mut BytesMut,
+    out: &mut OutQueue,
     (header_mark, tail_mark): (u16, u16),
 ) -> io::Result<()> {
     loop {
@@ -164,50 +166,45 @@ fn parse_marked_frames(
                 "invalid frame trailer",
             ));
         }
-        let frame = buffer.split_to(frame_len);
-        out.extend_from_slice(&frame);
+        out.push(buffer.split_to(frame_len).freeze());
     }
 }
 
 fn drain_tls_peer(
     cx: &mut Context<'_>,
     peer: &mut TlsMuxPeer,
-    out: &mut BytesMut,
-    scratch: &mut Vec<u8>,
+    out: &mut OutQueue,
     marks: (u16, u16),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if peer.read_eof {
-        return Ok(());
+        return Ok(false);
     }
-    if scratch.len() < READ_CHUNK_SIZE {
-        scratch.resize(READ_CHUNK_SIZE, 0);
-    }
-    while out.len() < READ_OUT_BUDGET {
-        let mut read_buf = ReadBuf::new(scratch.as_mut_slice());
-        match Pin::new(&mut peer.stream).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled();
-                if filled.is_empty() {
-                    peer.read_eof = true;
-                    parse_marked_frames(&mut peer.buffer, out, marks)?;
-                    if !peer.buffer.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "Spate TLS-mux stream ended with incomplete frame",
-                        ));
-                    }
-                    shrink_idle_buffer(&mut peer.buffer);
-                    break;
+    let mut raw_read = 0usize;
+    while out.len() < READ_OUT_BUDGET && raw_read < READ_PEER_RAW_BUDGET {
+        let max_bytes = READ_CHUNK_SIZE.min(READ_PEER_RAW_BUDGET - raw_read);
+        match poll_read_into_buffer(cx, &mut peer.stream, &mut peer.buffer, max_bytes) {
+            Poll::Ready(Ok(0)) => {
+                peer.read_eof = true;
+                parse_marked_frames(&mut peer.buffer, out, marks)?;
+                if !peer.buffer.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Spate TLS-mux stream ended with incomplete frame",
+                    ));
                 }
-                peer.buffer.extend_from_slice(filled);
+                shrink_idle_buffer(&mut peer.buffer);
+                return Ok(false);
+            },
+            Poll::Ready(Ok(n)) => {
+                raw_read += n;
                 parse_marked_frames(&mut peer.buffer, out, marks)?;
                 shrink_idle_buffer(&mut peer.buffer);
             },
             Poll::Ready(Err(error)) => return Err(error),
-            Poll::Pending => break,
+            Poll::Pending => return Ok(false),
         }
     }
-    Ok(())
+    Ok(raw_read >= READ_PEER_RAW_BUDGET && out.len() < READ_OUT_BUDGET)
 }
 
 fn poll_accept_extra(
@@ -249,8 +246,7 @@ pub(crate) struct SpateTlsMuxStream {
     marks: (u16, u16),
     pending: BytesMut,
     write_offset: usize,
-    out: BytesMut,
-    scratch: Vec<u8>,
+    out: OutQueue,
     last_read: Option<u64>,
     accept: Option<AcceptFuture>,
     accept_closed: bool,
@@ -281,8 +277,7 @@ impl SpateTlsMuxStream {
             marks,
             pending: BytesMut::new(),
             write_offset: 0,
-            out: BytesMut::new(),
-            scratch: Vec::new(),
+            out: OutQueue::new(),
             last_read: None,
             accept: None,
             accept_closed: false,
@@ -476,7 +471,7 @@ impl SpateTlsMuxStream {
         self.failed = true;
         self.pending = BytesMut::new();
         self.write_offset = 0;
-        self.out = BytesMut::new();
+        self.out.clear();
         self.half_close_deadline = None;
         self.shutdown_deadline = None;
         self.shutdown_flush = None;
@@ -609,10 +604,11 @@ impl SpateTlsMuxStream {
         self.poll_flush_dirty_peers(cx)
     }
 
-    fn drain_all_peers(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+    fn drain_all_peers(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         let marks = self.marks;
         let last = self.last_read;
         let mut processed = None;
+        let mut hit_raw_budget = false;
         if let Some(last) = last {
             for (&id, peer) in self
                 .streams
@@ -621,7 +617,7 @@ impl SpateTlsMuxStream {
                 if self.out.len() >= READ_OUT_BUDGET {
                     break;
                 }
-                drain_tls_peer(cx, peer, &mut self.out, &mut self.scratch, marks)?;
+                hit_raw_budget |= drain_tls_peer(cx, peer, &mut self.out, marks)?;
                 processed = Some(id);
             }
             if self.out.len() < READ_OUT_BUDGET {
@@ -632,7 +628,7 @@ impl SpateTlsMuxStream {
                     if self.out.len() >= READ_OUT_BUDGET {
                         break;
                     }
-                    drain_tls_peer(cx, peer, &mut self.out, &mut self.scratch, marks)?;
+                    hit_raw_budget |= drain_tls_peer(cx, peer, &mut self.out, marks)?;
                     processed = Some(id);
                 }
             }
@@ -641,14 +637,14 @@ impl SpateTlsMuxStream {
                 if self.out.len() >= READ_OUT_BUDGET {
                     break;
                 }
-                drain_tls_peer(cx, peer, &mut self.out, &mut self.scratch, marks)?;
+                hit_raw_budget |= drain_tls_peer(cx, peer, &mut self.out, marks)?;
                 processed = Some(id);
             }
         }
         if processed.is_some() {
             self.last_read = processed;
         }
-        Ok(())
+        Ok(hit_raw_budget)
     }
 
     fn ensure_half_close_timer(&mut self) {
@@ -715,10 +711,7 @@ impl AsyncRead for SpateTlsMuxStream {
             return Poll::Ready(Err(error));
         }
         if !this.out.is_empty() {
-            let copied = buf.remaining().min(this.out.len());
-            buf.put_slice(&this.out[..copied]);
-            this.out.advance(copied);
-            shrink_idle_buffer(&mut this.out);
+            this.out.copy_to(buf);
             return Poll::Ready(Ok(()));
         }
         if let Poll::Ready(Some(extra)) = poll_accept_extra(
@@ -734,10 +727,13 @@ impl AsyncRead for SpateTlsMuxStream {
                 format!("unexpected extra Spate stream {extra_id} after TLS-mux handshake"),
             )));
         }
-        if let Err(error) = this.drain_all_peers(cx) {
-            this.fail();
-            return Poll::Ready(Err(error));
-        }
+        let hit_raw_budget = match this.drain_all_peers(cx) {
+            Ok(hit) => hit,
+            Err(error) => {
+                this.fail();
+                return Poll::Ready(Err(error));
+            },
+        };
         let any_eof = this.streams.values().any(|peer| peer.read_eof);
         let all_eof = !this.streams.is_empty() && this.streams.values().all(|peer| peer.read_eof);
         if any_eof && !all_eof {
@@ -747,15 +743,15 @@ impl AsyncRead for SpateTlsMuxStream {
             }
         }
         if !this.out.is_empty() {
-            let copied = buf.remaining().min(this.out.len());
-            buf.put_slice(&this.out[..copied]);
-            this.out.advance(copied);
-            shrink_idle_buffer(&mut this.out);
+            this.out.copy_to(buf);
             return Poll::Ready(Ok(()));
         }
         if all_eof {
             this.half_close_deadline = None;
             return Poll::Ready(Ok(()));
+        }
+        if hit_raw_budget {
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }

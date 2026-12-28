@@ -35,7 +35,7 @@ use crate::infrastructure::metrics::metrics::{
 };
 use crate::infrastructure::protocol::big_buf_reader::BigBufReader;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
-use crate::infrastructure::tcp::stream::{BoxedReadHalf, LynnStream, split_transport};
+use crate::infrastructure::tcp::stream::{LynnStream, TransportReadHalf, split_transport};
 
 #[inline(always)]
 pub(super) fn observe_processing_duration_global(secs: f64) {
@@ -791,7 +791,7 @@ pub(crate) async fn add_client(
     tasks: ServerTasks,
     marks: (u16, u16),
     backpressure: Backpressure,
-) -> Option<(BoxedReadHalf, Sender<LynnUserSignal>, ConnectionSession)> {
+) -> Option<(TransportReadHalf, Sender<LynnUserSignal>, ConnectionSession)> {
     let admission = tasks.try_admit()?;
     if let Some(observation) = &mut permit.observation {
         observation.established = true;
@@ -920,7 +920,7 @@ async fn finish_and_close_connection(
 }
 
 pub(crate) async fn read_connection(
-    mut read_half: BoxedReadHalf,
+    mut read_half: TransportReadHalf,
     process_permit: Arc<Semaphore>,
     addr: SocketAddr,
     clients: ClientsStructType,
@@ -1092,7 +1092,7 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::new(0, 1));
         let permit = limiter.acquire(addr.ip()).await;
         let (user, writer, closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()).into(),
             time.clone(),
             0,
             64,
@@ -1116,7 +1116,7 @@ mod tests {
         };
         let (read, _peer) = tokio::io::duplex(64);
         let fut = read_connection(
-            Box::new(read),
+            Box::new(read).into(),
             Arc::new(Semaphore::new(1)),
             addr,
             clients,
@@ -1193,7 +1193,7 @@ mod tests {
         }
         let backpressure = crate::application::server::backpressure::test_backpressure();
         let (user, _writer, _closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()).into(),
             last_active.clone(),
             0,
             64,
@@ -1278,7 +1278,7 @@ mod tests {
         let last_active = new_last_active();
         let backpressure = crate::application::server::backpressure::test_backpressure();
         let (user, _writer, _closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()).into(),
             last_active.clone(),
             0,
             64,

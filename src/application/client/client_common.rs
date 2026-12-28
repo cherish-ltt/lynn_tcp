@@ -40,6 +40,20 @@ pub(super) async fn run_connection_pumps(
         }
         return;
     }
+    #[cfg(feature = "spate")]
+    let stream = match stream {
+        LynnStream::Spate(spate_stream) => match spate_stream.into_split_single() {
+            Ok((read_half, write_half)) => {
+                tokio::select! {
+                    () = write_pump(write_half, message_header_mark, message_tail_mark, rx_write) => {},
+                    () = read_pump(read_half, message_header_mark, message_tail_mark, max_receive_bytes_size, tx_read) => {},
+                }
+                return;
+            },
+            Err(mux_stream) => LynnStream::Spate(mux_stream),
+        },
+        other => other,
+    };
     let (read_half, write_half) = tokio::io::split(stream);
     tokio::select! {
         () = write_pump(write_half, message_header_mark, message_tail_mark, heartbeat_interval, send_initial_heartbeat, rx_write) => {},
