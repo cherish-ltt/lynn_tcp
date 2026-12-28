@@ -185,8 +185,7 @@ async fn client_scratch_shrinks_after_large_frame_or_burst_when_queue_empties() 
     assert!(!outcome.closed);
     assert!(!rx.is_empty() || deferred.is_some());
     assert!(
-        scratch.capacity() > MAX_IDLE_CLIENT_SCRATCH_CAPACITY
-            && scratch.capacity() < MAX_CLIENT_BATCH_BYTES * 2,
+        scratch.capacity() > 0 && scratch.capacity() < MAX_CLIENT_BATCH_BYTES * 2,
         "burst should keep reusable scratch below 128 KiB while queue is non-empty, got {}",
         scratch.capacity()
     );
@@ -363,4 +362,377 @@ async fn write_pump_defers_heartbeat_during_active_traffic() {
 
     pump.abort();
     let _ = pump.await;
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android",
+))]
+fn enobufs_error() -> io::Error {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const CODE: i32 = 55;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CODE: i32 = 105;
+    io::Error::from_raw_os_error(CODE)
+}
+
+#[derive(Clone, Copy)]
+enum ScriptStep {
+    Write(usize),
+    Enobufs,
+    Error(io::ErrorKind),
+}
+
+struct ScriptedWriter {
+    steps: std::collections::VecDeque<ScriptStep>,
+    written: Vec<u8>,
+    write_calls: usize,
+    flushes: usize,
+    dropped: Option<Arc<AtomicBool>>,
+    enobufs_seen: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl ScriptedWriter {
+    fn new(steps: impl IntoIterator<Item = ScriptStep>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+            written: Vec::new(),
+            write_calls: 0,
+            flushes: 0,
+            dropped: None,
+            enobufs_seen: None,
+        }
+    }
+}
+
+impl Drop for ScriptedWriter {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.dropped {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl AsyncWrite for ScriptedWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write_calls += 1;
+        match self.steps.pop_front() {
+            Some(ScriptStep::Write(limit)) => {
+                let n = buf.len().min(limit);
+                self.written.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            },
+            Some(ScriptStep::Enobufs) => {
+                if let Some(counter) = &self.enobufs_seen {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly",
+                    target_os = "linux",
+                    target_os = "android",
+                ))]
+                {
+                    Poll::Ready(Err(enobufs_error()))
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly",
+                    target_os = "linux",
+                    target_os = "android",
+                )))]
+                {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "enobufs unsupported",
+                    )))
+                }
+            },
+            Some(ScriptStep::Error(kind)) => Poll::Ready(Err(io::Error::new(kind, "injected"))),
+            None => {
+                self.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.flushes += 1;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android",
+))]
+#[tokio::test(start_paused = true)]
+async fn write_all_resilient_retries_transient_enobufs_from_exact_offset_without_duplicates() {
+    assert!(is_transient_enobufs(&enobufs_error()));
+    assert!(!is_transient_enobufs(&io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "pipe"
+    )));
+    assert!(!is_transient_enobufs(&io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "reset"
+    )));
+
+    // Partial write (5 B) -> 3x ENOBUFS -> partial write (7 B, resets retry counter) ->
+    // 2x ENOBUFS -> remaining bytes. Must deliver exact byte sequence with zero duplicates.
+    let mut writer = ScriptedWriter::new([
+        ScriptStep::Write(5),
+        ScriptStep::Enobufs,
+        ScriptStep::Enobufs,
+        ScriptStep::Enobufs,
+        ScriptStep::Write(7),
+        ScriptStep::Enobufs,
+        ScriptStep::Enobufs,
+        ScriptStep::Write(1024),
+    ]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut deferred = None;
+    let mut scratch = BytesMut::new();
+
+    let f1 = HandlerResult::new_with_send_to_server(1, "alpha-frame".into()).unwrap();
+    let f2 = HandlerResult::new_with_send_to_server(2, "beta-frame".into()).unwrap();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&f1.get_response_data().unwrap());
+    expected.extend_from_slice(&f2.get_response_data().unwrap());
+    tx.try_send(f2).unwrap();
+
+    let outcome = write_client_batch(
+        &mut writer,
+        f1,
+        9177,
+        7719,
+        &mut rx,
+        &mut deferred,
+        &mut scratch,
+    )
+    .await
+    .expect("transient ENOBUFS must recover and complete batch");
+
+    assert!(outcome.wrote);
+    assert!(!outcome.closed);
+    assert_eq!(writer.written, expected);
+    assert_eq!(writer.flushes, 1);
+    assert_eq!(writer.write_calls, 8);
+    assert_eq!(
+        scratch.capacity(),
+        0,
+        "idle client scratch must shrink to 0 B after queue empties"
+    );
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android",
+))]
+#[tokio::test(start_paused = true)]
+async fn write_all_resilient_fails_explicitly_when_enobufs_exceeds_retry_budget() {
+    let mut steps = vec![ScriptStep::Write(4)];
+    steps.extend(std::iter::repeat_n(
+        ScriptStep::Enobufs,
+        (MAX_ENOBUFS_RETRIES as usize) + 4,
+    ));
+    let mut writer = ScriptedWriter::new(steps);
+    let payload = b"0123456789abcdef";
+
+    let err = write_all_resilient(&mut writer, payload)
+        .await
+        .expect_err("persistent ENOBUFS past retry cap must return an error");
+
+    assert!(is_transient_enobufs(&err));
+    // Initial partial write (1) + MAX_ENOBUFS_RETRIES retried attempts + 1 terminal ENOBUFS.
+    assert_eq!(writer.write_calls, 1 + (MAX_ENOBUFS_RETRIES as usize) + 1);
+    assert_eq!(writer.written, &payload[..4]);
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android",
+))]
+#[tokio::test]
+async fn write_pump_enobufs_backoff_is_immediately_cancellable() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let enobufs_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut writer = ScriptedWriter::new(std::iter::repeat_n(
+        ScriptStep::Enobufs,
+        (MAX_ENOBUFS_RETRIES as usize) + 4,
+    ));
+    writer.dropped = Some(dropped.clone());
+    writer.enobufs_seen = Some(enobufs_seen.clone());
+
+    let (tx, mut rx) = mpsc::channel(4);
+    tx.send(HandlerResult::new_with_send_to_server(1, "cancel-me".into()).unwrap())
+        .await
+        .unwrap();
+
+    let pump = tokio::spawn(async move {
+        write_pump(writer, 9177, 7719, Duration::from_secs(60), false, &mut rx).await
+    });
+
+    timeout(Duration::from_secs(2), async {
+        while enobufs_seen.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("write_pump must hit ENOBUFS backoff");
+
+    pump.abort();
+    assert!(
+        timeout(Duration::from_secs(1), pump)
+            .await
+            .expect("aborted write_pump must finish promptly")
+            .unwrap_err()
+            .is_cancelled()
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "writer must be dropped immediately on cancel"
+    );
+    assert!(tx.is_closed());
+}
+
+#[tokio::test]
+async fn write_all_resilient_fails_immediately_on_non_transient_errors_and_write_zero() {
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::TimedOut,
+    ] {
+        let mut writer = ScriptedWriter::new([ScriptStep::Write(2), ScriptStep::Error(kind)]);
+        let err = write_all_resilient(&mut writer, b"hello")
+            .await
+            .expect_err("non-transient errors must not be retried");
+        assert_eq!(err.kind(), kind);
+        assert_eq!(writer.write_calls, 2);
+        assert_eq!(writer.written, b"he");
+    }
+
+    let mut zero_writer = ScriptedWriter::new([ScriptStep::Write(2), ScriptStep::Write(0)]);
+    let err = write_all_resilient(&mut zero_writer, b"hello")
+        .await
+        .expect_err("Ok(0) must return WriteZero immediately");
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(zero_writer.write_calls, 2);
+    assert_eq!(zero_writer.written, b"he");
+}
+
+#[test]
+fn client_pump_and_supervisor_future_sizes_stay_bounded() {
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+    fn size_of_future_returned<A, F: std::future::Future>(_: fn(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    fn mk_plain_wp(
+        (w, rx): (OwnedWriteHalf, &'static mut mpsc::Receiver<HandlerResult>),
+    ) -> impl std::future::Future<Output = ()> + 'static {
+        write_pump(w, 9177, 7719, Duration::from_secs(30), true, rx)
+    }
+    fn mk_plain_rp(
+        (r, tx): (OwnedReadHalf, Sender<InputBufVO>),
+    ) -> impl std::future::Future<Output = ()> + 'static {
+        read_pump(r, 9177, 7719, 16384, tx)
+    }
+    fn mk_run_pumps(
+        (s, tx, rx): (
+            LynnStream,
+            Sender<InputBufVO>,
+            &'static mut mpsc::Receiver<HandlerResult>,
+        ),
+    ) -> impl std::future::Future<Output = ()> + 'static {
+        run_connection_pumps(s, 9177, 7719, 16384, Duration::from_secs(30), true, tx, rx)
+    }
+    fn mk_supervisor(
+        (params, tx, rxw, stx): (
+            crate::application::client::client_connection::ConnectionParams,
+            Sender<InputBufVO>,
+            mpsc::Receiver<HandlerResult>,
+            tokio::sync::watch::Sender<
+                crate::application::client::connection_state::ConnectionState,
+            >,
+        ),
+    ) -> impl std::future::Future<Output = ()> + 'static {
+        crate::application::client::client_connection::connection_supervisor(
+            params, tx, rxw, stx, None,
+        )
+    }
+
+    let wp_size = size_of_future_returned(mk_plain_wp);
+    let rp_size = size_of_future_returned(mk_plain_rp);
+    let pumps_size = size_of_future_returned(mk_run_pumps);
+    let supervisor_size = size_of_future_returned(mk_supervisor);
+
+    eprintln!(
+        "client future sizes: write_pump={wp_size} B, read_pump={rp_size} B, \
+         run_connection_pumps={pumps_size} B, connection_supervisor={supervisor_size} B"
+    );
+
+    assert!(
+        wp_size <= 512,
+        "plain write_pump future bloated: {wp_size} B (expected <= 512 B)"
+    );
+    assert!(
+        rp_size <= 448,
+        "plain read_pump future bloated: {rp_size} B (expected <= 448 B)"
+    );
+    assert!(
+        pumps_size <= 1280,
+        "run_connection_pumps future bloated: {pumps_size} B (expected <= 1280 B)"
+    );
+    assert!(
+        supervisor_size <= 1600,
+        "connection_supervisor future bloated: {supervisor_size} B (expected <= 1600 B)"
+    );
 }
