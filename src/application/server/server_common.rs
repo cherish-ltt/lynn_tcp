@@ -31,11 +31,62 @@ use crate::domain::routing::router::{LynnRouter, Route};
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::ConnectionPermits;
 use crate::infrastructure::metrics::metrics::{
-    BatchMetricsGuard, METRICS, observe_message_size_local,
+    BatchMetricsGuard, METRICS, observe_message_size_local, observe_processing_duration_local,
 };
 use crate::infrastructure::protocol::big_buf_reader::BigBufReader;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
 use crate::infrastructure::tcp::stream::{BoxedReadHalf, LynnStream, split_transport};
+
+#[inline(always)]
+pub(super) fn observe_processing_duration_global(secs: f64) {
+    METRICS.messages.processing_duration_seconds.observe(secs);
+}
+
+struct DurationGuard(std::time::Instant);
+
+impl Drop for DurationGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        observe_processing_duration_global(self.0.elapsed().as_secs_f64());
+    }
+}
+
+/// Thread-local duration guard for synchronous handler fast paths.
+///
+/// Observes elapsed time into the thread-local `LocalHistogram` on drop
+/// (including unwind on handler panic) without calling `start_timer()`,
+/// avoiding per-request heap allocations and global CAS contention. If the
+/// handler yields `Poll::Pending`, convert via [`Self::into_global`] before
+/// spawning so completion observes the global histogram immediately.
+struct LocalDurationGuard {
+    started: std::time::Instant,
+    active: bool,
+}
+
+impl LocalDurationGuard {
+    #[inline(always)]
+    fn start() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            active: true,
+        }
+    }
+
+    #[inline(always)]
+    fn into_global(mut self) -> DurationGuard {
+        self.active = false;
+        DurationGuard(self.started)
+    }
+}
+
+impl Drop for LocalDurationGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.active {
+            observe_processing_duration_local(self.started.elapsed().as_secs_f64());
+        }
+    }
+}
 
 #[inline(always)]
 pub(super) async fn spawn_check_heart(
@@ -472,7 +523,8 @@ fn dispatch_with_permit_sync(
             request_context: None,
         };
         let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (guard, mut fut) = handler_method.start_handler_local(&param_ctx);
+            let guard = LocalDurationGuard::start();
+            let mut fut = handler_method.start_handler(&param_ctx);
             let mut cx = Context::from_waker(Waker::noop());
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(result) => {
