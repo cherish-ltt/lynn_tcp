@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.101.0+-orange.svg" alt="rust version"/>
   </a>
 </p>
 </div>
@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-最新版本：v2.14.0 — 升级可选依赖 `spate-udp` 至 `0.3.2026122406`（字节级拥塞窗口、单连接缓冲池占比与动态自动调谐收发预算），保持 `EndpointConfig` 全量透传，详见 [v2.14.0 变更日志](docs/update_logs/v2.14.0.md) 与 [版本历史](docs/version.md)。
+v2.16.1：升级可选 `spate-udp` 至 `=0.4.2026122716`（RACK-TLP 乱序/抖动容忍与假重传闭环、丢包态 ACK 节流与流控合并、1500B 公网 MTU 阶梯探测及 BBRv2 浅队列尾丢治理；与 `v2.16.0` 线协议完全兼容），同步测试与文档。详见 [v2.16.1 变更日志](docs/update_logs/v2.16.1.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -59,7 +59,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.14.0"
+lynn_tcp = "=2.16.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

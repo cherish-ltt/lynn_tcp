@@ -1,60 +1,31 @@
 use std::{
-    fmt,
-    hash::{Hash, Hasher},
-    sync::Arc,
+    future::Future,
+    num::NonZeroU64,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
-use tokio::sync::{
-    mpsc::{WeakSender, error::TrySendError},
-    watch,
-};
+use tokio::sync::watch;
 
-use std::time::Duration;
+use crate::Result;
 
-use crate::{
-    Result,
-    application::server::{
-        backpressure::{
-            Backpressure, ConnectionQuota, EnqueueOutcome, ResponseTarget, TimeoutAction,
-            TryEnqueueError,
-        },
-        server_tasks::ServerTasks,
-    },
-    infrastructure::metrics::metrics::METRICS,
-};
-
-use super::{
-    handler_result::HandlerResult,
-    lynn_user::{LastActive, LynnUser},
-};
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Opaque connection identity, distinct even across server instances.
 ///
 /// Equality is meaningful within this process; this is not an authenticated user ID.
-#[derive(Clone)]
-pub struct SessionId(Arc<()>);
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct SessionId(NonZeroU64);
 
-impl PartialEq for SessionId {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for SessionId {}
-
-impl Hash for SessionId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
-impl fmt::Debug for SessionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("SessionId")
-            .field(&Arc::as_ptr(&self.0))
-            .finish()
+impl SessionId {
+    fn next() -> Self {
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(id).expect("session id counter exhausted"))
     }
 }
 
@@ -75,7 +46,7 @@ impl SessionObserver {
         (
             completion,
             Self {
-                id: SessionId(Arc::new(())),
+                id: SessionId::next(),
                 closed,
                 #[cfg(feature = "kcp")]
                 driver: None,
@@ -146,79 +117,39 @@ pub enum SessionSendOutcome {
     Closed,
 }
 
+/// Domain port implemented by the server application layer for targeted session delivery.
+pub(crate) trait SessionPort: Send + Sync {
+    fn observer(&self) -> &SessionObserver;
+
+    fn try_send(&self, method_id: u16, payload: Bytes) -> Result<SessionSendOutcome>;
+
+    fn send_wait(
+        self: Arc<Self>,
+        method_id: u16,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionSendOutcome>> + Send>>;
+}
+
 /// Sends to the original request's connection, never to a replacement at its address.
 ///
 /// Clones retain neither the server owner, transport nor application state. Granting
 /// this capability is an application authorization decision; pushes bypass inbound
 /// middleware. Use [`Self::observer`] to grant observation without sending capability.
 #[derive(Clone)]
-pub struct SessionHandle(Arc<SessionHandleInner>);
-
-struct SessionHandleInner {
-    observer: SessionObserver,
-    sender: WeakSender<crate::domain::model::lynn_user::LynnUserSignal>,
-    removed: watch::Receiver<bool>,
-    tasks: ServerTasks,
-    marks: (u16, u16),
-    backpressure: Backpressure,
-    conn: Arc<ConnectionQuota>,
-    close: watch::Sender<bool>,
-    last_active: LastActive,
-}
+pub struct SessionHandle(Arc<dyn SessionPort>);
 
 impl SessionHandle {
-    pub(crate) fn new(
-        user: &LynnUser,
-        observer: SessionObserver,
-        removed: watch::Receiver<bool>,
-        tasks: ServerTasks,
-        marks: (u16, u16),
-        backpressure: Backpressure,
-    ) -> Self {
-        Self(Arc::new(SessionHandleInner {
-            observer,
-            sender: user.response_sender().downgrade(),
-            removed,
-            tasks,
-            marks,
-            conn: user.connection_quota(),
-            close: user.close_sender(),
-            last_active: user.last_active(),
-            backpressure,
-        }))
+    pub(crate) fn from_port(port: Arc<dyn SessionPort>) -> Self {
+        Self(port)
     }
 
     pub fn id(&self) -> &SessionId {
-        self.0.observer.id()
+        self.0.observer().id()
     }
 
     pub fn observer(&self) -> SessionObserver {
-        self.0.observer.clone()
-    }
-
-    fn prepare_send(&self, method_id: u16, payload: Bytes) -> Result<(HandlerResult, bool)> {
-        let result = HandlerResult::new_with_send(method_id, payload, vec![])?;
-        let closed = self.0.observer.is_closed()
-            || *self.0.removed.borrow()
-            || self.0.removed.has_changed().is_err();
-        Ok((result, closed))
-    }
-
-    fn build_target(&self, mut result: HandlerResult) -> Option<(Bytes, ResponseTarget)> {
-        let sender = self.0.sender.upgrade()?;
-        result.set_marks(self.0.marks.0, self.0.marks.1);
-        let frame = result
-            .get_response_bytes()
-            .expect("send result has a frame");
-        let target = ResponseTarget {
-            sender,
-            conn: self.0.conn.clone(),
-            quota: self.0.backpressure.quota.clone(),
-            close: self.0.close.clone(),
-            last_active: self.0.last_active.clone(),
-            tasks: self.0.tasks.clone(),
-        };
-        Some((frame, target))
+        self.0.observer().clone()
     }
 
     /// Attempts one bounded enqueue without waiting for capacity.
@@ -230,28 +161,13 @@ impl SessionHandle {
     /// # Errors
     /// Returns `LynnError::Protocol` for payloads exceeding 10 MiB minus 5 bytes.
     pub fn try_send(&self, method_id: u16, payload: Bytes) -> Result<SessionSendOutcome> {
-        let (result, is_closed) = self.prepare_send(method_id, payload)?;
-        let admission = self.0.tasks.try_admit();
-        let outcome = if admission.is_none() || is_closed {
-            SessionSendOutcome::Closed
-        } else if let Some((frame, target)) = self.build_target(result) {
-            match target.try_enqueue(frame) {
-                Ok(()) => SessionSendOutcome::Enqueued,
-                Err(TryEnqueueError::Full) => SessionSendOutcome::Full,
-                Err(TryEnqueueError::Closed) => SessionSendOutcome::Closed,
-            }
-        } else {
-            SessionSendOutcome::Closed
-        };
-        drop(admission);
-        if outcome != SessionSendOutcome::Enqueued {
-            METRICS.messages.dropped_total.inc();
-        }
-        Ok(outcome)
+        self.0.try_send(method_id, payload)
     }
 
     /// Waits up to `timeout` for bounded queue and byte capacity.
     ///
+    /// Reserves byte quota and a channel slot before encoding the frame so
+    /// concurrent backpressured waiters do not retain extra encoded heap copies.
     /// Returns `Enqueued` once accepted, `Full` when the wait times out or the
     /// global budget rejects the response, and `Closed` when the session is
     /// draining or closed. A timeout does not disconnect the session.
@@ -261,53 +177,43 @@ impl SessionHandle {
         payload: Bytes,
         timeout: Duration,
     ) -> Result<SessionSendOutcome> {
-        let (result, is_closed) = self.prepare_send(method_id, payload)?;
-        let admission = self.0.tasks.admit_wait();
-        let mut attempted = false;
-        let outcome = if admission.is_none() || is_closed {
-            SessionSendOutcome::Closed
-        } else if let Some((frame, target)) = self.build_target(result) {
-            attempted = true;
-            match target
-                .enqueue_wait(frame, Some(timeout), TimeoutAction::Drop)
-                .await
-            {
-                EnqueueOutcome::Enqueued => SessionSendOutcome::Enqueued,
-                EnqueueOutcome::Closed | EnqueueOutcome::TimedOutDisconnect => {
-                    SessionSendOutcome::Closed
-                },
-                EnqueueOutcome::Dropped | EnqueueOutcome::TimedOutDrop => SessionSendOutcome::Full,
-            }
-        } else {
-            SessionSendOutcome::Closed
-        };
-        drop(admission);
-        if outcome != SessionSendOutcome::Enqueued && !attempted {
-            METRICS.messages.dropped_total.inc();
-        }
-        Ok(outcome)
+        Arc::clone(&self.0)
+            .send_wait(method_id, payload, timeout)
+            .await
     }
 
     #[cfg(test)]
     pub(crate) fn closed_for_test() -> Self {
+        struct ClosedSessionPort {
+            observer: SessionObserver,
+        }
+
+        impl SessionPort for ClosedSessionPort {
+            fn observer(&self) -> &SessionObserver {
+                &self.observer
+            }
+
+            fn try_send(&self, method_id: u16, payload: Bytes) -> Result<SessionSendOutcome> {
+                let _ = super::handler_result::HandlerResult::new_with_send(
+                    method_id,
+                    payload,
+                    vec![],
+                )?;
+                Ok(SessionSendOutcome::Closed)
+            }
+
+            fn send_wait(
+                self: Arc<Self>,
+                method_id: u16,
+                payload: Bytes,
+                _timeout: Duration,
+            ) -> Pin<Box<dyn Future<Output = Result<SessionSendOutcome>> + Send>> {
+                Box::pin(async move { self.try_send(method_id, payload) })
+            }
+        }
+
         let (_, observer) = SessionObserver::new();
-        let (_, removed) = watch::channel(false);
-        let (_, tasks) = ServerTasks::new();
-        let (sender, _) = tokio::sync::mpsc::channel(1);
-        let (close, _) = watch::channel(false);
-        let backpressure = crate::application::server::backpressure::test_backpressure();
-        let conn = backpressure.quota.connection_state();
-        Self(Arc::new(SessionHandleInner {
-            observer,
-            sender: sender.downgrade(),
-            removed,
-            tasks,
-            marks: (9177, 7719),
-            backpressure,
-            conn,
-            close,
-            last_active: super::lynn_user::new_last_active(),
-        }))
+        Self(Arc::new(ClosedSessionPort { observer }))
     }
 }
 

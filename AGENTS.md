@@ -74,7 +74,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: rustfmt, clippy
 
       - name: Show rustup info
@@ -111,7 +111,7 @@ jobs:
   - `name`、`version`、`edition`、`authors`、`description`、`license`、`repository` 等。
 - 依赖项必须**归类**，使用 `#` 注释说明每组依赖的用途。
 - 每个依赖必须使用 `version = "x.y.z"` **锁定具体版本**（使用 `=` 号），不得使用范围限定符。
-- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.100.1"`
+- 使用 `edition = "2024"` 以及环境中的 Rust 版本，例如:`rust-version = "1.101.0"`
 
 示例结构：
 
@@ -120,7 +120,7 @@ jobs:
 name = "my_crate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["Your Name <email@example.com>"]
 description = "A short description"
 license = "MIT OR Apache-2.0"
@@ -176,7 +176,7 @@ cognitive-complexity-threshold = 15
 too-many-arguments-threshold = 5
 too-many-lines-threshold = 30
 allow-unwrap-in-tests = true
-msrv = "1.100.1"
+msrv = "1.101.0"
 ```
 
 所有代码必须通过 `cargo clippy --all-targets -- -D warnings` 检查，无警告。
@@ -216,7 +216,14 @@ msrv = "1.100.1"
 
 ## 8. 项目结构
 
-- **使用DDD+洋葱结构，严格遵循此结构开发**
+- **DDD 与洋葱架构（不可动摇的永久红线）**：
+  - 严格遵守四层洋葱结构及**由外向内单向依赖**方向：
+    - 外层 Interface（`src/lib.rs` 门面重导出）与 Infrastructure（`src/infrastructure/` 传输/协议/TLS/KCP/Spate/监控适配器）→ Application（`src/application/` 服务端/客户端用例编排、背压与生命周期）→ 最内层 Domain（`src/domain/` 领域模型、路由、Handler/中间件与状态注册）。
+  - **Domain 纯净红线**：`src/domain/` 生产代码严禁新增任何 `crate::application::*`、`crate::infrastructure::*` 或外层门面重导出（`crate::lynn_*`）反向依赖；`src/domain/routing/`、`src/domain/handler/`、`src/domain/state/` 必须永久保持 **0 条** 越层引用。
+  - **Infrastructure 边界红线**：`src/infrastructure/` 生产代码严禁新增对 `crate::application::*`（或 `crate::lynn_server` / `crate::lynn_client`）的反向直接调用。
+  - **禁止为性能拍扁分层**：严禁以追求性能为由破坏 DDD 领域边界、合并/拍扁洋葱分层或跨层直连；所有性能优化必须在既定分层内通过零拷贝值对象（`Bytes`）、静态泛型/封闭枚举分发、零分配函数指针回调、内存池、无锁/线程本地统计与批处理实现。
+  - **性能与背压基线红线**：任何改动相对 `main` 同配置基线的核心吞吐、尾延迟（p99）或常驻/峰值内存（RSS）不得回退超过 **5%**，严禁削弱背压策略或引入无界内存增长。
+  - **存量越层清债原则**：由 `tests/architecture_boundaries.rs` 在 `cargo test` 中静态扫描生产代码并锁定文件级存量白名单上限，后续 PR 违例数**只减不增**，任何新增越层依赖必须由 CI 阻断。
 - **禁止单`mod.rs`文件写入大量代码，代码较多时候将代码拆分到更小的带具体名称的代码文件中(如 utils.rs)**
 - **保持单代码文件简洁和更细致的 crate 划分以加速增量编译**
 
@@ -226,7 +233,7 @@ msrv = "1.100.1"
 
 - **保持本文件（AGENTS.md）更新**：每次修正代码或引入新规范后，请同步更新此文档。
 - **所有变更**必须通过 CI 检查（格式、lint、构建、测试）。
-- **版本锁定**：工具链版本统一使用环境中的版本，但需>=1.100.1（如 CI 和 clippy 配置所示）。
+- **版本锁定**：所有 feature 组合（含默认 TCP）的最低 Rust 版本统一为 `1.101.0`。`Cargo.toml` 的 `rust-version`、`.clippy.toml` 的 `msrv`、CI 和发布工作流须保持一致。
 - **遵循设计**：改动必须遵循原有结构设计，不得私自添加和修改，除非用户发出明确重构指令。
 - **后续开发追加 AGENTS.md 内容**：写入第 10 章节。
 - **测试**：编写单元测试，如果已经安装`cargo-llvm-cov`则检测测试覆盖率>=80%。
@@ -347,7 +354,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.1.2026121818`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.32 / §10.33 / §10.35 | ❌ |
+| `spate` | `spate-udp`（`=0.4.2026122716`） | 纯明文 Spate UDP 传输，需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.35 / §10.38 / §10.50 / §10.53 / §10.54 | ❌ |
 | `spate-tls` | `spate` + `tls` | TLS 1.3 over Spate UDP，需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；复用 `spate`、`tls` 依赖，详见 §10.35 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
@@ -673,3 +680,45 @@ docs/
 - 将可选依赖 `spate-udp` 从 `=0.2.2026122315` 升级并精确锁定至 `=0.3.2026122406`，归入 `v2.14.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.14.0`，其余工具链与依赖（Rust `1.100.1`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.14.0`）保持不变。
 - 上游 v0.3 不兼容变更：`EndpointConfig` 将按包拥塞窗口（`initial_cwnd`/`min_cwnd`/`max_cwnd`）替换为按字节配置（`initial_cwnd_bytes = 128 KiB`、`min_cwnd_bytes = 16 KiB`），新增 `single_conn_budget_ratio`（默认 60，`1..=100`），将 `max_inflight_bytes`、`max_conn_recv_bytes`、`max_send_buffer_bytes` 改为 `Option<usize>`（默认 `None`，从 2 MiB 起按动态池份额自动调谐；显式 `Some(v)` 时后两者仍须 `>= 64 KiB`）；`ReliabilityState::cwnd()` 替换为 `cwnd_bytes()`。线协议与 0.2.x 控制帧保持兼容，适配层仍全量透传 `SpateConfig.endpoint: spate_udp::EndpointConfig` 与 `lynn_spate::SpateOptions`。
 - 同步新增 `docs/update_logs/v2.14.0.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md`、`tests/spate_dependency_contract.rs` 与本节；推送 `v2.14.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.50 v2.15.0 升级记录（spate-udp 0.3.2026122516、Rust 1.101.0）
+
+- `Cargo.toml` / `Cargo.lock` 升至 `2.15.0`，可选 `spate-udp` 从 `=0.3.2026122406` 升至 `=0.3.2026122516`。统一将最低 Rust 版本从 `1.100.1` 提至 `1.101.0`，包括默认 TCP、所有 feature 组合、Clippy、CI 与发布工作流。
+- `SpateConfig.endpoint` 和 `lynn_spate::SpateOptions` 仍直接透传 `EndpointConfig`。新增 `keep_alive_interval: Option<Duration>`，默认 `None`；启用时必须为正，设置 `idle_timeout` 时必须严格小于该期限。`tests/spate_dependency_contract.rs` 覆盖默认值和有无空闲期限时的校验边界。适配层不接入上游读写拆分、关闭通知或遥测接口。
+- Spate 单槽握手测试通过每 IP 许可和 `ServerTasks::finished()` 确认准入与释放，不用固定延时推测任务进度。仅该测试的监听端设置 `ack_batch_threshold = 1`，避免迟到的控制帧重传以旧 CID 再次占槽，生产配置不变。
+- v0.3.x 线协议不变。v2.14.0 与 v2.15.0 在 macOS arm64 回环上通过明文 Spate 和 Spate + TLS 1.3 双向独立进程互通验证（4 组，3,200 次精确回显）。全字段构造、穷举解构及上游统计快照的迁移见 [v2.15.0 变更日志](docs/update_logs/v2.15.0.md) 与 [英文版本历史](docs/version.md)。保留历史性能样本，不引用上游基准作为本项目实测。
+
+### 10.51 多流 TLS-over-Spate（Mode::TlsMux /3，Issue #115）
+
+- 在 `spate-tls` 下新增 `Mode::TlsMux`（HELLO `\0lynn-spate/3`）与独立模块 `src/infrastructure/spate/tls_mux.rs`（`SpateTlsMuxStream`），`LynnStream` 扩展 `SpateTlsMux(Box<SpateTlsMuxStream>)` 变体，不新增 Cargo feature、密码库或公开配置字段。
+- **模式判定与流数上限**：以 `{stream_id} ∪ stream_routes.values()` 去重集合判定模式：`len == 1` 保持单流 `Mode::Tls`（`/2`）且双端底层 `EndpointConfig.max_concurrent_streams` 钳制为 `1`、`SpateStream` 仅在 `Mode::Plain` 启用 `Inner::Mux`；`len in 2..=16` 进入 `Mode::TlsMux`（`/3`）；`len > 16`（`MAX_TLS_MUX_STREAMS = 16`）在 `SpateConfig::validate_tls()` 返回 `LynnError::Config`。
+- **并发握手与加密层流集合绑定**：每条 Spate stream 独立执行完整 TLS 1.3 握手（流级 `flush`，不调用等待全连接 ACK 的 `Connection::flush()`），随后在加密层双向交换并校验排序后的流集合确认（`TLS_READY` + `u8 count` + `[u64_le; count]`），服务端共享单个握手信号量许可与单一总期限 `min(SpateConfig.handshake_timeout_secs, TlsServerConfig.handshake_timeout_secs)`；运行期 `poll_read` 非阻塞轮询 `accept_stream()` 拒绝任何额外入站流。
+- **数据路径、缩容与优雅关闭**：心跳帧（`constructor_id == 2`）固定路由到默认 `stream_id`；`SpateListener` 链路透传实例级 `(message_header_mark, message_tail_mark)` 执行快速失败帧校验；写路径跟踪脏子流并驱动 `TlsStream::poll_flush`（依赖 `impl FlushToTransport for spate_udp::Stream`），不逐帧等待 ACK；空闲读缓冲超过 `64 KiB` 自动缩容（同步明文 `SpateStream::Mux`）；`poll_shutdown` 并发推进全流 `close_notify` + FIN 后共享单次 `flush_timeout` 执行 `Connection::flush()`；读侧任一子流干净 EOF 后启动有界半关排空期限（复用 `flush_timeout`）。
+- 同步更新 `docs/spate-tls.md`、`docs/spate.md`、`docs/configuration.md`、`examples/spate_tls_echo.rs`，新增单元测试 `src/infrastructure/spate/tls_mux_tests.rs` 与端到端集成测试 `tests/spate_tls_mux_transport.rs`。
+
+### 10.52 v2.15.0 综合发布记录（kcp-ovo 0.15.0 + 三阶段内存性能均衡优化 + 多流 TLS-over-Spate + spate-udp 0.3.2026122516）
+
+- 将 `kcp-ovo` 从 `=0.14.0` 升级锁定至 `=0.15.0`（上游优化底层 `core::kcp::Kcp` 发送合包缓冲复用、`InlineCommits` 栈内联提交记录与发送/接收队列空闲缩容 `shrink_if_idle`，24 字节小端线格式与公开 API 兼容），并连同 `spate-udp =0.3.2026122516` + Rust `1.101.0`（PR #122，§10.50）、多流 TLS-over-Spate `Mode::TlsMux /3`（PR #123，§10.51）、三阶段内存与性能均衡深度优化（PR #124 / #125 / #126，GITHUB-20）以及 Spate per-IP 限流测试竞态修复（PR #127）统一归入 `v2.15.0` 发布。
+- 同步更新 `Cargo.toml`、`Cargo.lock`、`docs/update_logs/v2.15.0.md`、`docs/version.md`、双语 README、`docs/configuration.md`、`docs/kcp.md`、`docs/kcp-tls.md` 与本节；不改写历史更新日志或历史性能存档。
+- 发布前执行 `cargo fmt --all -- --check`、默认与 `--all-features` 严格 `clippy`、全量测试与 `cargo publish --dry-run --locked --registry crates-io`；推送 `v2.15.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.53 v2.16.0 发布记录（spate-udp 0.4.2026122706 升级）
+
+- 将可选依赖 `spate-udp` 从 `=0.3.2026122516` 升级并精确锁定至 `=0.4.2026122706`，随 `v2.16.0` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.16.0`，其余工具链与依赖（Rust `1.101.0`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.15.0`）保持不变。
+- 上游 v0.4 变更：线协议破坏性升级（`Frame::Ack` 改为规范 LEB128 混合 Range + 可选 128-bit Bitmap 并带 `ack_delay_us`/`truncated`，新增 `Frame::PmtuProbe` 与 `Frame::FecParity`，不与 `0.3.x` 对端互通）；`EndpointConfig` 新增 `fec_mode: FecMode`（默认 `FecMode::Off`，`Adaptive`/`TailOnly` 校验 `loss_threshold_pct in 1..=50`、`group_size in 2..=16`）；引入 BBRv2 拥塞控制、统一 `BytePacer`、非连续 SACK 预算释放、带 DF 位独立 PMTU 探测与按 CID 聚批路由。`SpateConfig.endpoint` 与 `lynn_spate::SpateOptions` 仍直接透传 `EndpointConfig`，适配层生产代码无需改动；`tests/spate_dependency_contract.rs` 同步 `Frame::Ack` 新字段与 `fec_mode` 默认值及越界校验断言。
+- 同步新增 `docs/update_logs/v2.16.0.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节；推送 `v2.16.0` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.54 v2.16.1 发布记录（spate-udp 0.4.2026122716 升级）
+
+- 将可选依赖 `spate-udp` 从 `=0.4.2026122706` 升级并精确锁定至 `=0.4.2026122716`（PR #130）随 `v2.16.1` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.16.1`，其余工具链与锁定依赖（Rust `1.101.0`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.15.0`）保持不变。
+- 上游变更与兼容性：与 `v0.4.2026122706` 线协议完全兼容（仍不与 `0.3.x` 互通）；`EndpointConfig` 字段与默认值无变化，`ConnectionStats`（`#[non_exhaustive]`）新增 `spurious_retransmissions: u64`；核心改进包括 RACK-TLP 乱序/抖动容忍与假重传闭环回滚、丢包态 ACK 节流与流控帧合并、客户端已连接 socket 拒绝迟到控制帧误建入站路由、DPLPMTUD 1500B 公网 MTU 阶梯探测（`1437B` / 失败回退 `1417B` → `4096B` → `9181B` 及 `failed_ceiling` 收敛）与 BBRv2 浅队列尾丢治理。适配层生产代码无需修改；单槽 TLS 非法帧单元测试 `src/infrastructure/spate/tls_frame_tests.rs` 的监听端设置 `ack_batch_threshold = 1`（同 §10.50 单槽握手测试做法），避免拒绝非法帧时未 ACK 报文触发客户端 PTO 重传用旧 CID 重占唯一连接槽（生产配置不变）。
+- 同步新增 `docs/update_logs/v2.16.1.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节（保留历史性能基准存档不改写）；推送 `v2.16.1` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.55 DDD 与洋葱架构静态守门与 `domain::routing` 清债
+
+- **架构红线固化**：升级第 8 节明确四层洋葱架构单向依赖铁律（Interface / Infrastructure → Application → Domain）、禁止为性能拍扁分层、相对 `main` 同配置核心性能/尾延迟/RSS 不回退超过 5%、以及存量越层白名单只减不增原则。
+- **静态依赖边界守门测试（`tests/architecture_boundaries.rs`）**：词法/语法级扫描 `src/domain/**/*.rs` 与 `src/infrastructure/**/*.rs` 非测试生产代码（自动跳过注释、字符串/原始字符串、`*_tests.rs`/`tests.rs` 与 `#[cfg(test)]` 项，精确识别单行引用与多行分组导入 `use crate::{...}` 及 `crate::lynn_*` 门面绕过）：
+  - `src/domain/routing/`、`src/domain/handler/`、`src/domain/state/` 强制断言 **0 条** 越层依赖；
+  - 对剩余存量越层文件锁定文件级最大允许违例上限：`src/domain/model/lynn_user.rs`（6）、`src/domain/model/session.rs`（2）、`src/infrastructure/kcp/listener.rs`（2）、`src/infrastructure/kcp/stream.rs`（1）、`src/infrastructure/spate/listener.rs`（1）、`src/infrastructure/tcp/listener.rs`（1）、`src/infrastructure/tcp/reactor.rs`（3）、`src/infrastructure/tcp/session_io.rs`（1）、`src/infrastructure/tcp/stream.rs`（2），共 19 处（较清债前 20 处减少 1 处）；任何新增越层依赖直接导致 `cargo test` 失败，后续清债 PR 应同步收紧白名单上限。
+- **`domain::routing::router` 无损清债**：将 `DurationGuard` / `LocalDurationGuard` 及其对 `infrastructure::metrics` 的调用迁回 `src/application/server/server_common.rs`；`Route::start_handler` 供同步无中间件快路径直接内联配合 `LocalDurationGuard` 使用（0 额外分配、0 虚表、严格内联）；`LynnRouter::with_duration_observer` 通过 8 字节零分配函数指针回调 `DurationObserver = fn(f64)` 由 `LynnServer` 注入 `Route::run_handler`，完整保留中间件排除 before/after、短路跳过及 handler panic/timeout/cancel 精确采样语义（`tests/middleware_metrics.rs` 全绿），实现 `src/domain/routing/` 0 反向依赖。
+

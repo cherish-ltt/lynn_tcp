@@ -64,20 +64,26 @@ fn write_certificates() -> Result<(String, String, String), Box<dyn std::error::
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (ca_path, cert_path, key_path) = write_certificates()?;
     let addr = "127.0.0.1:9177";
+    // Multi-stream TLS 1.3 over Spate (`Mode::TlsMux`, `/3`): method 1 uses default
+    // stream 1, method 2 routes to encrypted stream 2 (up to 16 distinct streams).
+    // Omit `with_stream_route` to keep single-stream `/2` compatibility.
+    let mut spate = SpateConfig::default().with_stream_route(2, 2);
+    spate.endpoint.max_concurrent_streams = 2;
     let config = LynnServerConfigBuilder::new()
         .with_addr(addr)?
-        .with_spate(SpateConfig::default())
+        .with_spate(spate.clone())
         .with_tls(TlsServerConfig::new(cert_path.as_str(), key_path.as_str()))
         .build();
     let server = tokio::spawn(
         LynnServer::new_with_config(config)
             .await
             .add_router(1, echo)
+            .add_router(2, echo)
             .start(),
     );
     let config = LynnClientConfigBuilder::new()
         .with_server_addr(addr)?
-        .with_spate(SpateConfig::default())
+        .with_spate(spate)
         .with_tls(
             TlsClientConfigBuilder::new()
                 .with_ca_cert_path(ca_path.as_str())
@@ -89,17 +95,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !client.is_connected() {
             return Err("Spate+TLS connection failed".into());
         }
-        client
-            .send_data(HandlerResult::new_with_send_to_server(
-                1,
-                "hello Spate TLS".into(),
-            )?)
-            .await?;
-        let response = tokio::time::timeout(Duration::from_secs(5), client.get_receive_data())
-            .await?
-            .ok_or("Spate+TLS disconnected")?;
-        assert_eq!(response.get_all_bytes().as_ref(), b"hello Spate TLS");
-        println!("Spate+TLS echo: hello Spate TLS");
+        for (method, payload) in [
+            (1u16, "hello Spate TLS"),
+            (2u16, "hello Spate TLS stream 2"),
+        ] {
+            client
+                .send_data(HandlerResult::new_with_send_to_server(
+                    method,
+                    payload.into(),
+                )?)
+                .await?;
+            let response = tokio::time::timeout(Duration::from_secs(5), client.get_receive_data())
+                .await?
+                .ok_or("Spate+TLS disconnected")?;
+            assert_eq!(response.get_all_bytes().as_ref(), payload.as_bytes());
+            println!("Spate+TLS echo (method {method}): {payload}");
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

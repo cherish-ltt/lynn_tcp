@@ -6,8 +6,10 @@ use tokio::{
 };
 
 use crate::{
-    application::server::server_tasks::ServerTasks,
-    domain::model::lynn_user::{ClientsStructType, LastActive, LynnUserSignal},
+    application::server::{
+        lynn_user::{ClientsStructType, LastActive, LynnUserSignal},
+        server_tasks::ServerTasks,
+    },
     infrastructure::connection::connection_limiter::ConnectionPermits,
 };
 
@@ -108,14 +110,13 @@ impl Drop for ConnectionSession {
 mod tests {
     use super::*;
     use crate::{
-        application::server::server_common::read_connection,
-        domain::{
-            model::lynn_user::{LynnUser, new_last_active},
-            routing::router::LynnRouter,
-            state::state_registry::StateRegistry,
+        application::server::{
+            lynn_user::{LynnUser, ResponseFrame, new_last_active},
+            server_common::read_connection,
         },
+        domain::{routing::router::LynnRouter, state::state_registry::StateRegistry},
         infrastructure::connection::connection_limiter::ConnectionLimiter,
-        infrastructure::tcp::stream::BoxedWriteHalf,
+        infrastructure::tcp::stream::{TransportReadHalf, TransportWriteHalf},
     };
     use bytes::BytesMut;
     use dashmap::DashMap;
@@ -139,11 +140,9 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(
-                    crate::domain::model::lynn_user::ResponseFrame::unaccounted(
-                        bytes::Bytes::from_static(b"queued"),
-                    )
-                ))
+                .try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                    bytes::Bytes::from_static(b"queued"),
+                )))
                 .is_ok()
         );
         let mut shutdown = std::pin::pin!(queue_shutdown(sender.clone(), &tasks));
@@ -158,11 +157,9 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(
-                    crate::domain::model::lynn_user::ResponseFrame::unaccounted(
-                        bytes::Bytes::from_static(b"accepted"),
-                    )
-                ))
+                .try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                    bytes::Bytes::from_static(b"accepted"),
+                )))
                 .is_ok()
         );
         request.complete();
@@ -216,16 +213,16 @@ mod tests {
 
     #[tokio::test]
     async fn write_error_cleans_up_reader_online_entry_and_quota() {
-        assert_writer_cleanup(Box::new(BrokenWriter), 0).await;
+        assert_writer_cleanup(TransportWriteHalf::boxed(BrokenWriter), 0).await;
     }
 
     #[tokio::test]
     async fn write_timeout_cleans_up_reader_online_entry_and_quota() {
         let (writer, _blocked_peer) = tokio::io::duplex(1);
-        assert_writer_cleanup(Box::new(writer), 1).await;
+        assert_writer_cleanup(TransportWriteHalf::boxed(writer), 1).await;
     }
 
-    async fn assert_writer_cleanup(write_half: BoxedWriteHalf, write_timeout_secs: u64) {
+    async fn assert_writer_cleanup(write_half: TransportWriteHalf, write_timeout_secs: u64) {
         let (_owner, tasks) = ServerTasks::new();
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
@@ -260,7 +257,7 @@ mod tests {
         };
         let (read, mut peer) = tokio::io::duplex(64);
         tokio::spawn(read_connection(
-            Box::new(read),
+            TransportReadHalf::boxed(read),
             Arc::new(Semaphore::new(1)),
             addr,
             clients.clone(),
@@ -297,7 +294,7 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::new(0, 2));
         let old_time = new_last_active();
         let (old_user, writer, closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            TransportWriteHalf::boxed(tokio::io::sink()),
             old_time.clone(),
             0,
             64,
@@ -321,7 +318,7 @@ mod tests {
         };
         let new_permit = limiter.acquire(addr.ip()).await;
         let (new_user, new_writer, _) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            TransportWriteHalf::boxed(tokio::io::sink()),
             new_last_active(),
             0,
             64,
@@ -346,7 +343,7 @@ mod tests {
         let clients = Arc::new(DashMap::new());
         let (transport, _peer) = tokio::io::duplex(1);
         let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
+            TransportWriteHalf::boxed(transport),
             new_last_active(),
             0,
             64,
