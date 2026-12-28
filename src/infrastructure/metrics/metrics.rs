@@ -3,11 +3,11 @@
 //! This module provides Prometheus metrics for monitoring the TCP server.
 //! It includes metrics for connections, messages, network traffic, errors, and system resources.
 
+#[cfg(feature = "metrics")]
+use std::sync::LazyLock;
 #[cfg(feature = "server")]
 use std::{cell::Cell, marker::PhantomData};
 
-#[cfg(feature = "metrics")]
-use lazy_static::lazy_static;
 #[cfg(feature = "server")]
 use prometheus::local::LocalHistogram;
 #[cfg(feature = "metrics")]
@@ -114,82 +114,117 @@ macro_rules! hist {
     };
 }
 
+/// Global metrics instance
 #[cfg(feature = "metrics")]
-lazy_static! {
-    /// Global metrics instance
-    pub static ref METRICS: Metrics = Metrics {
-        connections: ConnectionMetrics {
-            total: counter!("lynn_connections_total", "Total server transport connections accepted, including rejected setup"),
-            active: gauge!("lynn_connections_active", "Current server transport connections, including queued setup"),
-            closed_total: counter!("lynn_connections_closed_total", "Total number of connections closed"),
-            failed_total: counter!("lynn_connections_failed_total", "Accepted server connections closed before session setup completed"),
-        },
-        messages: MessageMetrics {
-            received_total: counter!("lynn_messages_received_total", "Total number of messages received"),
-            sent_total: counter!("lynn_messages_sent_total", "Total number of messages sent"),
-            invalid_total: counter!("lynn_messages_invalid_total", "Total number of invalid messages received"),
-            dropped_total: counter!("lynn_messages_dropped_total", "Total number of dropped messages"),
-            size_bytes: hist!(
-                "lynn_message_size_bytes",
-                "Message size in bytes",
-                vec![0.0, 128.0, 512.0, 2048.0, 10240.0, 102400.0, 1048576.0]
-            ),
-            processing_duration_seconds: hist!(
-                "lynn_message_processing_duration_seconds",
-                "Message processing duration in seconds",
-                vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0, 5.0]
-            ),
-            backpressure_wait_total: counter!(
-                "lynn_backpressure_wait_total",
-                "Total number of backpressure wait events"
-            ),
-            backpressure_timeout_disconnect_total: counter!(
-                "lynn_backpressure_timeout_disconnect_total",
-                "Total number of connections disconnected after a backpressure timeout"
-            ),
-            backpressure_timeout_drop_total: counter!(
-                "lynn_backpressure_timeout_drop_total",
-                "Total number of responses dropped after a global budget timeout"
-            ),
-            response_queue_bytes: hist!(
-                "lynn_response_queue_bytes",
-                "Per-connection response queue bytes watermark",
-                vec![0.0, 65536.0, 262144.0, 1048576.0, 4194304.0, 16777216.0]
-            ),
-            response_queue_len: hist!(
-                "lynn_response_queue_len",
-                "Per-connection response queue frame count watermark",
-                vec![0.0, 16.0, 64.0, 256.0, 1024.0, 4096.0]
-            ),
-            backpressure_wait_seconds: hist!(
-                "lynn_backpressure_wait_seconds",
-                "Backpressure wait duration in seconds",
-                vec![0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 30.0]
-            ),
-            global_response_bytes: hist!(
-                "lynn_global_response_bytes",
-                "Global response byte budget usage",
-                vec![0.0, 1048576.0, 4194304.0, 16777216.0, 67108864.0, 268435456.0]
-            ),
-        },
-        network: NetworkMetrics {
-            bytes_received_total: counter!("lynn_network_bytes_received_total", "Server frame bytes read, excluding transport overhead"),
-            bytes_sent_total: counter!("lynn_network_bytes_sent_total", "Server frame bytes written, excluding transport overhead"),
-            tcp_retransmits_total: counter!("lynn_network_tcp_retransmits_total", "Total TCP retransmits"),
-            tcp_errors_total: counter!("lynn_network_tcp_errors_total", "Total TCP errors"),
-        },
-        system: SystemMetrics {
-            memory_used_bytes: gauge!("lynn_system_memory_used_bytes", "Memory usage in bytes"),
-            active_threads: gauge!("lynn_system_active_threads", "Number of active threads"),
-            queue_size: gauge!("lynn_system_queue_size", "Thread pool queue size"),
-        },
-    };
-}
+pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| Metrics {
+    connections: ConnectionMetrics {
+        total: counter!(
+            "lynn_connections_total",
+            "Total server transport connections accepted, including rejected setup"
+        ),
+        active: gauge!(
+            "lynn_connections_active",
+            "Current server transport connections, including queued setup"
+        ),
+        closed_total: counter!(
+            "lynn_connections_closed_total",
+            "Total number of connections closed"
+        ),
+        failed_total: counter!(
+            "lynn_connections_failed_total",
+            "Accepted server connections closed before session setup completed"
+        ),
+    },
+    messages: MessageMetrics {
+        received_total: counter!(
+            "lynn_messages_received_total",
+            "Total number of messages received"
+        ),
+        sent_total: counter!("lynn_messages_sent_total", "Total number of messages sent"),
+        invalid_total: counter!(
+            "lynn_messages_invalid_total",
+            "Total number of invalid messages received"
+        ),
+        dropped_total: counter!(
+            "lynn_messages_dropped_total",
+            "Total number of dropped messages"
+        ),
+        size_bytes: hist!(
+            "lynn_message_size_bytes",
+            "Message size in bytes",
+            vec![0.0, 128.0, 512.0, 2048.0, 10240.0, 102400.0, 1048576.0]
+        ),
+        processing_duration_seconds: hist!(
+            "lynn_message_processing_duration_seconds",
+            "Message processing duration in seconds",
+            vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0, 5.0]
+        ),
+        backpressure_wait_total: counter!(
+            "lynn_backpressure_wait_total",
+            "Total number of backpressure wait events"
+        ),
+        backpressure_timeout_disconnect_total: counter!(
+            "lynn_backpressure_timeout_disconnect_total",
+            "Total number of connections disconnected after a backpressure timeout"
+        ),
+        backpressure_timeout_drop_total: counter!(
+            "lynn_backpressure_timeout_drop_total",
+            "Total number of responses dropped after a global budget timeout"
+        ),
+        response_queue_bytes: hist!(
+            "lynn_response_queue_bytes",
+            "Per-connection response queue bytes watermark",
+            vec![0.0, 65536.0, 262144.0, 1048576.0, 4194304.0, 16777216.0]
+        ),
+        response_queue_len: hist!(
+            "lynn_response_queue_len",
+            "Per-connection response queue frame count watermark",
+            vec![0.0, 16.0, 64.0, 256.0, 1024.0, 4096.0]
+        ),
+        backpressure_wait_seconds: hist!(
+            "lynn_backpressure_wait_seconds",
+            "Backpressure wait duration in seconds",
+            vec![0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 30.0]
+        ),
+        global_response_bytes: hist!(
+            "lynn_global_response_bytes",
+            "Global response byte budget usage",
+            vec![
+                0.0,
+                1048576.0,
+                4194304.0,
+                16777216.0,
+                67108864.0,
+                268435456.0
+            ]
+        ),
+    },
+    network: NetworkMetrics {
+        bytes_received_total: counter!(
+            "lynn_network_bytes_received_total",
+            "Server frame bytes read, excluding transport overhead"
+        ),
+        bytes_sent_total: counter!(
+            "lynn_network_bytes_sent_total",
+            "Server frame bytes written, excluding transport overhead"
+        ),
+        tcp_retransmits_total: counter!(
+            "lynn_network_tcp_retransmits_total",
+            "Total TCP retransmits"
+        ),
+        tcp_errors_total: counter!("lynn_network_tcp_errors_total", "Total TCP errors"),
+    },
+    system: SystemMetrics {
+        memory_used_bytes: gauge!("lynn_system_memory_used_bytes", "Memory usage in bytes"),
+        active_threads: gauge!("lynn_system_active_threads", "Number of active threads"),
+        queue_size: gauge!("lynn_system_queue_size", "Thread pool queue size"),
+    },
+});
 
 /// Exports metrics in Prometheus text format
 #[cfg(feature = "metrics")]
 pub fn export_metrics() -> String {
-    lazy_static::initialize(&METRICS);
+    LazyLock::force(&METRICS);
     #[cfg(feature = "server")]
     flush_local_message_histograms();
     let encoder = TextEncoder::new();

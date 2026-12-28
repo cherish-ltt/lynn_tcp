@@ -744,7 +744,6 @@ dependencies = [
  "crossbeam-deque",
  "dashmap",
  "kcp-ovo",
- "lazy_static",
  "libc",
  "prometheus",
  "rcgen",

@@ -1,8 +1,9 @@
 mod config;
 #[cfg(feature = "server")]
 pub(crate) mod listener;
+#[cfg(any(feature = "client", feature = "server"))]
 pub(crate) mod stream;
-#[cfg(feature = "spate-tls")]
+#[cfg(all(feature = "spate-tls", any(feature = "client", feature = "server")))]
 pub(crate) mod tls_mux;
 
 pub use config::SpateConfig;
@@ -30,14 +31,18 @@ impl Mode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "client", feature = "server")))]
 const HELLO: &[u8] = b"\0lynn-spate/1";
 
-#[cfg(feature = "spate-tls")]
+#[cfg(all(feature = "spate-tls", any(feature = "client", feature = "server")))]
 pub(crate) const TLS_READY: &[u8] = b"\0lynn-spate-tls/ready";
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "client", feature = "server")))]
 mod tests;
 
-#[cfg(all(test, feature = "spate-tls"))]
+#[cfg(all(
+    test,
+    feature = "spate-tls",
+    any(feature = "client", feature = "server")
+))]
 mod tls_tests;
