@@ -244,3 +244,67 @@ async fn drop_policy_keeps_legacy_drop_without_waiting() {
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn borrow_threshold_drop_unblocks_connection_waiter_end_to_end() {
+    const MIB: usize = 1024 * 1024;
+    // base = 1 MiB, hard = 4 MiB, global = 12 MiB (75% threshold = 9 MiB, >= MAX_FRAME).
+    let config = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")
+        .unwrap()
+        .with_server_system_channel_size(leak(64usize))
+        .with_server_single_process_permit(leak(8usize))
+        .with_backpressure_timeout_secs(leak(4u64))
+        .with_server_single_response_base_bytes(leak(MIB))
+        .with_server_single_response_max_bytes(leak(4 * MIB))
+        .with_server_global_response_bytes(leak(12 * MIB))
+        .with_send_buffer_size(leak(1024usize))
+        .with_server_check_heart_timeout_time(leak(60u64));
+    let server = LynnServer::new_with_config(config.build()).await;
+    let ready = server.startup_handle();
+    let task = tokio::spawn(server.add_router(1, echo).start());
+    let addr: SocketAddr = timeout(Duration::from_secs(3), ready.wait())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Two slow readers B and C fill >= 8 MiB of global quota; A fills its 1 MiB base limit.
+    let mut client_a = TcpStream::connect(addr).await.unwrap();
+    let mut client_b = TcpStream::connect(addr).await.unwrap();
+    let mut client_c = TcpStream::connect(addr).await.unwrap();
+
+    let chunk_1m = vec![b'm'; MIB - 15];
+    let small_128 = vec![b's'; 128];
+
+    // B queues 4 MiB, C queues 4 MiB (global ~ 8 MiB < 9 MiB).
+    for _ in 0..4 {
+        client_b.write_all(&encode(1, &chunk_1m)).await.unwrap();
+        client_c.write_all(&encode(1, &chunk_1m)).await.unwrap();
+    }
+    // A queues 1 MiB (global ~ 9 MiB >= 75%), then queues 128 B which blocks at base_limit.
+    client_a.write_all(&encode(1, &chunk_1m)).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    client_a.write_all(&encode(1, &small_128)).await.unwrap();
+    sleep(Duration::from_millis(150)).await;
+
+    // Drain B so global drops well below 75% (A still hasn't read its 1 MiB frame yet).
+    for _ in 0..4 {
+        let body = read_payload(&mut client_b).await;
+        assert_eq!(body.len(), chunk_1m.len());
+    }
+
+    // Now drain A: both the 1 MiB frame and the 128 B frame must arrive intact (no timeout drop).
+    let first_a = read_payload(&mut client_a).await;
+    assert_eq!(first_a.len(), chunk_1m.len());
+    let second_a = read_payload(&mut client_a).await;
+    assert_eq!(second_a, small_128);
+
+    // Drain C cleanly.
+    for _ in 0..4 {
+        let body = read_payload(&mut client_c).await;
+        assert_eq!(body.len(), chunk_1m.len());
+    }
+
+    task.abort();
+    let _ = task.await;
+}

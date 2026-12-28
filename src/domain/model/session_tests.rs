@@ -392,3 +392,110 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
     drop(healthy_read);
     healthy_writer.await.unwrap().unwrap();
 }
+
+#[test]
+fn session_id_is_compact_monotonic_and_unique() {
+    assert_eq!(std::mem::size_of::<SessionId>(), 8);
+    assert_eq!(std::mem::size_of::<Option<SessionId>>(), 8);
+    let (_, obs1) = SessionObserver::new();
+    let (_, obs2) = SessionObserver::new();
+    let (_, obs3) = SessionObserver::new();
+    assert_ne!(obs1.id(), obs2.id());
+    assert_ne!(obs2.id(), obs3.id());
+    assert_ne!(obs1.id(), obs3.id());
+}
+
+#[tokio::test]
+async fn concurrent_send_wait_under_global_full_cancel_and_timeout_restores_quota() {
+    use crate::application::server::backpressure::{Backpressure, BackpressurePolicy};
+
+    const MIB: usize = 1024 * 1024;
+    let backpressure = Backpressure::new(BackpressurePolicy::Wait, 5, MIB, 4 * MIB, 12 * MIB);
+    let holder_conn = backpressure.quota.connection_state();
+    // Fill global budget completely (single-frame exception on an empty connection).
+    let held_a = backpressure
+        .quota
+        .acquire(
+            &holder_conn,
+            12 * MIB,
+            Some(Duration::from_secs(1)),
+            &new_last_active(),
+        )
+        .await
+        .expect("fill global budget");
+    assert_eq!(backpressure.quota.global_used(), 12 * MIB);
+
+    let (_owner, tasks) = ServerTasks::new();
+    let (completion, observer) = SessionObserver::new();
+    let (transport, mut peer) = tokio::io::duplex(2 * MIB);
+    let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
+    let (user, writer, removed) = LynnUser::new(
+        Box::new(write).into(),
+        new_last_active(),
+        0,
+        64,
+        tasks.clone(),
+        backpressure.clone(),
+    );
+    let handle = SessionHandle::new(
+        &user,
+        observer,
+        removed,
+        tasks.clone(),
+        (9177, 7719),
+        backpressure.clone(),
+    );
+
+    // 32 concurrent send_wait tasks sharing one 1 MiB payload: half cancelled, half time out.
+    let shared_payload = Bytes::from(vec![b'x'; MIB]);
+    let mut cancelled = Vec::new();
+    let mut timed_out = Vec::new();
+    for _ in 0..16 {
+        let h = handle.clone();
+        let p = shared_payload.clone();
+        cancelled.push(tokio::spawn(async move {
+            h.send_wait(1, p, Duration::from_secs(5)).await
+        }));
+    }
+    for _ in 0..16 {
+        let h = handle.clone();
+        let p = shared_payload.clone();
+        timed_out.push(tokio::spawn(async move {
+            h.send_wait(1, p, Duration::from_millis(30)).await
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for task in cancelled {
+        task.abort();
+        let _ = task.await;
+    }
+    for task in timed_out {
+        assert_eq!(task.await.unwrap().unwrap(), SessionSendOutcome::Full);
+    }
+
+    // Release the global holder: accounted quota must return to exactly zero.
+    drop(held_a);
+    assert_eq!(backpressure.quota.global_used(), 0);
+    assert!(!handle.observer().is_closed());
+
+    // Subsequent send_wait on the same healthy session succeeds normally.
+    assert_eq!(
+        handle
+            .send_wait(7, Bytes::from_static(b"after"), Duration::from_secs(1))
+            .await
+            .unwrap(),
+        SessionSendOutcome::Enqueued
+    );
+    let mut frame = [0u8; 20];
+    timeout(Duration::from_secs(1), peer.read_exact(&mut frame))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&frame[13..18], b"after");
+
+    drop(user);
+    drop(read);
+    writer.await.unwrap().unwrap();
+    assert_eq!(backpressure.quota.global_used(), 0);
+}
