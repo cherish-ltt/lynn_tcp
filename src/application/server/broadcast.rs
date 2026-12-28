@@ -59,7 +59,7 @@ impl BroadcastHandle {
     fn prepare_broadcast(
         &self,
         mut result: HandlerResult,
-    ) -> Result<(Vec<super::backpressure::ResponseTarget>, Bytes)> {
+    ) -> Result<(Vec<super::backpressure::ResponseTarget>, HandlerResult)> {
         if !self.started.load(Ordering::Acquire) {
             return Err(LynnError::server("broadcast server has not started"));
         }
@@ -68,14 +68,8 @@ impl BroadcastHandle {
             .upgrade()
             .ok_or_else(|| LynnError::server("broadcast server is closed"))?;
         let targets: Vec<_> = clients.iter().map(|user| user.response_target()).collect();
-        if targets.is_empty() {
-            return Ok((targets, Bytes::new()));
-        }
         result.set_marks(self.header, self.tail);
-        let frame = result
-            .get_response_bytes()
-            .expect("send result has a frame");
-        Ok((targets, frame))
+        Ok((targets, result))
     }
 
     /// Snapshots current connections and attempts one non-waiting enqueue per target.
@@ -93,13 +87,24 @@ impl BroadcastHandle {
             .tasks
             .try_admit()
             .ok_or_else(|| LynnError::server("broadcast server is draining or closed"))?;
-        let (targets, frame) = self.prepare_broadcast(result)?;
+        let (targets, result) = self.prepare_broadcast(result)?;
         if targets.is_empty() {
             return Ok(BroadcastReport::default());
         }
+        let encoded_len = result.encoded_len().expect("send result has a frame");
+        let mut encoded: Option<Bytes> = None;
         let mut report = BroadcastReport::default();
         for target in targets {
-            match target.try_enqueue(frame.clone()) {
+            let outcome = target.try_enqueue_with(encoded_len, || {
+                encoded
+                    .get_or_insert_with(|| {
+                        result
+                            .get_response_bytes()
+                            .expect("send result has a frame")
+                    })
+                    .clone()
+            });
+            match outcome {
                 Ok(()) => report.enqueued += 1,
                 Err(TryEnqueueError::Full) => report.full += 1,
                 Err(TryEnqueueError::Closed) => report.closed += 1,
@@ -128,16 +133,31 @@ impl BroadcastHandle {
             .tasks
             .admit_wait()
             .ok_or_else(|| LynnError::server("broadcast server is draining or closed"))?;
-        let (targets, frame) = self.prepare_broadcast(result)?;
+        let (targets, result) = self.prepare_broadcast(result)?;
         if targets.is_empty() {
             return Ok(BroadcastReport::default());
         }
+        let encoded_len = result.encoded_len().expect("send result has a frame");
+        let mut encoded: Option<Bytes> = None;
         let mut report = BroadcastReport::default();
         for target in targets {
-            match target
-                .enqueue_wait(frame.clone(), Some(timeout), TimeoutAction::Drop)
-                .await
-            {
+            let outcome = target
+                .enqueue_wait_with(
+                    encoded_len,
+                    || {
+                        encoded
+                            .get_or_insert_with(|| {
+                                result
+                                    .get_response_bytes()
+                                    .expect("send result has a frame")
+                            })
+                            .clone()
+                    },
+                    Some(timeout),
+                    TimeoutAction::Drop,
+                )
+                .await;
+            match outcome {
                 EnqueueOutcome::Enqueued => report.enqueued += 1,
                 EnqueueOutcome::Closed => report.closed += 1,
                 EnqueueOutcome::Dropped
