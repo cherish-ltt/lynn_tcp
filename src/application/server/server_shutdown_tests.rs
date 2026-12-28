@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
-    application::server::{connection_session::ConnectionSession, server_common::read_connection},
-    domain::model::{
+    application::server::{
+        connection_session::ConnectionSession,
         lynn_user::{LynnUser, new_last_active},
-        session::{SessionHandle, SessionObserver},
+        server_common::read_connection,
+        session_port::new_session_handle,
     },
+    domain::model::session::SessionObserver,
     infrastructure::connection::connection_limiter::ConnectionPermits,
     infrastructure::tcp::session_io::SessionIo,
 };
@@ -102,7 +104,8 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
                 },
                 completion.clone(),
                 tasks.connection(),
-            )),
+            ))
+            .into(),
             identity.clone(),
             0,
             64,
@@ -110,7 +113,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             crate::application::server::backpressure::test_backpressure(),
         );
         let response_tx = user.response_sender();
-        let handle = SessionHandle::new(
+        let handle = new_session_handle(
             &user,
             observer.clone(),
             closed.clone(),
@@ -149,7 +152,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
         };
         let (read, _peer) = tokio::io::duplex(64);
         tasks.spawn(read_connection(
-            Box::new(SessionIo::new(read, completion, tasks.connection())),
+            Box::new(SessionIo::new(read, completion, tasks.connection())).into(),
             Arc::new(Semaphore::new(1)),
             address,
             server.clients.0.clone(),
