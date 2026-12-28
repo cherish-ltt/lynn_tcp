@@ -3,8 +3,13 @@
 //! This module provides Prometheus metrics for monitoring the TCP server.
 //! It includes metrics for connections, messages, network traffic, errors, and system resources.
 
+#[cfg(feature = "server")]
+use std::{cell::Cell, marker::PhantomData};
+
 #[cfg(feature = "metrics")]
 use lazy_static::lazy_static;
+#[cfg(feature = "server")]
+use prometheus::local::LocalHistogram;
 #[cfg(feature = "metrics")]
 use prometheus::{
     Counter, Gauge, Histogram, HistogramOpts, TextEncoder, histogram_opts, register_counter,
@@ -191,6 +196,105 @@ pub fn export_metrics() -> String {
         Ok(text) => text,
         Err(e) => format!("# Error encoding metrics: {}", e),
     }
+}
+
+#[cfg(feature = "server")]
+struct LocalMessageHistograms {
+    size_bytes: LocalHistogram,
+    processing_duration_seconds: LocalHistogram,
+    global_response_bytes: LocalHistogram,
+    response_queue_bytes: LocalHistogram,
+    response_queue_len: LocalHistogram,
+    low_watermark_counter: Cell<u64>,
+}
+
+#[cfg(feature = "server")]
+thread_local! {
+    static LOCAL_MESSAGE_HISTOGRAMS: LocalMessageHistograms = LocalMessageHistograms {
+        size_bytes: METRICS.messages.size_bytes.local(),
+        processing_duration_seconds: METRICS.messages.processing_duration_seconds.local(),
+        global_response_bytes: METRICS.messages.global_response_bytes.local(),
+        response_queue_bytes: METRICS.messages.response_queue_bytes.local(),
+        response_queue_len: METRICS.messages.response_queue_len.local(),
+        low_watermark_counter: Cell::new(0),
+    };
+}
+
+/// `!Send` RAII guard that flushes thread-local message histograms on drop.
+///
+/// Each `LocalHistogram` field is stored independently without an outer
+/// `RefCell`, so re-entrant handler calls (such as `SessionHandle::try_send` or
+/// `BroadcastHandle::broadcast`) cannot trigger `BorrowMutError`. Being `!Send`
+/// ensures this guard never crosses an `.await` point in a `Send` task.
+#[cfg(feature = "server")]
+pub(crate) struct BatchMetricsGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+#[cfg(feature = "server")]
+impl BatchMetricsGuard {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl Drop for BatchMetricsGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        flush_local_message_histograms();
+    }
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_message_size_local(bytes: f64) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| h.size_bytes.observe(bytes));
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_processing_duration_local(secs: f64) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| h.processing_duration_seconds.observe(secs));
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_response_watermarks_local(
+    global_bytes: f64,
+    queue_bytes: f64,
+    queue_len: f64,
+) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        h.global_response_bytes.observe(global_bytes);
+        h.response_queue_bytes.observe(queue_bytes);
+        h.response_queue_len.observe(queue_len);
+    });
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn should_sample_low_watermark() -> bool {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        let count = h.low_watermark_counter.get();
+        h.low_watermark_counter.set(count.wrapping_add(1));
+        count.is_multiple_of(64)
+    })
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn flush_local_message_histograms() {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        h.size_bytes.flush();
+        h.processing_duration_seconds.flush();
+        h.global_response_bytes.flush();
+        h.response_queue_bytes.flush();
+        h.response_queue_len.flush();
+    });
 }
 
 /// Helper trait for timing operations

@@ -65,11 +65,16 @@ async fn split_coalesced_and_invalid_tls_frames_use_the_server_parser() {
     let certs = Certificates::new();
     let (client, _) = tls_configs(&certs);
     let calls = Arc::new(AtomicUsize::new(0));
+    let mut server_spate = super::test_config();
+    // Acknowledge each inbound packet immediately so dropping the connection on
+    // an invalid frame does not leave the rejected frame unacked and trigger a
+    // client PTO retransmit that reopens the server's sole connection slot.
+    server_spate.endpoint.ack_batch_threshold = 1;
     let server = LynnServer::new_with_config(
         LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")
             .unwrap()
-            .with_spate(super::test_config())
+            .with_spate(server_spate)
             .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
             .with_server_max_connections(Some(&1))
             .with_max_connections_per_ip(&1)

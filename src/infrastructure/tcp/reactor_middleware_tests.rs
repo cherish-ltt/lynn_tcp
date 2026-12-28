@@ -1,17 +1,14 @@
 use super::*;
-use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
-    domain::{
-        handler::{
-            handler_system::{ClientsContext, HandlerContext},
-            middleware::MiddlewareChain,
-            request_context::RequestContext,
-        },
-        model::{
-            handler_result::HandlerResult,
-            input_buf_vo::InputBufVO,
-            lynn_user::{LynnUser, new_last_active},
-        },
+use crate::domain::{
+    handler::{
+        handler_system::{ClientsContext, HandlerContext},
+        middleware::MiddlewareChain,
+        request_context::RequestContext,
+    },
+    model::{
+        handler_result::HandlerResult,
+        input_buf_vo::InputBufVO,
+        lynn_user::{LynnUser, new_last_active},
     },
 };
 use bytes::Bytes;
@@ -36,9 +33,16 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         manager.tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
+    let mut queued_bytes = 0usize;
     timeout(Duration::from_secs(3), async {
-        for _ in 0..=DEFAULT_SYSTEM_CHANNEL_SIZE {
-            user.send_response(&Bytes::from_static(b"xx")).await;
+        // Fill the response channel until `try_enqueue` reports Full after the
+        // writer has parked on the 1-byte duplex pipe, regardless of coalescing.
+        user.send_response(&Bytes::from_static(b"xx")).await;
+        queued_bytes += 2;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let target = user.response_target();
+        while target.try_enqueue(Bytes::from_static(b"xx")).is_ok() {
+            queued_bytes += 2;
         }
     })
     .await
@@ -106,7 +110,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     if cancel_owner {
         drop(owner);
     } else {
-        let mut queued = vec![0; 2 * (DEFAULT_SYSTEM_CHANNEL_SIZE + 1)];
+        let mut queued = vec![0; queued_bytes];
         timeout(Duration::from_secs(3), peer.read_exact(&mut queued))
             .await
             .unwrap()

@@ -1,9 +1,20 @@
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(any(feature = "server", feature = "client"))]
+use std::{future::Future, pin::Pin, task::Poll};
+
+#[cfg(any(feature = "server", feature = "client"))]
+use bytes::BufMut;
+use bytes::{Buf, Bytes, BytesMut};
+#[cfg(any(feature = "server", feature = "client"))]
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::const_config::DEFAULT_MAX_RECEIVE_BYTES_SIZE;
 use crate::domain::model::message_validation::{MAX_MESSAGE_SIZE, validate_message_length};
 use crate::{LynnError, Result};
+
+const INITIAL_READ_WINDOW: usize = 4096;
+#[cfg(any(feature = "server", feature = "client"))]
+const STACK_PROBE_SIZE: usize = 2048;
+const INSTANT_SHRINK_MIN_CAPACITY: usize = 64 * 1024;
 
 /// A bounded receive buffer shared by the client and server.
 pub(crate) struct BigBufReader {
@@ -11,6 +22,7 @@ pub(crate) struct BigBufReader {
     message_header_mark: u16,
     message_tail_mark: u16,
     read_chunk_size: usize,
+    read_window: usize,
     max_buffer_size: usize,
     failed: bool,
 }
@@ -34,10 +46,11 @@ impl BigBufReader {
             .saturating_add(10)
             .saturating_add(read_chunk_size);
         Self {
-            data: BytesMut::with_capacity(read_chunk_size),
+            data: BytesMut::new(),
             message_header_mark,
             message_tail_mark,
             read_chunk_size,
+            read_window: read_chunk_size.min(INITIAL_READ_WINDOW),
             max_buffer_size,
             failed: false,
         }
@@ -46,6 +59,7 @@ impl BigBufReader {
     fn reject(&mut self, error: LynnError) -> LynnError {
         self.failed = true;
         self.data = BytesMut::new();
+        self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
         error
     }
 
@@ -70,11 +84,67 @@ impl BigBufReader {
             ));
         }
         let read_cap = remaining.min(self.read_chunk_size);
-        if self.data.capacity() - self.data.len() < 2048.min(read_cap) {
-            self.data.reserve(read_cap);
+        if read_cap == 0 {
+            return Ok(0);
         }
-        let mut limited = (&mut self.data).limit(read_cap);
-        reader.read_buf(&mut limited).await
+
+        std::future::poll_fn(|cx| {
+            // Keep idle / freshly shrunk connections at 0 heap bytes by probing
+            // with a stack buffer local to this synchronous poll closure (never
+            // held across `.await`, and never passing a 0-length `ReadBuf`).
+            if self.data.is_empty() && self.data.capacity() == 0 {
+                let mut stack = [0u8; STACK_PROBE_SIZE];
+                let stack_cap = read_cap.min(stack.len());
+                let mut read_buf = ReadBuf::new(&mut stack[..stack_cap]);
+                return match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Ok(0));
+                        }
+                        if n == stack_cap && stack_cap < read_cap {
+                            self.read_window = self.read_chunk_size;
+                        }
+                        let alloc_cap = self.read_window.min(read_cap).max(n);
+                        let mut buf = BytesMut::with_capacity(alloc_cap);
+                        buf.extend_from_slice(&stack[..n]);
+                        self.data = buf;
+                        Poll::Ready(Ok(n))
+                    },
+                };
+            }
+
+            let idle_shrink_candidate =
+                self.data.is_empty() && self.data.capacity() > INITIAL_READ_WINDOW;
+            let target_window = read_cap.min(self.read_window);
+            if !idle_shrink_candidate
+                && self.data.capacity() - self.data.len() < STACK_PROBE_SIZE.min(target_window)
+            {
+                self.data.reserve(target_window);
+            }
+
+            let mut limited = (&mut self.data).limit(read_cap);
+            let mut fut = std::pin::pin!(reader.read_buf(&mut limited));
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    if self.data.is_empty() && self.data.capacity() > INITIAL_READ_WINDOW {
+                        self.data = BytesMut::new();
+                        self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
+                    }
+                    Poll::Pending
+                },
+                Poll::Ready(Ok(n)) => {
+                    if n >= target_window && self.read_window < self.read_chunk_size {
+                        self.read_window = self.read_chunk_size;
+                    }
+                    Poll::Ready(Ok(n))
+                },
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            }
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -95,12 +165,16 @@ impl BigBufReader {
             return Err(LynnError::protocol("receive parser is closed"));
         }
         if self.data.len() < 2 {
+            if !self.data.is_empty() {
+                self.read_window = self.read_chunk_size;
+            }
             return Ok(None);
         }
         if u16::from_le_bytes([self.data[0], self.data[1]]) != self.message_header_mark {
             return Err(self.reject(LynnError::protocol("invalid frame header")));
         }
         if self.data.len() < 10 {
+            self.read_window = self.read_chunk_size;
             return Ok(None);
         }
         let length = u64::from_le_bytes(self.data[2..10].try_into().unwrap());
@@ -112,6 +186,7 @@ impl BigBufReader {
         }
         let frame_len = 10 + length;
         if self.data.len() < frame_len {
+            self.read_window = self.read_chunk_size;
             return Ok(None);
         }
         if u16::from_le_bytes([self.data[frame_len - 2], self.data[frame_len - 1]])
@@ -120,12 +195,13 @@ impl BigBufReader {
             return Err(self.reject(LynnError::protocol("invalid frame trailer")));
         }
         let payload_len = frame_len - 12;
-        let payload = if self.data.capacity() > 64 * 1024 && payload_len < 4096 {
+        let instant_shrink_limit = self
+            .read_chunk_size
+            .saturating_mul(2)
+            .max(INSTANT_SHRINK_MIN_CAPACITY);
+        let payload = if self.data.capacity() > INSTANT_SHRINK_MIN_CAPACITY && payload_len < 4096 {
             let small = Bytes::copy_from_slice(&self.data[10..frame_len - 2]);
             self.data.advance(frame_len);
-            if self.data.is_empty() {
-                self.data = BytesMut::with_capacity(self.read_chunk_size);
-            }
             small
         } else {
             self.data.advance(10);
@@ -133,6 +209,12 @@ impl BigBufReader {
             self.data.advance(2);
             payload
         };
+        if self.data.is_empty()
+            && (self.data.capacity() > instant_shrink_limit || frame_len > instant_shrink_limit)
+        {
+            self.data = BytesMut::new();
+            self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
+        }
         Ok(Some(payload))
     }
 }
@@ -317,5 +399,179 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fresh.data.capacity(), 0);
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<Poll<std::io::Result<Vec<u8>>>>,
+        min_read_buf_len: usize,
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    impl ScriptedReader {
+        fn new(steps: Vec<Poll<std::io::Result<Vec<u8>>>>) -> Self {
+            Self {
+                steps: steps.into(),
+                min_read_buf_len: usize::MAX,
+            }
+        }
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    impl AsyncRead for ScriptedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.min_read_buf_len = self.min_read_buf_len.min(buf.remaining());
+            assert!(
+                buf.remaining() > 0,
+                "poll_read must never receive a 0-length ReadBuf"
+            );
+            match self.steps.pop_front() {
+                Some(Poll::Pending) => Poll::Pending,
+                Some(Poll::Ready(Ok(chunk))) => {
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        self.steps
+                            .push_front(Poll::Ready(Ok(chunk[take..].to_vec())));
+                    }
+                    Poll::Ready(Ok(()))
+                },
+                Some(Poll::Ready(Err(err))) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn idle_reader_waits_with_zero_heap_and_non_empty_probe_buf() {
+        let heartbeat = frame(2, 0, b"").to_vec();
+        let mut reader = BigBufReader::new(HEADER, TAIL);
+        assert_eq!(reader.data.capacity(), 0);
+
+        let mut source =
+            ScriptedReader::new(vec![Poll::Pending, Poll::Ready(Ok(heartbeat.clone()))]);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut read_fut = std::pin::pin!(reader.read_from(&mut source));
+            assert!(read_fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(reader.data.capacity(), 0);
+        assert!(source.min_read_buf_len > 0);
+
+        {
+            let mut read_fut = std::pin::pin!(reader.read_from(&mut source));
+            let n = match read_fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(n)) => n,
+                other => panic!("expected Ready(Ok), got {other:?}"),
+            };
+            assert_eq!(n, heartbeat.len());
+        }
+        assert!(reader.data.capacity() > 0 && reader.data.capacity() <= INITIAL_READ_WINDOW);
+        let parsed = reader.next_frame().unwrap().unwrap();
+        assert_eq!(parsed.as_ref(), b"\x02\x00\x00");
+        assert!(reader.data.is_empty());
+        assert!(reader.data.capacity() <= INITIAL_READ_WINDOW);
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[tokio::test]
+    async fn large_256k_frame_releases_backing_buffer_immediately_on_drain() {
+        let large = frame(1, 7, &vec![b'L'; 256 * 1024]);
+        let mut reader = BigBufReader::new(HEADER, TAIL);
+        let mut source = large.as_ref();
+        let mut parsed = None;
+        while parsed.is_none() {
+            let n = reader.read_from(&mut source).await.unwrap();
+            assert!(n > 0);
+            parsed = reader.next_frame().unwrap();
+        }
+        assert_eq!(parsed.unwrap().len(), 256 * 1024 + 3);
+        assert!(reader.data.is_empty());
+        assert_eq!(
+            reader.data.capacity(),
+            0,
+            "256 KiB frame must release its large backing buffer immediately on drain"
+        );
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn burst_32k_reuses_when_ready_and_shrinks_on_pending() {
+        let small = frame(1, 1, b"ok").to_vec();
+        let mut reader = BigBufReader::new(HEADER, TAIL);
+        // Simulate a burst that grew the buffer to 32 KiB and then drained empty.
+        reader.data = BytesMut::with_capacity(32 * 1024);
+        assert_eq!(reader.data.capacity(), 32 * 1024);
+
+        let mut source = ScriptedReader::new(vec![
+            Poll::Ready(Ok(small.clone())),
+            Poll::Pending,
+            Poll::Ready(Ok(small.clone())),
+        ]);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        // Ready immediately: reuses the existing 32 KiB buffer in-place with 0 reallocs.
+        {
+            let mut read_fut = std::pin::pin!(reader.read_from(&mut source));
+            assert!(
+                matches!(read_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(n)) if n == small.len())
+            );
+        }
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().as_ref(),
+            b"\x01\x01\x00ok"
+        );
+        assert!(reader.data.is_empty());
+        assert!(reader.data.capacity() > INITIAL_READ_WINDOW);
+
+        // Kernel buffer bottoms out (`Poll::Pending`): resets the empty >4 KiB buffer to 0 B.
+        {
+            let mut read_fut = std::pin::pin!(reader.read_from(&mut source));
+            assert!(read_fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(reader.data.capacity(), 0);
+
+        // Next wake still reads cleanly via the stack probe.
+        {
+            let mut read_fut = std::pin::pin!(reader.read_from(&mut source));
+            assert!(
+                matches!(read_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(n)) if n == small.len())
+            );
+        }
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().as_ref(),
+            b"\x01\x01\x00ok"
+        );
+        assert!(reader.data.capacity() <= INITIAL_READ_WINDOW);
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[tokio::test]
+    async fn medium_frame_promotes_read_window_to_chunk_size() {
+        let mut reader = BigBufReader::new(HEADER, TAIL);
+        assert_eq!(reader.read_window, INITIAL_READ_WINDOW);
+
+        // Small frame keeps the initial 4 KiB window.
+        let small = frame(1, 1, b"small");
+        let mut small_src = small.as_ref();
+        reader.read_from(&mut small_src).await.unwrap();
+        assert_eq!(reader.read_window, INITIAL_READ_WINDOW);
+        assert!(reader.next_frame().unwrap().is_some());
+
+        // Medium 8 KiB frame fills the probe / leaves partial bytes and promotes to read_chunk_size.
+        let medium = frame(1, 2, &vec![b'm'; 8 * 1024]);
+        let mut med_src = medium.as_ref();
+        let mut got = None;
+        while got.is_none() {
+            reader.read_from(&mut med_src).await.unwrap();
+            got = reader.next_frame().unwrap();
+        }
+        assert_eq!(got.unwrap().len(), 8 * 1024 + 3);
+        assert_eq!(reader.read_window, DEFAULT_MAX_RECEIVE_BYTES_SIZE);
     }
 }
