@@ -2,7 +2,7 @@
 
 ## 概述
 
-本页列出 `lynn_tcp` 的 Cargo feature、服务端与客户端 Builder 配置项及运行时配置边界。默认启用 `server` 与 `client`（`server` 会自动启用 `metrics`），其余能力默认关闭。
+`lynn_tcp` v2.16.1 的所有 feature 组合均要求 Rust 1.101.0 或更高版本。默认启用 `server` 与 `client`（`server` 会自动启用 `metrics`），其余能力默认关闭。
 
 ## 配置与用法
 
@@ -13,10 +13,10 @@
 | `server` | TCP 服务器，支持多路由异步 Handler、心跳、连接管理 | ✅ |
 | `client` | TCP 客户端，支持消息收发与断线自动重连 | ✅ |
 | `metrics` | Prometheus 集成（24 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
-| `kcp` | 基于 kcp-ovo 0.14.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
+| `kcp` | 基于 kcp-ovo 0.15.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
-| `spate` | 基于 spate-udp 0.3.2026122406 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
-| `spate-tls` | Spate UDP 上运行 TLS 1.3；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |
+| `spate` | 基于 spate-udp 0.4.2026122716 的可选明文 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
+| `spate-tls` | Spate UDP 上运行 TLS 1.3（单流 `/2` 或 `2..=16` 多流 `/3`）；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 
@@ -52,8 +52,8 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_connection_rate_limit()` | 连接速率限制（每秒，0=禁用） | `100` |
 | `with_read_timeout_secs()` | 读取空闲超时（秒，0=禁用） | `0` |
 | `with_write_timeout_secs()` | 单次响应写入及关闭超时（秒，0=禁用） | `0` |
-| `with_recv_buffer_size()` | 接收缓冲区（字节） | `8192` |
-| `with_send_buffer_size()` | 发送缓冲区（字节） | `8192` |
+| `with_recv_buffer_size()` | 接收缓冲区（字节，0=交由系统内核自动调优 `SO_RCVBUF`） | `0` |
+| `with_send_buffer_size()` | 发送缓冲区（字节，0=交由系统内核自动调优 `SO_SNDBUF`） | `0` |
 | `with_max_receive_bytes_size()` | 单次读取缓冲大小（字节，同时作为接收缓冲上限的增量）；零值由 `start()` 以配置错误拒绝 | `16384` |
 | `with_server_system_channel_size()` | 每连接响应写通道容量；零值由 `start()` 以配置错误拒绝 | `64` |
 | `with_backpressure_policy()` | 背压策略：`BackpressurePolicy::Wait`（等待容量并在超时后处理）或 `BackpressurePolicy::Drop`（旧行为：满即丢） | `Wait` |

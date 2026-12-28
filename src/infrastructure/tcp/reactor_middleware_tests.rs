@@ -1,17 +1,14 @@
 use super::*;
-use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
-    domain::{
-        handler::{
-            handler_system::{ClientsContext, HandlerContext},
-            middleware::MiddlewareChain,
-            request_context::RequestContext,
-        },
-        model::{
-            handler_result::HandlerResult,
-            input_buf_vo::InputBufVO,
-            lynn_user::{LynnUser, new_last_active},
-        },
+use crate::domain::{
+    handler::{
+        handler_system::{ClientsContext, HandlerContext},
+        middleware::MiddlewareChain,
+        request_context::RequestContext,
+    },
+    model::{
+        handler_result::HandlerResult,
+        input_buf_vo::InputBufVO,
+        lynn_user::{LynnUser, new_last_active},
     },
 };
 use bytes::Bytes;
@@ -29,16 +26,23 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let (transport, mut peer) = tokio::io::duplex(1);
     let (user, writer, _) = LynnUser::new(
-        Box::new(transport),
+        Box::new(transport).into(),
         new_last_active(),
         0,
         64,
         manager.tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
+    let mut queued_bytes = 0usize;
     timeout(Duration::from_secs(3), async {
-        for _ in 0..=DEFAULT_SYSTEM_CHANNEL_SIZE {
-            user.send_response(&Bytes::from_static(b"xx")).await;
+        // Fill the response channel until `try_enqueue` reports Full after the
+        // writer has parked on the 1-byte duplex pipe, regardless of coalescing.
+        user.send_response(&Bytes::from_static(b"xx")).await;
+        queued_bytes += 2;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let target = user.response_target();
+        while target.try_enqueue(Bytes::from_static(b"xx")).is_ok() {
+            queued_bytes += 2;
         }
     })
     .await
@@ -106,7 +110,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     if cancel_owner {
         drop(owner);
     } else {
-        let mut queued = vec![0; 2 * (DEFAULT_SYSTEM_CHANNEL_SIZE + 1)];
+        let mut queued = vec![0; queued_bytes];
         timeout(Duration::from_secs(3), peer.read_exact(&mut queued))
             .await
             .unwrap()
@@ -147,7 +151,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let clients = Arc::new(DashMap::new());
     let (old_completion, old_observer) = SessionObserver::new();
     let (old_user, old_writer, old_removed) = LynnUser::new(
-        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::sink()).into(),
         new_last_active(),
         0,
         64,
@@ -201,7 +205,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
     let (new_user, new_writer, new_removed) = LynnUser::new(
-        Box::new(transport),
+        Box::new(transport).into(),
         new_last_active(),
         0,
         64,

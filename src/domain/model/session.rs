@@ -1,16 +1,14 @@
 use std::{
-    fmt,
-    hash::{Hash, Hasher},
-    sync::Arc,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
-use tokio::sync::{
-    mpsc::{WeakSender, error::TrySendError},
-    watch,
-};
-
-use std::time::Duration;
+use tokio::sync::{mpsc::WeakSender, watch};
 
 use crate::{
     Result,
@@ -29,32 +27,18 @@ use super::{
     lynn_user::{LastActive, LynnUser},
 };
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Opaque connection identity, distinct even across server instances.
 ///
 /// Equality is meaningful within this process; this is not an authenticated user ID.
-#[derive(Clone)]
-pub struct SessionId(Arc<()>);
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct SessionId(NonZeroU64);
 
-impl PartialEq for SessionId {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for SessionId {}
-
-impl Hash for SessionId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
-impl fmt::Debug for SessionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("SessionId")
-            .field(&Arc::as_ptr(&self.0))
-            .finish()
+impl SessionId {
+    fn next() -> Self {
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(id).expect("session id counter exhausted"))
     }
 }
 
@@ -75,7 +59,7 @@ impl SessionObserver {
         (
             completion,
             Self {
-                id: SessionId(Arc::new(())),
+                id: SessionId::next(),
                 closed,
                 #[cfg(feature = "kcp")]
                 driver: None,
@@ -204,12 +188,13 @@ impl SessionHandle {
         Ok((result, closed))
     }
 
-    fn build_target(&self, mut result: HandlerResult) -> Option<(Bytes, ResponseTarget)> {
+    fn build_target(
+        &self,
+        mut result: HandlerResult,
+    ) -> Option<(HandlerResult, usize, ResponseTarget)> {
         let sender = self.0.sender.upgrade()?;
         result.set_marks(self.0.marks.0, self.0.marks.1);
-        let frame = result
-            .get_response_bytes()
-            .expect("send result has a frame");
+        let encoded_len = result.encoded_len().expect("send result has a frame");
         let target = ResponseTarget {
             sender,
             conn: self.0.conn.clone(),
@@ -218,7 +203,7 @@ impl SessionHandle {
             last_active: self.0.last_active.clone(),
             tasks: self.0.tasks.clone(),
         };
-        Some((frame, target))
+        Some((result, encoded_len, target))
     }
 
     /// Attempts one bounded enqueue without waiting for capacity.
@@ -234,8 +219,12 @@ impl SessionHandle {
         let admission = self.0.tasks.try_admit();
         let outcome = if admission.is_none() || is_closed {
             SessionSendOutcome::Closed
-        } else if let Some((frame, target)) = self.build_target(result) {
-            match target.try_enqueue(frame) {
+        } else if let Some((result, encoded_len, target)) = self.build_target(result) {
+            match target.try_enqueue_with(encoded_len, || {
+                result
+                    .get_response_bytes()
+                    .expect("send result has a frame")
+            }) {
                 Ok(()) => SessionSendOutcome::Enqueued,
                 Err(TryEnqueueError::Full) => SessionSendOutcome::Full,
                 Err(TryEnqueueError::Closed) => SessionSendOutcome::Closed,
@@ -252,6 +241,8 @@ impl SessionHandle {
 
     /// Waits up to `timeout` for bounded queue and byte capacity.
     ///
+    /// Reserves byte quota and a channel slot before encoding the frame so
+    /// concurrent backpressured waiters do not retain extra encoded heap copies.
     /// Returns `Enqueued` once accepted, `Full` when the wait times out or the
     /// global budget rejects the response, and `Closed` when the session is
     /// draining or closed. A timeout does not disconnect the session.
@@ -266,10 +257,19 @@ impl SessionHandle {
         let mut attempted = false;
         let outcome = if admission.is_none() || is_closed {
             SessionSendOutcome::Closed
-        } else if let Some((frame, target)) = self.build_target(result) {
+        } else if let Some((result, encoded_len, target)) = self.build_target(result) {
             attempted = true;
             match target
-                .enqueue_wait(frame, Some(timeout), TimeoutAction::Drop)
+                .enqueue_wait_with(
+                    encoded_len,
+                    || {
+                        result
+                            .get_response_bytes()
+                            .expect("send result has a frame")
+                    },
+                    Some(timeout),
+                    TimeoutAction::Drop,
+                )
                 .await
             {
                 EnqueueOutcome::Enqueued => SessionSendOutcome::Enqueued,
