@@ -785,7 +785,7 @@ mod transport_half_tests {
         assert!(observer.is_closed());
     }
 
-    #[cfg(feature = "spate")]
+    #[cfg(all(feature = "client", feature = "spate"))]
     #[tokio::test]
     async fn spate_single_stream_splits_without_bilock_and_preserves_observer_and_metrics() {
         use crate::infrastructure::spate::{Mode, SpateConfig, stream::SpateStream};
