@@ -136,6 +136,19 @@ async fn send_response(
 
 const ENCODE_BUF_BYPASS_THRESHOLD: usize = 4096;
 const ENCODE_BUF_ALLOC_CAPACITY: usize = 8192;
+const ACTIVITY_REFRESH_INTERVAL_MS: u64 = 1_000;
+
+#[inline]
+fn maybe_refresh_business_activity(
+    last_communicate_time: &LastActive,
+    last_activity_refresh_ms: &mut u64,
+) {
+    let now = now_millis();
+    if now.saturating_sub(*last_activity_refresh_ms) >= ACTIVITY_REFRESH_INTERVAL_MS {
+        last_communicate_time.store(now, Ordering::Relaxed);
+        *last_activity_refresh_ms = now;
+    }
+}
 
 fn encode_into_response(
     mut result: HandlerResult,
@@ -168,6 +181,9 @@ fn encode_into_response(
         return None;
     }
     let response = encode_buf.split().freeze();
+    if encode_buf.capacity() == 0 {
+        *encode_buf = BytesMut::new();
+    }
     Some((response, result))
 }
 
@@ -618,17 +634,19 @@ fn drain_ready_frames(
     encode_buf: &mut BytesMut,
     backpressure: &Backpressure,
     last_communicate_time: &LastActive,
+    last_activity_refresh_ms: &mut u64,
 ) -> FrameStep {
     let _metrics_guard = BatchMetricsGuard::new();
-    loop {
+    let mut saw_business_frame = false;
+    let step = loop {
         let payload = match big_buf.next_frame() {
             Ok(Some(payload)) => payload,
-            Ok(None) => return FrameStep::Drained,
+            Ok(None) => break FrameStep::Drained,
             Err(error) => {
                 METRICS.messages.invalid_total.inc();
                 warn!("Invalid frame from {addr}: {error}");
                 tasks.record_failure();
-                return FrameStep::InvalidFrame;
+                break FrameStep::InvalidFrame;
             },
         };
         *received_in_chunk += 1;
@@ -637,10 +655,13 @@ fn drain_ready_frames(
         if let Some(constructor_id) = input_buf_vo.get_constructor_id() {
             match constructor_id {
                 2 => {
-                    last_communicate_time.store(now_millis(), Ordering::Relaxed);
+                    let now = now_millis();
+                    last_communicate_time.store(now, Ordering::Relaxed);
+                    *last_activity_refresh_ms = now;
                 },
                 1 => {
                     if let Some(method_id) = input_buf_vo.get_method_id() {
+                        saw_business_frame = true;
                         if let Some(handler_method) =
                             lynn_router.get_handler_by_method_id(&method_id)
                         {
@@ -653,7 +674,7 @@ fn drain_ready_frames(
                                         continue;
                                     },
                                     BackpressurePolicy::Wait => {
-                                        return FrameStep::NeedsAsync(
+                                        break FrameStep::NeedsAsync(
                                             PendingFrameAction::WaitProcessPermit {
                                                 method_id,
                                                 input_buf_vo,
@@ -680,7 +701,7 @@ fn drain_ready_frames(
                                 encode_buf,
                                 backpressure,
                             ) {
-                                return FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
+                                break FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
                                     pending,
                                     owned_proc,
                                 });
@@ -700,7 +721,11 @@ fn drain_ready_frames(
                 },
             }
         }
+    };
+    if saw_business_frame {
+        maybe_refresh_business_activity(last_communicate_time, last_activity_refresh_ms);
     }
+    step
 }
 
 pub(crate) async fn add_client(
@@ -870,10 +895,16 @@ pub(crate) async fn read_connection(
             max_receive_bytes_size,
         );
         let mut encode_buf = BytesMut::new();
+        let mut last_activity_refresh_ms = last_communicate_time.load(Ordering::Relaxed);
 
         'read_loop: loop {
-            let result =
-                with_io_timeout(read_timeout_secs, big_buf.read_from(&mut read_half)).await;
+            let result = with_io_timeout(
+                read_timeout_secs,
+                big_buf.read_from_with_on_idle(&mut read_half, || {
+                    encode_buf = BytesMut::new();
+                }),
+            )
+            .await;
             match result {
                 Ok(0) => break true,
                 Ok(_) => {
@@ -896,6 +927,7 @@ pub(crate) async fn read_connection(
                             &mut encode_buf,
                             &backpressure,
                             &last_communicate_time,
+                            &mut last_activity_refresh_ms,
                         ) {
                             FrameStep::Drained => break,
                             FrameStep::InvalidFrame => {
@@ -1088,5 +1120,169 @@ mod tests {
             encode_into_response(large2, 9177, 7719, &mut encode_buf).unwrap();
         assert_eq!(encoded_large2.len(), 8192 + 15);
         assert_eq!(encode_buf.capacity(), cap_after_small);
+    }
+
+    #[tokio::test]
+    async fn business_frame_refreshes_last_active_with_throttle() {
+        let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
+        let (_owner, tasks) = ServerTasks::new();
+        let clients = Arc::new(DashMap::new());
+        // Seed last_active well behind current monotonic time so the first refresh fires.
+        let initial_now = now_millis();
+        let stale = initial_now.saturating_sub(ACTIVITY_REFRESH_INTERVAL_MS + 50);
+        let last_active = Arc::new(std::sync::atomic::AtomicU64::new(stale));
+        let mut last_refresh_ms = stale;
+        // Ensure at least ACTIVITY_REFRESH_INTERVAL_MS has elapsed since process epoch if test runs very early.
+        if initial_now <= ACTIVITY_REFRESH_INTERVAL_MS {
+            tokio::time::sleep(Duration::from_millis(
+                ACTIVITY_REFRESH_INTERVAL_MS - initial_now + 20,
+            ))
+            .await;
+        }
+        let backpressure = crate::application::server::backpressure::test_backpressure();
+        let (user, _writer, _closed) = LynnUser::new(
+            Box::new(tokio::io::sink()),
+            last_active.clone(),
+            0,
+            64,
+            tasks.clone(),
+            backpressure.clone(),
+        );
+        let self_target = user.response_target();
+        clients.insert(addr, user);
+
+        let mut big_buf = BigBufReader::new(9177, 7719);
+        let frame = HandlerResult::new_with_send(1, Bytes::from_static(b"hello"), vec![addr])
+            .unwrap()
+            .get_response_data()
+            .unwrap();
+        big_buf.extend_from_slice(&frame).unwrap();
+
+        let mut received = 0u64;
+        let mut encode_buf = BytesMut::new();
+        let step = drain_ready_frames(
+            &mut big_buf,
+            &mut received,
+            addr,
+            &Arc::new(Semaphore::new(4)),
+            &Arc::new(Semaphore::new(4)),
+            &self_target,
+            &clients,
+            &LynnRouter::new(),
+            &Arc::new(StateRegistry::new()),
+            &tasks,
+            &SessionHandle::closed_for_test(),
+            9177,
+            7719,
+            &mut encode_buf,
+            &backpressure,
+            &last_active,
+            &mut last_refresh_ms,
+        );
+        assert!(matches!(step, FrameStep::Drained));
+        assert_eq!(received, 1);
+        let refreshed = last_active.load(Ordering::Relaxed);
+        assert!(
+            refreshed > stale,
+            "valid business frame must refresh last_communicate_time when >= 1s elapsed"
+        );
+        assert_eq!(last_refresh_ms, refreshed);
+
+        // Immediately receiving another business frame within 1s is throttled (no extra atomic write).
+        last_active.store(12345, Ordering::Relaxed);
+        big_buf.extend_from_slice(&frame).unwrap();
+        let step = drain_ready_frames(
+            &mut big_buf,
+            &mut received,
+            addr,
+            &Arc::new(Semaphore::new(4)),
+            &Arc::new(Semaphore::new(4)),
+            &self_target,
+            &clients,
+            &LynnRouter::new(),
+            &Arc::new(StateRegistry::new()),
+            &tasks,
+            &SessionHandle::closed_for_test(),
+            9177,
+            7719,
+            &mut encode_buf,
+            &backpressure,
+            &last_active,
+            &mut last_refresh_ms,
+        );
+        assert!(matches!(step, FrameStep::Drained));
+        assert_eq!(
+            last_active.load(Ordering::Relaxed),
+            12345,
+            "business activity refresh within 1s window must be throttled"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_business_frames_keep_client_alive_across_heartbeat_check() {
+        let addr: SocketAddr = "127.0.0.1:9199".parse().unwrap();
+        let (_owner, tasks) = ServerTasks::new();
+        let clients = Arc::new(DashMap::new());
+        let last_active = new_last_active();
+        let backpressure = crate::application::server::backpressure::test_backpressure();
+        let (user, _writer, _closed) = LynnUser::new(
+            Box::new(tokio::io::sink()),
+            last_active.clone(),
+            0,
+            64,
+            tasks.clone(),
+            backpressure.clone(),
+        );
+        let self_target = user.response_target();
+        clients.insert(addr, user);
+
+        // Heartbeat sweep checks every 1s with a 2s timeout.
+        let heart_task = tokio::spawn(spawn_check_heart(1, 2, clients.clone()));
+
+        let mut big_buf = BigBufReader::new(9177, 7719);
+        let frame = HandlerResult::new_with_send(1, Bytes::from_static(b"work"), vec![addr])
+            .unwrap()
+            .get_response_data()
+            .unwrap();
+        let mut last_refresh_ms = last_active.load(Ordering::Relaxed);
+        let process_permit = Arc::new(Semaphore::new(4));
+        let task_slots = Arc::new(Semaphore::new(4));
+        let router = LynnRouter::new();
+        let states = Arc::new(StateRegistry::new());
+        let session = SessionHandle::closed_for_test();
+        let mut encode_buf = BytesMut::new();
+
+        // Send only business frames (constructor_id == 1), never heartbeat frames, for 3.2s (> 2s timeout).
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            big_buf.extend_from_slice(&frame).unwrap();
+            let mut received = 0u64;
+            let step = drain_ready_frames(
+                &mut big_buf,
+                &mut received,
+                addr,
+                &process_permit,
+                &task_slots,
+                &self_target,
+                &clients,
+                &router,
+                &states,
+                &tasks,
+                &session,
+                9177,
+                7719,
+                &mut encode_buf,
+                &backpressure,
+                &last_active,
+                &mut last_refresh_ms,
+            );
+            assert!(matches!(step, FrameStep::Drained));
+        }
+
+        assert!(
+            clients.contains_key(&addr),
+            "connection actively sending business frames must not be evicted by spawn_check_heart"
+        );
+        heart_task.abort();
     }
 }
