@@ -4,12 +4,15 @@ use spate_udp::Endpoint;
 use tokio::sync::Semaphore;
 use tracing::warn;
 
-use crate::{
-    application::server::{lynn_server::ReactorEventSender, server_tasks::ServerTasks},
-    infrastructure::{
-        connection::connection_limiter::{ConnectionLimiter, ConnectionPermits},
-        metrics::transport::ConnectionObservation,
-        tcp::{reactor::ReactorEvent, stream::LynnStream},
+use crate::infrastructure::{
+    connection::{
+        connection_limiter::{ConnectionLimiter, ConnectionPermits},
+        lifecycle::TaskLifecycle,
+    },
+    metrics::transport::ConnectionObservation,
+    tcp::{
+        reactor::{ReactorEvent, ReactorEventSender},
+        stream::LynnStream,
     },
 };
 
@@ -85,7 +88,7 @@ impl SpateListener {
         limiter: Option<Arc<ConnectionLimiter>>,
         queue: ReactorEventSender,
         #[cfg(feature = "spate-tls")] acceptor: Arc<StreamAcceptor>,
-        tasks: ServerTasks,
+        tasks: TaskLifecycle,
         max_handshakes: usize,
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};

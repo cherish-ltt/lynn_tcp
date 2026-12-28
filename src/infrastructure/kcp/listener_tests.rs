@@ -9,7 +9,7 @@ async fn invalid_handshake_conv_isolation_and_per_ip_permits_follow_session_owne
     let addr = listener.socket.local_addr().unwrap();
     let queue = crate::application::server::lynn_server::ReactorEventSender::new();
     let limiter = Arc::new(ConnectionLimiter::new(0, 1));
-    let (_owner, tasks) = ServerTasks::new();
+    let (_owner, tasks) = TaskLifecycle::new();
     let task = tokio::spawn(listener.run(
         Some(2),
         Some(limiter),

@@ -8,12 +8,14 @@ use tokio::{net::UdpSocket, sync::mpsc, time::interval};
 
 const KCP_RECV_SLAB_CAPACITY: usize = 64 * 1024;
 
-use crate::{
-    application::server::lynn_server::ReactorEventSender,
-    application::server::server_tasks::ServerTasks,
-    infrastructure::{
-        connection::connection_limiter::{ConnectionLimiter, ConnectionPermits},
-        tcp::{reactor::ReactorEvent, stream::LynnStream},
+use crate::infrastructure::{
+    connection::{
+        connection_limiter::{ConnectionLimiter, ConnectionPermits},
+        lifecycle::TaskLifecycle,
+    },
+    tcp::{
+        reactor::{ReactorEvent, ReactorEventSender},
+        stream::LynnStream,
     },
 };
 
@@ -56,7 +58,7 @@ impl KcpListener {
         #[cfg(feature = "kcp-tls")] acceptor: Arc<
             crate::infrastructure::tcp::stream::StreamAcceptor,
         >,
-        tasks: ServerTasks,
+        tasks: TaskLifecycle,
         #[cfg(feature = "kcp-tls")] max_handshakes: usize,
     ) {
         use crate::infrastructure::metrics::transport::ConnectionObservation;

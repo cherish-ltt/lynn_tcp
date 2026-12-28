@@ -107,7 +107,7 @@ impl KcpStream {
     #[cfg(feature = "server")]
     pub(crate) fn track_server_worker(
         &mut self,
-        tasks: &crate::application::server::server_tasks::ServerTasks,
+        tasks: &crate::infrastructure::connection::lifecycle::TaskLifecycle,
     ) {
         let Some(worker) = self.worker.take() else {
             return;
