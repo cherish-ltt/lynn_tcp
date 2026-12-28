@@ -6,8 +6,10 @@ use tokio::{
 };
 
 use crate::{
-    application::server::server_tasks::ServerTasks,
-    domain::model::lynn_user::{ClientsStructType, LastActive, LynnUserSignal},
+    application::server::{
+        lynn_user::{ClientsStructType, LastActive, LynnUserSignal},
+        server_tasks::ServerTasks,
+    },
     infrastructure::connection::connection_limiter::ConnectionPermits,
 };
 
@@ -108,12 +110,11 @@ impl Drop for ConnectionSession {
 mod tests {
     use super::*;
     use crate::{
-        application::server::server_common::read_connection,
-        domain::{
-            model::lynn_user::{LynnUser, new_last_active},
-            routing::router::LynnRouter,
-            state::state_registry::StateRegistry,
+        application::server::{
+            lynn_user::{LynnUser, ResponseFrame, new_last_active},
+            server_common::read_connection,
         },
+        domain::{routing::router::LynnRouter, state::state_registry::StateRegistry},
         infrastructure::connection::connection_limiter::ConnectionLimiter,
         infrastructure::tcp::stream::{TransportReadHalf, TransportWriteHalf},
     };
@@ -139,11 +140,9 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(
-                    crate::domain::model::lynn_user::ResponseFrame::unaccounted(
-                        bytes::Bytes::from_static(b"queued"),
-                    )
-                ))
+                .try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                    bytes::Bytes::from_static(b"queued"),
+                )))
                 .is_ok()
         );
         let mut shutdown = std::pin::pin!(queue_shutdown(sender.clone(), &tasks));
@@ -158,11 +157,9 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(
-                    crate::domain::model::lynn_user::ResponseFrame::unaccounted(
-                        bytes::Bytes::from_static(b"accepted"),
-                    )
-                ))
+                .try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                    bytes::Bytes::from_static(b"accepted"),
+                )))
                 .is_ok()
         );
         request.complete();

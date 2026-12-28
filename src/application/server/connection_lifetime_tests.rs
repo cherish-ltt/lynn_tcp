@@ -18,13 +18,11 @@ use tokio::{
 
 use crate::{
     application::server::{
+        lynn_user::new_last_active,
         server_common::{add_client, read_connection},
         server_tasks::ServerTasks,
     },
-    domain::{
-        model::lynn_user::new_last_active, routing::router::LynnRouter,
-        state::state_registry::StateRegistry,
-    },
+    domain::{routing::router::LynnRouter, state::state_registry::StateRegistry},
     infrastructure::{
         connection::connection_limiter::ConnectionPermits,
         tcp::stream::{LynnStream, TransportReadHalf},

@@ -17,15 +17,16 @@ use crate::application::server::{
         Backpressure, BackpressurePolicy, ResponseTarget, TryEnqueueError, wait_with_heartbeat,
     },
     connection_session::ConnectionSession,
+    lynn_user::{ClientsStructType, LastActive, LynnUser, LynnUserSignal, now_millis},
     server_tasks::{RequestWork, ServerTasks},
+    session_port::new_session_handle,
 };
-use crate::domain::handler::handler_system::{ClientsContext, HandlerContext, ParamContext};
+use crate::domain::handler::handler_system::{
+    ClientsContext, ClientsDirectoryRef, ClientsDirectorySource, HandlerContext, ParamContext,
+};
 use crate::domain::handler::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::{InputBufVO, InputBufVOTrait};
-use crate::domain::model::lynn_user::{
-    ClientsStruct, ClientsStructType, LastActive, LynnUser, LynnUserSignal, now_millis,
-};
 use crate::domain::model::session::SessionHandle;
 use crate::domain::routing::router::{LynnRouter, Route};
 use crate::domain::state::state_registry::StateRegistry;
@@ -531,7 +532,7 @@ fn dispatch_with_permit_sync(
     if !handler_method.has_middleware() {
         let param_ctx = ParamContext {
             input_buf_vo: &input_buf_vo,
-            clients: Some(clients),
+            clients: Some(clients as &dyn ClientsDirectorySource),
             states,
             method_id,
             peer_addr: addr,
@@ -594,7 +595,7 @@ fn dispatch_with_permit_sync(
 
     let context = HandlerContext::new(
         input_buf_vo,
-        ClientsContext::new(ClientsStruct(clients.clone())),
+        ClientsContext::new(Arc::clone(clients) as ClientsDirectoryRef),
         states.clone(),
         RequestContext::new(method_id, addr, session.clone()),
     );
@@ -806,7 +807,7 @@ pub(crate) async fn add_client(
         backpressure.clone(),
     );
     let response_tx = lynn_user.response_sender();
-    let handle = SessionHandle::new(
+    let handle = new_session_handle(
         &lynn_user,
         observer,
         closed.clone(),
@@ -1079,7 +1080,7 @@ pub(crate) async fn read_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::model::lynn_user::new_last_active;
+    use crate::application::server::lynn_user::new_last_active;
     use crate::infrastructure::connection::connection_limiter::ConnectionLimiter;
     use dashmap::DashMap;
 

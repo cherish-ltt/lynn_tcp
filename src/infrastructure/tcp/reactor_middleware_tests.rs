@@ -1,20 +1,19 @@
 use super::*;
 use crate::{
     application::server::{
-        backpressure::test_backpressure, server_common::check_handler_result,
+        backpressure::test_backpressure,
+        lynn_user::{LynnUser, new_last_active},
+        server_common::check_handler_result,
         server_tasks::ServerTasks,
+        session_port::new_session_handle,
     },
     domain::{
         handler::{
-            handler_system::{ClientsContext, HandlerContext},
+            handler_system::{ClientsContext, ClientsDirectoryRef, HandlerContext},
             middleware::MiddlewareChain,
             request_context::RequestContext,
         },
-        model::{
-            handler_result::HandlerResult,
-            input_buf_vo::InputBufVO,
-            lynn_user::{LynnUser, new_last_active},
-        },
+        model::{handler_result::HandlerResult, input_buf_vo::InputBufVO},
         routing::router::LynnRouter,
         state::state_registry::StateRegistry,
     },
@@ -149,10 +148,7 @@ async fn owner_cancels_middleware_result_blocked_on_full_response_queue() {
 #[tokio::test]
 async fn delayed_request_keeps_original_session_after_same_address_replacement()
 -> Result<(), &'static str> {
-    use crate::domain::model::{
-        lynn_user::ClientsStruct,
-        session::{SessionHandle, SessionObserver, SessionSendOutcome},
-    };
+    use crate::domain::model::session::{SessionObserver, SessionSendOutcome};
     let (_owner, tasks) = ServerTasks::new();
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let clients = Arc::new(DashMap::new());
@@ -165,7 +161,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         tasks.clone(),
         test_backpressure(),
     );
-    let old_handle = SessionHandle::new(
+    let old_handle = new_session_handle(
         &old_user,
         old_observer,
         old_removed,
@@ -198,7 +194,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
             router.get_handler_by_method_id(&1).unwrap(),
             HandlerContext::new(
                 InputBufVO::new([1, 1, 0].as_slice().into(), addr),
-                ClientsContext::new(ClientsStruct(clients.clone())),
+                ClientsContext::new(clients.clone() as ClientsDirectoryRef),
                 Arc::new(StateRegistry::new()),
                 RequestContext::new(1, addr, old_handle.clone()),
             ),
@@ -217,7 +213,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         tasks.clone(),
         test_backpressure(),
     );
-    let new_handle = SessionHandle::new(
+    let new_handle = new_session_handle(
         &new_user,
         new_observer,
         new_removed,
