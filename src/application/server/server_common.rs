@@ -1193,7 +1193,7 @@ mod tests {
         }
         let backpressure = crate::application::server::backpressure::test_backpressure();
         let (user, _writer, _closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()).into(),
             last_active.clone(),
             0,
             64,
@@ -1278,7 +1278,7 @@ mod tests {
         let last_active = new_last_active();
         let backpressure = crate::application::server::backpressure::test_backpressure();
         let (user, _writer, _closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::sink()).into(),
             last_active.clone(),
             0,
             64,
