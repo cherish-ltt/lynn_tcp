@@ -16,7 +16,9 @@ use tracing_subscriber::fmt;
 
 use crate::application::server::backpressure::{Backpressure, BackpressurePolicy};
 use crate::application::server::broadcast::BroadcastHandle;
-use crate::application::server::server_common::spawn_check_heart;
+use crate::application::server::server_common::{
+    observe_processing_duration_global, spawn_check_heart,
+};
 use crate::application::server::server_config::{LynnServerConfig, resolve_socket_addr};
 use crate::application::server::server_ready::{ServerReady, ServerStartupError, StartupResult};
 use crate::application::server::server_shutdown::ShutdownOutcome;
@@ -232,7 +234,9 @@ impl<'a> LynnServer<'a> {
         let (task_owner, tasks) = ServerTasks::new();
         Self {
             clients: ClientsStruct(Arc::new(DashMap::new())),
-            lynn_router: Arc::new(LynnRouter::new()),
+            lynn_router: Arc::new(LynnRouter::with_duration_observer(
+                observe_processing_duration_global,
+            )),
             middleware: MiddlewareChain::new(),
             lynn_config,
             reactor: TcpReactor::new(state_registry.clone(), tasks.clone()),

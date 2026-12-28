@@ -4,7 +4,6 @@ use crate::domain::handler::{
     request_context::MiddlewareRequest,
 };
 use crate::domain::model::handler_result::HandlerResult;
-use crate::infrastructure::metrics::metrics::{METRICS, observe_processing_duration_local};
 use dashmap::DashMap;
 use std::{
     collections::HashMap,
@@ -17,65 +16,35 @@ use tracing::warn;
 
 const FAST_ROUTE_TABLE_LEN: usize = 256;
 
-pub(crate) struct DurationGuard(Instant);
+/// Zero-allocation callback invoked when a terminal handler finishes (including panic unwind or cancel).
+pub(crate) type DurationObserver = fn(f64);
 
-impl DurationGuard {
-    #[inline(always)]
-    pub(crate) fn start() -> Self {
-        Self(Instant::now())
-    }
-}
-
-impl Drop for DurationGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        METRICS
-            .messages
-            .processing_duration_seconds
-            .observe(self.0.elapsed().as_secs_f64());
-    }
-}
-
-/// Thread-local duration guard for synchronous handler fast paths.
-///
-/// Observes elapsed time into the thread-local `LocalHistogram` on drop
-/// (including unwind on handler panic) without calling `start_timer()`,
-/// avoiding per-request heap allocations and global CAS contention. If the
-/// handler yields `Poll::Pending`, convert via [`Self::into_global`] before
-/// spawning so completion observes the global histogram immediately.
-pub(crate) struct LocalDurationGuard {
+struct ObserveDurationGuard {
     started: Instant,
-    active: bool,
+    observer: DurationObserver,
 }
 
-impl LocalDurationGuard {
+impl ObserveDurationGuard {
     #[inline(always)]
-    pub(crate) fn start() -> Self {
+    fn start(observer: DurationObserver) -> Self {
         Self {
             started: Instant::now(),
-            active: true,
+            observer,
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn into_global(mut self) -> DurationGuard {
-        self.active = false;
-        DurationGuard(self.started)
     }
 }
 
-impl Drop for LocalDurationGuard {
+impl Drop for ObserveDurationGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.active {
-            observe_processing_duration_local(self.started.elapsed().as_secs_f64());
-        }
+        (self.observer)(self.started.elapsed().as_secs_f64());
     }
 }
 
 pub(crate) struct Route {
     handler: Arc<dyn IHandler>,
     pub(crate) middleware: Option<Box<[Arc<dyn Middleware>]>>,
+    duration_observer: Option<DurationObserver>,
 }
 
 impl Route {
@@ -85,16 +54,11 @@ impl Route {
     }
 
     #[inline(always)]
-    pub(crate) fn start_handler_local(
+    pub(crate) fn start_handler(
         &self,
         context: &ParamContext<'_>,
-    ) -> (
-        LocalDurationGuard,
-        Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>,
-    ) {
-        let guard = LocalDurationGuard::start();
-        let fut = self.handler.handler(context);
-        (guard, fut)
+    ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>> {
+        self.handler.handler(context)
     }
 
     pub(crate) fn start_middleware(self: Arc<Self>, context: HandlerContext) -> MiddlewareFuture {
@@ -131,7 +95,7 @@ impl Route {
     }
 
     pub(crate) async fn run_handler(&self, context: HandlerContext) -> HandlerResult {
-        let _guard = DurationGuard::start();
+        let _guard = self.duration_observer.map(ObserveDurationGuard::start);
         self.handler.handler(&context.as_param_context()).await
     }
 }
@@ -144,6 +108,7 @@ struct FrozenRoutes {
 pub(crate) struct LynnRouter {
     routes: DashMap<u16, Arc<Route>>,
     frozen: OnceLock<FrozenRoutes>,
+    duration_observer: Option<DurationObserver>,
 }
 
 impl LynnRouter {
@@ -151,6 +116,15 @@ impl LynnRouter {
         Self {
             routes: DashMap::new(),
             frozen: OnceLock::new(),
+            duration_observer: None,
+        }
+    }
+
+    pub(crate) fn with_duration_observer(observer: DurationObserver) -> Self {
+        Self {
+            routes: DashMap::new(),
+            frozen: OnceLock::new(),
+            duration_observer: Some(observer),
         }
     }
 
@@ -175,6 +149,7 @@ impl LynnRouter {
             Arc::new(Route {
                 handler: Arc::new(handler.to_system()),
                 middleware: (!chain.entries.is_empty()).then(|| chain.entries.into_boxed_slice()),
+                duration_observer: self.duration_observer,
             }),
         );
     }
@@ -189,6 +164,7 @@ impl LynnRouter {
                 *route = Arc::new(Route {
                     handler: route.handler.clone(),
                     middleware: Some(entries.into_boxed_slice()),
+                    duration_observer: route.duration_observer,
                 });
             }
         }
@@ -275,5 +251,33 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn duration_observer_records_on_drop_and_survives_freeze() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static OBSERVED: AtomicUsize = AtomicUsize::new(0);
+        fn record(_secs: f64) {
+            OBSERVED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let before = OBSERVED.load(Ordering::Relaxed);
+        {
+            let _guard = ObserveDurationGuard::start(record);
+        }
+        assert_eq!(OBSERVED.load(Ordering::Relaxed), before + 1);
+
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = ObserveDurationGuard::start(record);
+            panic!("intentional unwind");
+        });
+        assert_eq!(OBSERVED.load(Ordering::Relaxed), before + 2);
+
+        let router = LynnRouter::with_duration_observer(record);
+        router.add_router(1, noop);
+        router.freeze(MiddlewareChain::new().with(|req, next| next.run(req)));
+        let route = router.get_handler_by_method_id(&1).unwrap();
+        assert!(route.duration_observer.is_some());
     }
 }
