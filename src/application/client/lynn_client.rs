@@ -4,12 +4,12 @@ use tokio::{sync::mpsc, sync::watch, task::JoinHandle};
 use tracing::{Level, error, info, warn};
 use tracing_subscriber::fmt;
 
-use crate::application::client::client_common::spawn_check_heart;
 use crate::application::client::client_config::{LynnClientConfig, LynnClientConfigBuilder};
 use crate::application::client::client_connection::{ConnectionParams, connection_supervisor};
 use crate::application::client::connection_state::ConnectionState;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::InputBufVO;
+use crate::{LynnError, Result as LynnResult};
 
 /// A client for communicating with a server over TCP.
 ///
@@ -54,7 +54,6 @@ pub struct LynnClient<'a> {
     lynn_client_config: LynnClientConfig<'a>,
     /// The handle for the connection supervisor task (reconnects on disconnect).
     supervisor_join_handle: Option<JoinHandle<()>>,
-    heartbeat_join_handle: Option<JoinHandle<()>>,
     /// The sender for the write channel, valid across reconnections.
     tx_write: Option<mpsc::Sender<HandlerResult>>,
     /// The receiver for the read channel, valid across reconnections.
@@ -69,7 +68,6 @@ impl<'a> LynnClient<'a> {
         Self {
             lynn_client_config,
             supervisor_join_handle: None,
-            heartbeat_join_handle: None,
             tx_write: None,
             rx_read: None,
             connection_state: None,
@@ -101,6 +99,13 @@ impl<'a> LynnClient<'a> {
         }
     }
 
+    /// Starts the client, returning the original [`LynnError`] if configuration
+    /// validation or initial connection fails.
+    pub async fn try_start(mut self) -> LynnResult<Self> {
+        self.run().await?;
+        Ok(self)
+    }
+
     /// Returns whether the client currently holds a live connection.
     pub fn is_connected(&self) -> bool {
         self.connection_state.as_ref().is_some_and(|state| {
@@ -120,15 +125,15 @@ impl<'a> LynnClient<'a> {
     /// # Returns
     ///
     /// A `Result` indicating whether the initial connection was successful.
-    async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    async fn run(&mut self) -> LynnResult<()> {
         self.stop_tasks();
         self.tx_write = None;
         self.rx_read = None;
         self.connection_state = None;
-        // A bad configuration (e.g. zero channel size or TLS cert files) fails
+        // A bad configuration (e.g. zero channel/heartbeat size or TLS cert files) fails
         // fast, before any channel allocation or connect attempt.
         let params = ConnectionParams::from_config(&self.lynn_client_config)?;
-        let channel_size = *self.lynn_client_config.client_single_channel_size;
+        let channel_size = self.lynn_client_config.client_single_channel_size;
         let (tx_read, rx_read) = mpsc::channel::<InputBufVO>(channel_size);
         let (tx_write, rx_write) = mpsc::channel::<HandlerResult>(channel_size);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Reconnecting { generation: 0 });
@@ -146,11 +151,18 @@ impl<'a> LynnClient<'a> {
                 self.tx_write = Some(tx_write);
                 self.rx_read = Some(rx_read);
                 self.connection_state = Some(state_rx);
-                self.check_heart().await;
                 Ok(())
             },
-            Ok(Err(message)) => Err(message.into()),
-            Err(_) => Err("connection supervisor exited before reporting".into()),
+            Ok(Err(err)) => {
+                self.stop_tasks();
+                Err(err)
+            },
+            Err(_) => {
+                self.stop_tasks();
+                Err(LynnError::connection(
+                    "connection supervisor exited before reporting",
+                ))
+            },
         }
     }
 
@@ -177,9 +189,16 @@ impl<'a> LynnClient<'a> {
         }
     }
 
-    /// Returns a clone of the write channel sender.
-    pub async fn get_sender(&mut self) -> Option<mpsc::Sender<HandlerResult>> {
+    /// Returns a clone of the write channel sender without requiring `&mut self` or `.await`.
+    pub fn sender(&self) -> Option<mpsc::Sender<HandlerResult>> {
         self.tx_write.clone()
+    }
+
+    /// Returns a clone of the write channel sender.
+    ///
+    /// Prefer [`LynnClient::sender`] when a synchronous `&self` borrow is more convenient.
+    pub async fn get_sender(&mut self) -> Option<mpsc::Sender<HandlerResult>> {
+        self.sender()
     }
 
     /// Queues a frame to be sent to the server.
@@ -196,21 +215,8 @@ impl<'a> LynnClient<'a> {
         }
     }
 
-    /// Checks the heart.
-    pub(crate) async fn check_heart(&mut self) {
-        let interval_time = *self.lynn_client_config.client_check_heart_interval;
-        if let Some(sender) = self.get_sender().await {
-            self.heartbeat_join_handle = Some(spawn_check_heart(interval_time, sender));
-        } else {
-            warn!("Client - [check heart] start failed!!!");
-        }
-    }
-
     fn stop_tasks(&mut self) {
         if let Some(handle) = self.supervisor_join_handle.take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.heartbeat_join_handle.take() {
             handle.abort();
         }
     }

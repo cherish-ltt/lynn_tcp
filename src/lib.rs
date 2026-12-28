@@ -193,6 +193,7 @@ pub mod lynn_server {
     /// The server implementation, handling incoming connections and requests.
     pub use super::application::server::lynn_server::LynnServer;
     /// The server configuration API, providing methods to configure the server.
+    pub use super::application::server::server_config::IntoOptionalLimit;
     pub use super::application::server::server_config::LynnServerConfig;
     /// The server configuration builder, providing a fluent interface to build server configurations.
     pub use super::application::server::server_config::LynnServerConfigBuilder;

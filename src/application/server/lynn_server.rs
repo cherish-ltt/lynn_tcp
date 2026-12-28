@@ -28,7 +28,6 @@ use crate::domain::handler::middleware::{MiddlewareChain, Next};
 use crate::domain::handler::request_context::MiddlewareRequest;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::lynn_user::{ClientsStruct, ClientsStructType, LynnUser};
-use crate::domain::model::message_validation::MAX_MESSAGE_SIZE;
 use crate::domain::routing::router::{LynnRouter, Route};
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::ConnectionLimiter;
@@ -262,8 +261,8 @@ impl<'a> LynnServer<'a> {
             self.started.clone(),
             self.tasks.clone(),
             (
-                *self.lynn_config.message_header_mark,
-                *self.lynn_config.message_tail_mark,
+                self.lynn_config.message_header_mark,
+                self.lynn_config.message_tail_mark,
             ),
         )
     }
@@ -315,8 +314,8 @@ impl<'a> LynnServer<'a> {
 
     async fn check_heart(&self) {
         self.tasks.spawn(spawn_check_heart(
-            *self.lynn_config.server_check_heart_interval,
-            *self.lynn_config.server_check_heart_timeout_time,
+            self.lynn_config.server_check_heart_interval,
+            self.lynn_config.server_check_heart_timeout_time,
             self.clients.0.clone(),
         ));
     }
@@ -404,35 +403,10 @@ impl<'a> LynnServer<'a> {
     ///
     /// Returns `Ok(())` if the server starts successfully, otherwise returns an error.
     async fn run(&self) -> crate::Result<()> {
-        if *self.lynn_config.server_max_reactor_taskpool_size == 0 {
-            return Err(crate::LynnError::config(
-                "server taskpool size must be greater than zero",
-            ));
-        }
-        if *self.lynn_config.max_receive_bytes_size == 0 {
-            return Err(crate::LynnError::config(
-                "server max_receive_bytes_size must be greater than zero",
-            ));
-        }
-        if *self.lynn_config.server_system_channel_size == 0 {
-            return Err(crate::LynnError::config(
-                "server system channel size must be greater than zero",
-            ));
-        }
-        let base_limit = *self.lynn_config.server_single_response_base_bytes;
-        let hard_limit = *self.lynn_config.server_single_response_max_bytes;
-        let global_limit = *self.lynn_config.server_global_response_bytes;
-        let max_frame = MAX_MESSAGE_SIZE.saturating_add(10);
-        if base_limit == 0 || hard_limit < base_limit || global_limit < hard_limit {
-            return Err(crate::LynnError::config(
-                "response byte limits must satisfy 0 < base <= hard <= global",
-            ));
-        }
-        if global_limit < max_frame {
-            return Err(crate::LynnError::config(
-                "global response byte budget must fit one maximum frame",
-            ));
-        }
+        self.lynn_config.validate()?;
+        let base_limit = self.lynn_config.server_single_response_base_bytes;
+        let hard_limit = self.lynn_config.server_single_response_max_bytes;
+        let global_limit = self.lynn_config.server_global_response_bytes;
         // Binds the selected transport to the local address.
         let listener =
             crate::infrastructure::tcp::listener::TransportListener::bind(&self.lynn_config)
@@ -440,8 +414,8 @@ impl<'a> LynnServer<'a> {
         let local_addr = listener.local_addr()?;
 
         // Create connection limiter if rate limiting or per-IP limiting is enabled
-        let rate_limit = *self.lynn_config.server_connection_rate_limit;
-        let max_connections_per_ip = *self.lynn_config.server_max_connections_per_ip;
+        let rate_limit = self.lynn_config.server_connection_rate_limit;
+        let max_connections_per_ip = self.lynn_config.server_max_connections_per_ip;
         let connection_limiter = if rate_limit > 0 || max_connections_per_ip > 0 {
             Some(Arc::new(ConnectionLimiter::new(
                 rate_limit,
@@ -453,13 +427,13 @@ impl<'a> LynnServer<'a> {
 
         // Create TCP socket configuration
         let tcp_config = TcpSocketConfig {
-            nodelay: *self.lynn_config.tcp_nodelay,
-            keepalive_enabled: *self.lynn_config.tcp_keepalive_enabled,
-            keepalive_time_secs: *self.lynn_config.tcp_keepalive_time_secs,
-            recv_buffer_size: *self.lynn_config.recv_buffer_size,
-            send_buffer_size: *self.lynn_config.send_buffer_size,
-            read_timeout_secs: *self.lynn_config.read_timeout_secs,
-            write_timeout_secs: *self.lynn_config.write_timeout_secs,
+            nodelay: self.lynn_config.tcp_nodelay,
+            keepalive_enabled: self.lynn_config.tcp_keepalive_enabled,
+            keepalive_time_secs: self.lynn_config.tcp_keepalive_time_secs,
+            recv_buffer_size: self.lynn_config.recv_buffer_size,
+            send_buffer_size: self.lynn_config.send_buffer_size,
+            read_timeout_secs: self.lynn_config.read_timeout_secs,
+            write_timeout_secs: self.lynn_config.write_timeout_secs,
         };
 
         // Build the transport acceptor: plain TCP, or TLS 1.3 when configured
@@ -498,8 +472,8 @@ impl<'a> LynnServer<'a> {
         self.check_heart().await;
 
         let backpressure = Backpressure::new(
-            *self.lynn_config.backpressure_policy,
-            *self.lynn_config.backpressure_timeout_secs,
+            self.lynn_config.backpressure_policy,
+            self.lynn_config.backpressure_timeout_secs,
             base_limit,
             hard_limit,
             global_limit,
@@ -509,25 +483,25 @@ impl<'a> LynnServer<'a> {
                 ReactorParams {
                     backpressure,
                     clients: self.clients.0.clone(),
-                    process_limit: *self.lynn_config.server_single_process_permit,
+                    process_limit: self.lynn_config.server_single_process_permit,
                     marks: (
-                        *self.lynn_config.message_header_mark,
-                        *self.lynn_config.message_tail_mark,
+                        self.lynn_config.message_header_mark,
+                        self.lynn_config.message_tail_mark,
                     ),
                     router: self.lynn_router.clone(),
-                    taskpool_size: *self.lynn_config.server_max_reactor_taskpool_size,
+                    taskpool_size: self.lynn_config.server_max_reactor_taskpool_size,
                     acceptor: stream_acceptor,
                     read_timeout_secs: tcp_config.read_timeout_secs,
                     write_timeout_secs: tcp_config.write_timeout_secs,
-                    max_receive_bytes_size: *self.lynn_config.max_receive_bytes_size,
-                    system_channel_size: *self.lynn_config.server_system_channel_size,
+                    max_receive_bytes_size: self.lynn_config.max_receive_bytes_size,
+                    system_channel_size: self.lynn_config.server_system_channel_size,
                 },
                 listener,
-                self.lynn_config.server_max_connections,
+                self.lynn_config.server_max_connections.as_ref(),
                 connection_limiter.as_ref().map(|limiter| {
                     (
-                        self.lynn_config.server_connection_rate_limit,
-                        self.lynn_config.server_max_connections_per_ip,
+                        &self.lynn_config.server_connection_rate_limit,
+                        &self.lynn_config.server_max_connections_per_ip,
                         limiter.clone(),
                     )
                 }),

@@ -246,3 +246,7 @@ required-features = ["client", "server", "spate"]
 [[example]]
 name = "spate_tls_echo"
 required-features = ["client", "server", "spate-tls"]
+
+[lints.clippy]
+# Config builders accept `impl Borrow<T>` for owned values and legacy `&T` call sites.
+needless_borrows_for_generic_args = "allow"

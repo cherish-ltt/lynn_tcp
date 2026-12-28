@@ -64,7 +64,9 @@ async fn flush_error_ends_writer_and_pending_flush_is_cancellable() {
         tx.send(HandlerResult::new_with_send_to_server(1, "message".into()).unwrap())
             .await
             .unwrap();
-        let pump = tokio::spawn(async move { write_pump(writer, 9177, 7719, &mut rx).await });
+        let pump = tokio::spawn(async move {
+            write_pump(writer, 9177, 7719, Duration::from_secs(60), false, &mut rx).await
+        });
         timeout(Duration::from_secs(2), async {
             while !flushed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -122,7 +124,9 @@ async fn tls_single_frame_flushes_after_backpressure_without_another_write() {
     let message = HandlerResult::new_with_send_to_server(1, vec![7; 1024].into()).unwrap();
     let expected = message.get_response_data().unwrap();
     tx.send(message).await.unwrap();
-    let pump = tokio::spawn(async move { write_pump(writer, 9177, 7719, &mut rx).await });
+    let pump = tokio::spawn(async move {
+        write_pump(writer, 9177, 7719, Duration::from_secs(60), false, &mut rx).await
+    });
     let mut received = vec![0; expected.len()];
     let result = timeout(Duration::from_millis(500), peer.read_exact(&mut received)).await;
     pump.abort();
@@ -138,15 +142,26 @@ async fn tls_single_frame_flushes_after_backpressure_without_another_write() {
 async fn client_scratch_shrinks_after_large_frame_or_burst_when_queue_empties() {
     let mut writer = tokio::io::sink();
     let (tx, mut rx) = mpsc::channel(128);
+    let mut deferred = None;
     let mut scratch = BytesMut::new();
     assert_eq!(scratch.capacity(), 0);
 
     // Large 128 KiB frame followed by empty queue shrinks `scratch` back to 0 B.
     let large = HandlerResult::new_with_send_to_server(1, vec![b'a'; 128 * 1024].into()).unwrap();
-    let closed = write_client_batch(&mut writer, large, 9177, 7719, &mut rx, &mut scratch)
-        .await
-        .unwrap();
-    assert!(!closed);
+    let outcome = write_client_batch(
+        &mut writer,
+        large,
+        9177,
+        7719,
+        &mut rx,
+        &mut deferred,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.wrote);
+    assert!(!outcome.closed);
+    assert!(deferred.is_none());
     assert_eq!(scratch.capacity(), 0);
 
     // Burst of 70 x 1 KiB frames keeps `scratch` while more frames remain queued, then shrinks on empty.
@@ -155,11 +170,20 @@ async fn client_scratch_shrinks_after_large_frame_or_burst_when_queue_empties() 
             .unwrap();
     }
     let first = rx.try_recv().unwrap();
-    let closed = write_client_batch(&mut writer, first, 9177, 7719, &mut rx, &mut scratch)
-        .await
-        .unwrap();
-    assert!(!closed);
-    assert!(!rx.is_empty());
+    let outcome = write_client_batch(
+        &mut writer,
+        first,
+        9177,
+        7719,
+        &mut rx,
+        &mut deferred,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.wrote);
+    assert!(!outcome.closed);
+    assert!(!rx.is_empty() || deferred.is_some());
     assert!(
         scratch.capacity() > MAX_IDLE_CLIENT_SCRATCH_CAPACITY
             && scratch.capacity() < MAX_CLIENT_BATCH_BYTES * 2,
@@ -167,11 +191,176 @@ async fn client_scratch_shrinks_after_large_frame_or_burst_when_queue_empties() 
         scratch.capacity()
     );
 
-    while let Ok(next) = rx.try_recv() {
-        write_client_batch(&mut writer, next, 9177, 7719, &mut rx, &mut scratch)
-            .await
-            .unwrap();
+    loop {
+        let next = match deferred.take() {
+            Some(frame) => frame,
+            None => match rx.try_recv() {
+                Ok(frame) => frame,
+                Err(_) => break,
+            },
+        };
+        write_client_batch(
+            &mut writer,
+            next,
+            9177,
+            7719,
+            &mut rx,
+            &mut deferred,
+            &mut scratch,
+        )
+        .await
+        .unwrap();
     }
     assert!(rx.is_empty());
+    assert!(deferred.is_none());
     assert_eq!(scratch.capacity(), 0);
+}
+
+#[tokio::test]
+async fn write_client_batch_defers_oversized_next_frame_without_exceeding_batch_cap() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut deferred = None;
+    let mut scratch = BytesMut::new();
+
+    // Small 100 B frame followed by a 128 KiB frame: first batch must NOT absorb
+    // the oversized frame, keeping the first write strictly within MAX_CLIENT_BATCH_BYTES.
+    let small = HandlerResult::new_with_send_to_server(1, vec![b's'; 100].into()).unwrap();
+    let small_len = small.encoded_len().unwrap();
+    let huge = HandlerResult::new_with_send_to_server(2, vec![b'h'; 128 * 1024].into()).unwrap();
+    let huge_len = huge.encoded_len().unwrap();
+    tx.try_send(huge).unwrap();
+
+    let mut batch1 = Vec::new();
+    let outcome = write_client_batch(
+        &mut batch1,
+        small,
+        9177,
+        7719,
+        &mut rx,
+        &mut deferred,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.wrote);
+    assert_eq!(batch1.len(), small_len);
+    assert!(batch1.len() <= MAX_CLIENT_BATCH_BYTES);
+    assert!(
+        deferred.is_some(),
+        "oversized next frame must be deferred to its own batch"
+    );
+
+    let mut batch2 = Vec::new();
+    let next = deferred.take().unwrap();
+    let outcome2 = write_client_batch(
+        &mut batch2,
+        next,
+        9177,
+        7719,
+        &mut rx,
+        &mut deferred,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(outcome2.wrote);
+    assert_eq!(batch2.len(), huge_len);
+    assert!(deferred.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_pump_sends_idle_heartbeat_periodically() {
+    use tokio::io::AsyncReadExt;
+
+    let (client_io, mut server_io) = tokio::io::duplex(1024);
+    let (_tx, mut rx) = mpsc::channel(4);
+    let pump = tokio::spawn(async move {
+        write_pump(client_io, 9177, 7719, Duration::from_secs(2), true, &mut rx).await
+    });
+
+    // Freshly connected idle peer immediately receives the initial heartbeat frame.
+    let mut initial = [0u8; 15];
+    server_io
+        .read_exact(&mut initial)
+        .await
+        .expect("initial idle heartbeat frame");
+    assert_eq!(initial[10], 2, "initial heartbeat constructor_id must be 2");
+
+    // Advance just before the next heartbeat: nothing should be written yet.
+    tokio::time::advance(Duration::from_millis(1900)).await;
+    tokio::task::yield_now().await;
+    let mut probe = [0u8; 15];
+    assert!(
+        timeout(Duration::from_millis(50), server_io.read_exact(&mut probe))
+            .await
+            .is_err(),
+        "heartbeat must not fire before heartbeat_interval elapses"
+    );
+
+    // Advance across the 2s boundary: periodic heartbeat frame arrives.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    server_io
+        .read_exact(&mut probe)
+        .await
+        .expect("periodic idle heartbeat frame");
+    assert_eq!(probe[10], 2, "heartbeat constructor_id must be 2");
+
+    // Advance another full 2s idle period: next heartbeat arrives.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut probe2 = [0u8; 15];
+    server_io
+        .read_exact(&mut probe2)
+        .await
+        .expect("second periodic idle heartbeat frame");
+    assert_eq!(probe2[10], 2, "second heartbeat constructor_id must be 2");
+
+    pump.abort();
+    let _ = pump.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_pump_defers_heartbeat_during_active_traffic() {
+    use tokio::io::AsyncReadExt;
+
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let (tx, mut rx) = mpsc::channel(16);
+    let pump = tokio::spawn(async move {
+        write_pump(client_io, 9177, 7719, Duration::from_secs(2), true, &mut rx).await
+    });
+
+    // Consume the one-time initial connect heartbeat frame.
+    let mut initial_hb = [0u8; 15];
+    server_io.read_exact(&mut initial_hb).await.unwrap();
+    assert_eq!(initial_hb[10], 2);
+
+    // Send 6 business frames spaced 1s apart (total 6s = 3x heartbeat_interval).
+    // Every single frame on the wire during active traffic must be a business
+    // frame (constructor_id == 1), with zero redundant heartbeat frames injected.
+    let expected_frame = HandlerResult::new_with_send_to_server(7, "ping".into())
+        .unwrap()
+        .get_response_data()
+        .unwrap();
+    for _ in 0..6 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tx.send(HandlerResult::new_with_send_to_server(7, "ping".into()).unwrap())
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; expected_frame.len()];
+        server_io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            buf[10], 1,
+            "active business stream must not inject heartbeat frames"
+        );
+        assert_eq!(buf, expected_frame);
+    }
+
+    // Stop sending business traffic and wait one full heartbeat interval:
+    // exactly one heartbeat frame must now be sent to keep the idle connection alive.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut hb = [0u8; 15];
+    server_io.read_exact(&mut hb).await.unwrap();
+    assert_eq!(hb[10], 2, "idle connection must resume heartbeat keepalive");
+
+    pump.abort();
+    let _ = pump.await;
 }
