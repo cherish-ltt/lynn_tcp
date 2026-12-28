@@ -69,6 +69,17 @@ impl BigBufReader {
         &mut self,
         reader: &mut R,
     ) -> std::io::Result<usize> {
+        self.read_from_with_on_idle(reader, || {}).await
+    }
+
+    /// Reads socket bytes directly into the internal buffer, invoking `on_idle` when the
+    /// connection transitions to `Poll::Pending` with no buffered frame data.
+    #[cfg(any(feature = "server", feature = "client"))]
+    pub(crate) async fn read_from_with_on_idle<R: AsyncRead + Unpin, F: FnMut()>(
+        &mut self,
+        reader: &mut R,
+        mut on_idle: F,
+    ) -> std::io::Result<usize> {
         if self.failed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -89,15 +100,23 @@ impl BigBufReader {
         }
 
         std::future::poll_fn(|cx| {
-            // Keep idle / freshly shrunk connections at 0 heap bytes by probing
-            // with a stack buffer local to this synchronous poll closure (never
-            // held across `.await`, and never passing a 0-length `ReadBuf`).
-            if self.data.is_empty() && self.data.capacity() == 0 {
+            let target_window = read_cap.min(self.read_window);
+            // Keep idle / freshly shrunk / low-tail empty connections at 0 heap bytes by
+            // probing with a stack buffer local to this synchronous poll closure (never held
+            // across `.await`, and never passing a 0-length `ReadBuf`).
+            if self.data.is_empty() && self.data.capacity() < STACK_PROBE_SIZE.min(target_window) {
                 let mut stack = [0u8; STACK_PROBE_SIZE];
                 let stack_cap = read_cap.min(stack.len());
                 let mut read_buf = ReadBuf::new(&mut stack[..stack_cap]);
                 return match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                    Poll::Pending => Poll::Pending,
+                    Poll::Pending => {
+                        if self.data.capacity() > 0 {
+                            self.data = BytesMut::new();
+                            self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
+                        }
+                        on_idle();
+                        Poll::Pending
+                    },
                     Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                     Poll::Ready(Ok(())) => {
                         let n = read_buf.filled().len();
@@ -115,11 +134,7 @@ impl BigBufReader {
                     },
                 };
             }
-
-            let idle_shrink_candidate =
-                self.data.is_empty() && self.data.capacity() > INITIAL_READ_WINDOW;
-            let target_window = read_cap.min(self.read_window);
-            if !idle_shrink_candidate
+            if !self.data.is_empty()
                 && self.data.capacity() - self.data.len() < STACK_PROBE_SIZE.min(target_window)
             {
                 self.data.reserve(target_window);
@@ -129,9 +144,12 @@ impl BigBufReader {
             let mut fut = std::pin::pin!(reader.read_buf(&mut limited));
             match fut.as_mut().poll(cx) {
                 Poll::Pending => {
-                    if self.data.is_empty() && self.data.capacity() > INITIAL_READ_WINDOW {
-                        self.data = BytesMut::new();
-                        self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
+                    if self.data.is_empty() {
+                        if self.data.capacity() > 0 {
+                            self.data = BytesMut::new();
+                            self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
+                        }
+                        on_idle();
                     }
                     Poll::Pending
                 },
@@ -210,7 +228,9 @@ impl BigBufReader {
             payload
         };
         if self.data.is_empty()
-            && (self.data.capacity() > instant_shrink_limit || frame_len > instant_shrink_limit)
+            && (self.data.capacity() == 0
+                || self.data.capacity() > instant_shrink_limit
+                || frame_len > instant_shrink_limit)
         {
             self.data = BytesMut::new();
             self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
@@ -573,5 +593,114 @@ mod tests {
         }
         assert_eq!(got.unwrap().len(), 8 * 1024 + 3);
         assert_eq!(reader.read_window, DEFAULT_MAX_RECEIVE_BYTES_SIZE);
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn small_frame_shrinks_to_zero_and_invokes_on_idle_when_pending() {
+        let small = frame(1, 1, b"ping").to_vec();
+        let mut reader = BigBufReader::new(HEADER, TAIL);
+        let mut source = ScriptedReader::new(vec![
+            Poll::Ready(Ok(small.clone())),
+            Poll::Pending,
+            Poll::Ready(Ok(small.clone())),
+            Poll::Pending,
+        ]);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut idle_calls = 0usize;
+
+        // First small frame allocates up to INITIAL_READ_WINDOW.
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(n)) if n == small.len()));
+        }
+        assert_eq!(idle_calls, 0);
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().as_ref(),
+            b"\x01\x01\x00ping"
+        );
+        assert!(reader.data.is_empty());
+        assert!(reader.data.capacity() > 0 && reader.data.capacity() <= INITIAL_READ_WINDOW);
+
+        // Entering Poll::Pending with empty data releases the <=4 KiB buffer back to 0 B and fires on_idle.
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(idle_calls, 1);
+        assert_eq!(reader.data.capacity(), 0);
+        assert_eq!(reader.read_window, INITIAL_READ_WINDOW);
+
+        // Next wake reads cleanly via the stack probe without losing frames, then shrinks again on Pending.
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(n)) if n == small.len()));
+        }
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().as_ref(),
+            b"\x01\x01\x00ping"
+        );
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(idle_calls, 2);
+        assert_eq!(reader.data.capacity(), 0);
+    }
+
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn partial_frame_does_not_shrink_or_invoke_on_idle_on_pending() {
+        let full = frame(1, 1, b"hello-world").to_vec();
+        let split = 8;
+        let mut reader = BigBufReader::new(HEADER, TAIL);
+        let mut source = ScriptedReader::new(vec![
+            Poll::Ready(Ok(full[..split].to_vec())),
+            Poll::Pending,
+            Poll::Ready(Ok(full[split..].to_vec())),
+        ]);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut idle_calls = 0usize;
+
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(n)) if n == split));
+        }
+        assert!(reader.next_frame().unwrap().is_none());
+        assert_eq!(reader.data.len(), split);
+
+        // Pending with partial buffered bytes must keep the partial frame and skip on_idle.
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(idle_calls, 0);
+        assert_eq!(reader.data.len(), split);
+
+        {
+            let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
+                idle_calls += 1;
+            }));
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(n)) if n == full.len() - split
+            ));
+        }
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().as_ref(),
+            b"\x01\x01\x00hello-world"
+        );
     }
 }
