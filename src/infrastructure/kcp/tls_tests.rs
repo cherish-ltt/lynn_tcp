@@ -87,7 +87,7 @@ async fn pair() -> (KcpStream, KcpStream, [Weak<UdpSocket>; 2]) {
     let sockets = [Arc::downgrade(&a), Arc::downgrade(&b)];
     a.connect(b.local_addr().unwrap()).await.unwrap();
     let (tx, rx) = mpsc::channel(KcpConfig::default().packet_queue_size);
-    let (left, ready) = KcpStream::start(
+    let (left, ready) = KcpStream::start_bytes(
         a.clone(),
         b.local_addr().unwrap(),
         42,
@@ -96,7 +96,7 @@ async fn pair() -> (KcpStream, KcpStream, [Weak<UdpSocket>; 2]) {
         None,
     )
     .unwrap();
-    let (right, other) = KcpStream::start(
+    let (right, other) = KcpStream::start_bytes(
         b.clone(),
         a.local_addr().unwrap(),
         42,
@@ -112,7 +112,7 @@ async fn pair() -> (KcpStream, KcpStream, [Weak<UdpSocket>; 2]) {
                 _ = tx.closed() => break,
                 packet = b.recv_from(&mut bytes) => {
                     let (n, _) = packet.unwrap();
-                    if tx.send(bytes[..n].to_vec()).await.is_err() { break; }
+                    if tx.send(bytes[..n].to_vec().into()).await.is_err() { break; }
                 },
             }
         }

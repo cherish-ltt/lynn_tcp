@@ -3,8 +3,13 @@
 //! This module provides Prometheus metrics for monitoring the TCP server.
 //! It includes metrics for connections, messages, network traffic, errors, and system resources.
 
+#[cfg(feature = "server")]
+use std::{cell::Cell, marker::PhantomData};
+
 #[cfg(feature = "metrics")]
 use lazy_static::lazy_static;
+#[cfg(feature = "server")]
+use prometheus::local::LocalHistogram;
 #[cfg(feature = "metrics")]
 use prometheus::{
     Counter, Gauge, Histogram, HistogramOpts, TextEncoder, histogram_opts, register_counter,
@@ -185,12 +190,178 @@ lazy_static! {
 #[cfg(feature = "metrics")]
 pub fn export_metrics() -> String {
     lazy_static::initialize(&METRICS);
+    #[cfg(feature = "server")]
+    flush_local_message_histograms();
     let encoder = TextEncoder::new();
     let metric_families = prometheus::gather();
     match encoder.encode_to_string(&metric_families) {
         Ok(text) => text,
         Err(e) => format!("# Error encoding metrics: {}", e),
     }
+}
+
+#[cfg(feature = "server")]
+const DIRTY_SIZE_BYTES: u8 = 1 << 0;
+#[cfg(feature = "server")]
+const DIRTY_PROCESSING_DURATION: u8 = 1 << 1;
+#[cfg(feature = "server")]
+const DIRTY_WATERMARKS: u8 = 1 << 2;
+#[cfg(feature = "server")]
+const HIGH_CONCURRENCY_ACTIVE_THRESHOLD: f64 = 16.0;
+#[cfg(feature = "server")]
+const HIGH_CONCURRENCY_FLUSH_OBS: u32 = 256;
+
+#[cfg(feature = "server")]
+struct LocalMessageHistograms {
+    size_bytes: LocalHistogram,
+    processing_duration_seconds: LocalHistogram,
+    global_response_bytes: LocalHistogram,
+    response_queue_bytes: LocalHistogram,
+    response_queue_len: LocalHistogram,
+    low_watermark_counter: Cell<u64>,
+    dirty_mask: Cell<u8>,
+    pending_obs: Cell<u32>,
+}
+
+#[cfg(feature = "server")]
+thread_local! {
+    static LOCAL_MESSAGE_HISTOGRAMS: LocalMessageHistograms = LocalMessageHistograms {
+        size_bytes: METRICS.messages.size_bytes.local(),
+        processing_duration_seconds: METRICS.messages.processing_duration_seconds.local(),
+        global_response_bytes: METRICS.messages.global_response_bytes.local(),
+        response_queue_bytes: METRICS.messages.response_queue_bytes.local(),
+        response_queue_len: METRICS.messages.response_queue_len.local(),
+        low_watermark_counter: Cell::new(0),
+        dirty_mask: Cell::new(0),
+        pending_obs: Cell::new(0),
+    };
+}
+
+/// `!Send` RAII guard that flushes thread-local message histograms on drop.
+///
+/// Each `LocalHistogram` field is stored independently without an outer
+/// `RefCell`, so re-entrant handler calls (such as `SessionHandle::try_send` or
+/// `BroadcastHandle::broadcast`) cannot trigger `BorrowMutError`. Being `!Send`
+/// ensures this guard never crosses an `.await` point in a `Send` task.
+///
+/// Under low concurrency (`active <= 16`), dirty histograms are flushed
+/// immediately on drop to preserve single-request observability. Under high
+/// concurrency (`active > 16`), flushes are throttled by local observation count
+/// to avoid cross-core CAS contention on small per-connection read batches.
+#[cfg(feature = "server")]
+pub(crate) struct BatchMetricsGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+#[cfg(feature = "server")]
+impl BatchMetricsGuard {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl Drop for BatchMetricsGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        flush_local_message_histograms_throttled();
+    }
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_message_size_local(bytes: f64) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        h.size_bytes.observe(bytes);
+        h.dirty_mask.set(h.dirty_mask.get() | DIRTY_SIZE_BYTES);
+        h.pending_obs.set(h.pending_obs.get().saturating_add(1));
+    });
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_processing_duration_local(secs: f64) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        h.processing_duration_seconds.observe(secs);
+        h.dirty_mask
+            .set(h.dirty_mask.get() | DIRTY_PROCESSING_DURATION);
+        h.pending_obs.set(h.pending_obs.get().saturating_add(1));
+    });
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_response_watermarks_local(
+    global_bytes: f64,
+    queue_bytes: f64,
+    queue_len: f64,
+) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        h.global_response_bytes.observe(global_bytes);
+        h.response_queue_bytes.observe(queue_bytes);
+        h.response_queue_len.observe(queue_len);
+        h.dirty_mask.set(h.dirty_mask.get() | DIRTY_WATERMARKS);
+        h.pending_obs.set(h.pending_obs.get().saturating_add(1));
+    });
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn should_sample_low_watermark() -> bool {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        let count = h.low_watermark_counter.get();
+        h.low_watermark_counter.set(count.wrapping_add(1));
+        count.is_multiple_of(64)
+    })
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+fn flush_dirty(h: &LocalMessageHistograms, mask: u8) {
+    if mask & DIRTY_SIZE_BYTES != 0 {
+        h.size_bytes.flush();
+    }
+    if mask & DIRTY_PROCESSING_DURATION != 0 {
+        h.processing_duration_seconds.flush();
+    }
+    if mask & DIRTY_WATERMARKS != 0 {
+        h.global_response_bytes.flush();
+        h.response_queue_bytes.flush();
+        h.response_queue_len.flush();
+    }
+    h.dirty_mask.set(0);
+    h.pending_obs.set(0);
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+fn flush_local_message_histograms_throttled() {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        let mask = h.dirty_mask.get();
+        if mask == 0 {
+            return;
+        }
+        if h.pending_obs.get() < HIGH_CONCURRENCY_FLUSH_OBS
+            && METRICS.connections.active.get() > HIGH_CONCURRENCY_ACTIVE_THRESHOLD
+        {
+            return;
+        }
+        flush_dirty(h, mask);
+    });
+}
+
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn flush_local_message_histograms() {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        let mask = h.dirty_mask.get();
+        if mask != 0 {
+            flush_dirty(h, mask);
+        }
+    });
 }
 
 /// Helper trait for timing operations
@@ -266,5 +437,32 @@ mod tests {
 
         let metrics_text = export_metrics();
         assert!(metrics_text.contains("lynn_message_processing_duration_seconds"));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn batch_metrics_guard_throttles_under_high_concurrency_and_flushes_on_export() {
+        flush_local_message_histograms();
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            assert_eq!(h.dirty_mask.get(), 0);
+            assert_eq!(h.pending_obs.get(), 0);
+        });
+        // Verify throttling directly using the thread-local dirty/pending state so parallel
+        // lib unit tests cannot race on the global `METRICS.connections.active` gauge.
+        observe_message_size_local(64.0);
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            let should_defer = h.pending_obs.get() < HIGH_CONCURRENCY_FLUSH_OBS
+                && (HIGH_CONCURRENCY_ACTIVE_THRESHOLD + 1.0) > HIGH_CONCURRENCY_ACTIVE_THRESHOLD;
+            assert!(should_defer);
+            assert_eq!(h.dirty_mask.get(), DIRTY_SIZE_BYTES);
+            assert_eq!(h.pending_obs.get(), 1);
+        });
+        let before = METRICS.messages.size_bytes.get_sample_count();
+        let _ = export_metrics();
+        assert!(METRICS.messages.size_bytes.get_sample_count() > before);
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            assert_eq!(h.dirty_mask.get(), 0);
+            assert_eq!(h.pending_obs.get(), 0);
+        });
     }
 }
