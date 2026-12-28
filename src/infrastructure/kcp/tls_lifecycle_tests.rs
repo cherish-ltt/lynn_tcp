@@ -41,7 +41,7 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
     ));
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     socket.connect(addr).await.unwrap();
-    let (stream, ready) = KcpStream::start(
+    let (stream, ready) = KcpStream::start_bytes(
         socket.clone(),
         addr,
         1,
@@ -99,7 +99,8 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
     let replacement = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     replacement.connect(addr).await.unwrap();
     let (stream, ready) =
-        KcpStream::start(replacement, addr, 2, KcpConfig::default(), Mode::Tls, None).unwrap();
+        KcpStream::start_bytes(replacement, addr, 2, KcpConfig::default(), Mode::Tls, None)
+            .unwrap();
     timeout(Duration::from_secs(2), ready)
         .await
         .unwrap()
@@ -126,8 +127,8 @@ async fn accept_kcp(
 ) -> (KcpStream, tokio::task::JoinHandle<()>) {
     let (header, _) = KcpPacketHeader::from_bytes(&mut first_packet.as_slice()).unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(KcpConfig::default().packet_queue_size);
-    tx.send(first_packet).await.unwrap();
-    let (stream, ready) = KcpStream::start(
+    tx.send(first_packet.into()).await.unwrap();
+    let (stream, ready) = KcpStream::start_bytes(
         socket.clone(),
         peer,
         header.conv,
@@ -143,7 +144,7 @@ async fn accept_kcp(
                 _ = tx.closed() => break,
                 received = socket.recv_from(&mut bytes) => {
                     let (length, _) = received.unwrap();
-                    if tx.send(bytes[..length].to_vec()).await.is_err() { break; }
+                    if tx.send(bytes[..length].to_vec().into()).await.is_err() { break; }
                 },
             }
         }

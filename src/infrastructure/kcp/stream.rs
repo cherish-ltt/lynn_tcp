@@ -7,6 +7,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     net::UdpSocket,
@@ -34,13 +35,13 @@ impl KcpStream {
         clippy::too_many_arguments,
         reason = "transport construction requires peer, mode and bounded ingress"
     )]
-    pub(crate) fn start(
+    pub(crate) fn start_bytes(
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
         conv: u32,
         config: KcpConfig,
         mode: Mode,
-        incoming: Option<mpsc::Receiver<Vec<u8>>>,
+        incoming: Option<mpsc::Receiver<Bytes>>,
     ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
         config.validate().map_err(io::Error::other)?;
         let (io, transport) = tokio::io::duplex(config.buffer_size);
@@ -76,10 +77,37 @@ impl KcpStream {
         ))
     }
 
+    #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test adapter preserving Vec<u8> ingress signature"
+    )]
+    pub(crate) fn start(
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+        conv: u32,
+        config: KcpConfig,
+        mode: Mode,
+        incoming: Option<mpsc::Receiver<Vec<u8>>>,
+    ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
+        let incoming = incoming.map(|mut vec_rx| {
+            let (tx, rx) = mpsc::channel(config.packet_queue_size.max(1));
+            tokio::spawn(async move {
+                while let Some(pkt) = vec_rx.recv().await {
+                    if tx.send(Bytes::from(pkt)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
+        Self::start_bytes(socket, peer, conv, config, mode, incoming)
+    }
+
     #[cfg(feature = "server")]
     pub(crate) fn track_server_worker(
         &mut self,
-        tasks: &crate::application::server::server_tasks::ServerTasks,
+        tasks: &crate::infrastructure::connection::lifecycle::TaskLifecycle,
     ) {
         let Some(worker) = self.worker.take() else {
             return;
@@ -125,7 +153,7 @@ impl KcpStream {
         );
         socket.connect(peer).await?;
         let conv = (RandomState::new().hash_one(socket.local_addr()?) as u32).max(1);
-        let (stream, ready) = Self::start(socket, peer, conv, config, mode, None)?;
+        let (stream, ready) = Self::start_bytes(socket, peer, conv, config, mode, None)?;
         ready
             .await
             .map_err(|_| io::Error::other("KCP handshake worker stopped"))??;
