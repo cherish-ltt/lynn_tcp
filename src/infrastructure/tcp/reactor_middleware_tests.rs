@@ -26,7 +26,7 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let (transport, mut peer) = tokio::io::duplex(1);
     let (user, writer, _) = LynnUser::new(
-        Box::new(transport),
+        Box::new(transport).into(),
         new_last_active(),
         0,
         64,
@@ -151,7 +151,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let clients = Arc::new(DashMap::new());
     let (old_completion, old_observer) = SessionObserver::new();
     let (old_user, old_writer, old_removed) = LynnUser::new(
-        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::sink()).into(),
         new_last_active(),
         0,
         64,
@@ -205,7 +205,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
     let (new_user, new_writer, new_removed) = LynnUser::new(
-        Box::new(transport),
+        Box::new(transport).into(),
         new_last_active(),
         0,
         64,

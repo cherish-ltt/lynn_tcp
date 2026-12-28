@@ -4,12 +4,13 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::{Buf, BytesMut};
-use spate_udp::{Connection, Endpoint, Stream};
+use spate_udp::{Connection, Endpoint, RecvStream, SendStream, Stream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -445,6 +446,61 @@ impl SpateStream {
         self.completion.subscribe()
     }
 
+    /// Splits a single-stream `SpateStream` into lock-free read and write halves
+    /// using `spate_udp::Stream::into_split`, avoiding `tokio::io::split` `BiLock`
+    /// contention on full-duplex traffic. Returns `Err(Box<Self>)` for mux streams.
+    pub(crate) fn into_split_single(
+        self,
+    ) -> Result<(SpateSingleReadHalf, SpateSingleWriteHalf), Box<Self>> {
+        let Self {
+            flush,
+            shutdown_flush,
+            inner,
+            connection,
+            _endpoint,
+            completion,
+            flush_timeout,
+            shutdown_done,
+            single_fin_sent,
+        } = self;
+        let stream = match inner {
+            Inner::Single(stream) => stream,
+            other => {
+                return Err(Box::new(Self {
+                    flush,
+                    shutdown_flush,
+                    inner: other,
+                    connection,
+                    _endpoint,
+                    completion,
+                    flush_timeout,
+                    shutdown_done,
+                    single_fin_sent,
+                }));
+            },
+        };
+        let (recv, send) = (*stream).into_split();
+        let shared = Arc::new(SpateSingleShared {
+            connection,
+            _endpoint,
+            _completion: completion,
+        });
+        Ok((
+            SpateSingleReadHalf {
+                recv,
+                _shared: Arc::clone(&shared),
+            },
+            SpateSingleWriteHalf {
+                shutdown_flush,
+                send,
+                shared,
+                flush_timeout,
+                shutdown_done,
+                single_fin_sent,
+            },
+        ))
+    }
+
     pub(crate) fn flush_future(connection: &Connection, timeout: Option<Duration>) -> Flush {
         let connection = connection.clone();
         Box::pin(async move {
@@ -678,6 +734,80 @@ impl AsyncWrite for SpateStream {
         this.flush = None;
         if this.shutdown_flush.is_none() {
             this.shutdown_flush = Some(Self::flush_future(&this.connection, this.flush_timeout));
+        }
+        let result = this.shutdown_flush.as_mut().unwrap().as_mut().poll(cx);
+        if let Poll::Ready(Ok(())) = &result {
+            this.shutdown_flush = None;
+            this.shutdown_done = true;
+        }
+        result
+    }
+}
+
+struct SpateSingleShared {
+    // Field order ensures connection/endpoint drop before the completion watch closes.
+    connection: Connection,
+    _endpoint: Option<Endpoint>,
+    _completion: watch::Sender<()>,
+}
+
+/// Lock-free read half of a single-stream [`SpateStream`].
+pub(crate) struct SpateSingleReadHalf {
+    // Field order ensures the stream half drops before the shared connection/completion.
+    recv: RecvStream,
+    _shared: Arc<SpateSingleShared>,
+}
+
+impl AsyncRead for SpateSingleReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().recv).poll_read(cx, buf)
+    }
+}
+
+/// Lock-free write half of a single-stream [`SpateStream`].
+pub(crate) struct SpateSingleWriteHalf {
+    // Field order ensures flush futures and send stream drop before shared connection/completion.
+    shutdown_flush: Option<Flush>,
+    send: SendStream,
+    shared: Arc<SpateSingleShared>,
+    flush_timeout: Option<Duration>,
+    shutdown_done: bool,
+    single_fin_sent: bool,
+}
+
+impl AsyncWrite for SpateSingleWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().send).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Matches `LynnStream::Spate`'s buffered flush semantics: single-stream writes
+        // enqueue directly into Spate's outbound stream queue without waiting for peer ACK.
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        if !this.single_fin_sent {
+            std::task::ready!(Pin::new(&mut this.send).poll_shutdown(cx))?;
+            this.single_fin_sent = true;
+        }
+        if this.shutdown_flush.is_none() {
+            this.shutdown_flush = Some(SpateStream::flush_future(
+                &this.shared.connection,
+                this.flush_timeout,
+            ));
         }
         let result = this.shutdown_flush.as_mut().unwrap().as_mut().poll(cx);
         if let Poll::Ready(Ok(())) = &result {

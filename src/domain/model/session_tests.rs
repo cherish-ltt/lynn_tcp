@@ -16,7 +16,7 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (transport, _blocked_peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (user, writer, removed) = LynnUser::new(
-        Box::new(write),
+        Box::new(write).into(),
         new_last_active(),
         0,
         64,
@@ -52,7 +52,7 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (healthy_read, write) =
         tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (healthy, healthy_writer, removed) = LynnUser::new(
-        Box::new(write),
+        Box::new(write).into(),
         new_last_active(),
         0,
         64,
@@ -131,7 +131,7 @@ async fn owner_cancellation_rejects_enqueue_before_transport_teardown() {
     let (transport, _peer) = tokio::io::duplex(64);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (user, writer, removed) = LynnUser::new(
-        Box::new(write),
+        Box::new(write).into(),
         new_last_active(),
         0,
         64,
@@ -314,7 +314,7 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
     let (transport, _blocked_peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (user, writer, removed) = LynnUser::new(
-        Box::new(write),
+        Box::new(write).into(),
         new_last_active(),
         0,
         64,
@@ -353,7 +353,7 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
     let (healthy_read, write) =
         tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
     let (healthy, healthy_writer, removed) = LynnUser::new(
-        Box::new(write),
+        Box::new(write).into(),
         new_last_active(),
         0,
         64,
