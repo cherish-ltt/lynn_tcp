@@ -1035,3 +1035,139 @@ async fn half_close_deadline_cannot_be_bypassed_by_continuous_frames_on_open_str
     spammer.abort();
     let _ = spammer.await;
 }
+
+#[tokio::test]
+async fn tls_mux_raw_read_budget_yields_to_small_frame_and_holds_zero_idle_buffer() {
+    let certs = Certificates::new();
+    let config = mux_config(&[(2, 2)]);
+    let server_tls = Arc::new(
+        build_server_acceptor_mode(
+            &TlsServerConfig::new(certs.server_cert.clone(), certs.server_key.clone()),
+            true,
+        )
+        .unwrap(),
+    );
+    let server_ep = Endpoint::bind_with_config(
+        "127.0.0.1:0",
+        config.effective_endpoint_config(Mode::TlsMux),
+    )
+    .await
+    .unwrap();
+    let addr = server_ep.local_addr().unwrap();
+    let client_tls = build_client_tls_mode(
+        &TlsClientConfigBuilder::new()
+            .with_ca_cert_path(certs.ca.clone())
+            .build(),
+        &addr.to_string(),
+        true,
+    )
+    .unwrap();
+
+    let server_cfg = config.clone();
+    let server_acceptor = server_tls.clone();
+    let server_task = tokio::spawn(async move {
+        let conn = server_ep.accept().await.unwrap();
+        let stream = SpateTlsMuxStream::accept(
+            conn,
+            &server_cfg,
+            &server_acceptor,
+            (CUSTOM_HEADER, CUSTOM_TAIL),
+        )
+        .await
+        .unwrap();
+        (stream, server_ep)
+    });
+
+    let client_ep = Endpoint::bind_with_config(
+        "127.0.0.1:0",
+        config.effective_endpoint_config(Mode::TlsMux),
+    )
+    .await
+    .unwrap();
+    let client_conn = client_ep.connect(addr, 808).await.unwrap();
+    let expected_ids = config.distinct_stream_ids();
+    let ready = encode_tls_mux_ready(&expected_ids);
+
+    let mut streams = std::collections::BTreeMap::new();
+    for &id in &expected_ids {
+        let mut raw = client_conn.open_stream(id).await.unwrap();
+        let hello = Mode::TlsMux.hello();
+        raw.write_all(hello).await.unwrap();
+        raw.flush().await.unwrap();
+        let mut echo = vec![0; hello.len()];
+        raw.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo.as_slice(), hello);
+        let mut tls = client_tls
+            .connector
+            .connect(client_tls.server_name.clone(), TransportFlush(raw))
+            .await
+            .unwrap();
+        tls.write_all(&ready).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut server_ready = vec![0; ready.len()];
+        tls.read_exact(&mut server_ready).await.unwrap();
+        streams.insert(id, tls);
+    }
+
+    let (mut server_stream, _server_ep) = timeout(Duration::from_secs(3), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Freshly established TLS-mux peers must hold zero heap buffer capacity.
+    assert_eq!(server_stream.max_peer_buffer_capacity(), 0);
+
+    // Send 160 KiB (> READ_PEER_RAW_BUDGET = 64 KiB) of a 256 KiB encrypted frame on stream 1
+    // without completing it, alongside a complete small encrypted frame on stream 2.
+    let large_frame = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 1, &vec![0x5Au8; 256 * 1024]);
+    let small_frame = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 2, b"tls-small-frame");
+    let split_at = 160 * 1024;
+
+    {
+        let s1 = streams.get_mut(&1).unwrap();
+        s1.write_all(&large_frame[..split_at]).await.unwrap();
+        s1.flush().await.unwrap();
+    }
+    {
+        let s2 = streams.get_mut(&2).unwrap();
+        s2.write_all(&small_frame).await.unwrap();
+        s2.flush().await.unwrap();
+    }
+
+    // Stream 2's small frame must arrive immediately without waiting for stream 1's large frame.
+    let mut got_small = vec![0u8; small_frame.len()];
+    timeout(
+        Duration::from_secs(3),
+        server_stream.read_exact(&mut got_small),
+    )
+    .await
+    .expect("small TLS frame on stream 2 must not be starved by partial large frame on stream 1")
+    .unwrap();
+    assert_eq!(got_small, small_frame);
+
+    // Complete stream 1's large frame; continuation scheduling must deliver it intact.
+    {
+        let s1 = streams.get_mut(&1).unwrap();
+        s1.write_all(&large_frame[split_at..]).await.unwrap();
+        s1.flush().await.unwrap();
+    }
+
+    let mut got_large = vec![0u8; large_frame.len()];
+    timeout(
+        Duration::from_secs(5),
+        server_stream.read_exact(&mut got_large),
+    )
+    .await
+    .expect("remaining bytes of large TLS frame must be delivered via continuation wake")
+    .unwrap();
+    assert_eq!(got_large, large_frame);
+
+    // After draining and polling once while idle, all peer buffers must drop to 0 capacity.
+    let mut probe = [0u8; 16];
+    let _ = timeout(Duration::from_millis(20), server_stream.read(&mut probe)).await;
+    assert_eq!(
+        server_stream.max_peer_buffer_capacity(),
+        0,
+        "idle TLS-mux peers must not retain heap buffers"
+    );
+}

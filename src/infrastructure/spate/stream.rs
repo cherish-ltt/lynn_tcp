@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     io,
     net::SocketAddr,
@@ -9,10 +9,10 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use spate_udp::{Connection, Endpoint, RecvStream, SendStream, Stream};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     sync::watch,
 };
 
@@ -24,14 +24,121 @@ type AcceptFuture = Pin<Box<dyn Future<Output = Option<Stream>> + Send>>;
 type OpenFuture = Pin<Box<dyn Future<Output = io::Result<Stream>> + Send>>;
 
 const READ_CHUNK_SIZE: usize = 16 * 1024;
-const READ_OUT_BUDGET: usize = 64 * 1024;
+const STACK_PROBE_SIZE: usize = 2048;
+pub(super) const READ_OUT_BUDGET: usize = 64 * 1024;
+pub(super) const READ_PEER_RAW_BUDGET: usize = 64 * 1024;
 const IDLE_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
+const OUT_QUEUE_SHRINK_THRESHOLD: usize = 64;
 const MAX_PENDING_BYTES: usize = MAX_MESSAGE_SIZE + 10 + 64 * 1024;
 
 pub(crate) fn shrink_idle_buffer(buffer: &mut BytesMut) {
     if buffer.is_empty() && buffer.capacity() > IDLE_BUFFER_SHRINK_THRESHOLD {
         *buffer = BytesMut::new();
     }
+}
+
+pub(super) struct OutQueue {
+    frames: VecDeque<Bytes>,
+    bytes: usize,
+}
+
+impl OutQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn push(&mut self, frame: Bytes) {
+        self.bytes += frame.len();
+        self.frames.push_back(frame);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+        if self.frames.capacity() > OUT_QUEUE_SHRINK_THRESHOLD {
+            self.frames = VecDeque::new();
+        }
+    }
+
+    pub(super) fn copy_to(&mut self, buf: &mut ReadBuf<'_>) {
+        while buf.remaining() > 0 {
+            let Some(front) = self.frames.front_mut() else {
+                break;
+            };
+            let copied = buf.remaining().min(front.len());
+            buf.put_slice(&front[..copied]);
+            front.advance(copied);
+            self.bytes -= copied;
+            if front.is_empty() {
+                self.frames.pop_front();
+            }
+        }
+        if self.frames.is_empty() && self.frames.capacity() > OUT_QUEUE_SHRINK_THRESHOLD {
+            self.frames = VecDeque::new();
+        }
+    }
+}
+
+/// Reads from `stream` into `buffer` without a persistent heap scratch buffer.
+///
+/// - Completely idle peers (`capacity() == 0`) probe via a small synchronous stack buffer so
+///   unused streams hold zero heap memory.
+/// - Active peers reclaim their existing `BytesMut` slab in place via `try_reclaim` before
+///   reading directly into spare capacity, avoiding both `scratch` copies and per-frame reallocs.
+pub(super) fn poll_read_into_buffer<S: AsyncRead + Unpin>(
+    cx: &mut Context<'_>,
+    stream: &mut S,
+    buffer: &mut BytesMut,
+    max_bytes: usize,
+) -> Poll<io::Result<usize>> {
+    let probe_limit = STACK_PROBE_SIZE.min(max_bytes);
+    if buffer.is_empty() && buffer.capacity() > 0 {
+        // Expose any oversized underlying slab (> 64 KiB) freed after `split_to` so
+        // `shrink_idle_buffer` can release it; otherwise reclaim small slabs in place.
+        if buffer.try_reclaim(IDLE_BUFFER_SHRINK_THRESHOLD + 1) {
+            shrink_idle_buffer(buffer);
+        } else {
+            let _ = buffer.try_reclaim(max_bytes);
+        }
+    }
+    if buffer.is_empty() && buffer.capacity() == 0 {
+        let mut stack = [0u8; STACK_PROBE_SIZE];
+        let mut read_buf = ReadBuf::new(&mut stack[..probe_limit]);
+        return match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if !filled.is_empty() {
+                    let initial_cap = if filled.len() == probe_limit {
+                        max_bytes.max(filled.len())
+                    } else {
+                        filled.len()
+                    };
+                    buffer.reserve(initial_cap);
+                    buffer.extend_from_slice(filled);
+                }
+                Poll::Ready(Ok(filled.len()))
+            },
+        };
+    }
+    if buffer.capacity() - buffer.len() < probe_limit {
+        buffer.reserve(max_bytes);
+    }
+    let mut limited = (&mut *buffer).limit(max_bytes);
+    let mut fut = std::pin::pin!(stream.read_buf(&mut limited));
+    fut.as_mut().poll(cx)
 }
 
 enum Inner {
@@ -76,8 +183,7 @@ struct MuxState {
     default_stream_id: u64,
     pending: BytesMut,
     write_offset: usize,
-    out: BytesMut,
-    scratch: Vec<u8>,
+    out: OutQueue,
     last_read: Option<u64>,
 }
 
@@ -94,8 +200,7 @@ impl MuxState {
             default_stream_id: config.stream_id,
             pending: BytesMut::new(),
             write_offset: 0,
-            out: BytesMut::new(),
-            scratch: Vec::new(),
+            out: OutQueue::new(),
             last_read: None,
         }
     }
@@ -266,7 +371,7 @@ fn dispatch(
     }
 }
 
-fn parse_frames(buffer: &mut BytesMut, out: &mut BytesMut) -> io::Result<()> {
+fn parse_frames(buffer: &mut BytesMut, out: &mut OutQueue) -> io::Result<()> {
     loop {
         if buffer.len() < 10 {
             return Ok(());
@@ -284,49 +389,40 @@ fn parse_frames(buffer: &mut BytesMut, out: &mut BytesMut) -> io::Result<()> {
         if buffer.len() < frame_len {
             return Ok(());
         }
-        let frame = buffer.split_to(frame_len);
-        out.extend_from_slice(&frame);
+        out.push(buffer.split_to(frame_len).freeze());
     }
 }
 
-fn drain_peer(
-    cx: &mut Context<'_>,
-    peer: &mut MuxPeer,
-    out: &mut BytesMut,
-    scratch: &mut Vec<u8>,
-) -> io::Result<()> {
+fn drain_peer(cx: &mut Context<'_>, peer: &mut MuxPeer, out: &mut OutQueue) -> io::Result<bool> {
     if peer.read_eof {
-        return Ok(());
+        return Ok(false);
     }
-    if scratch.len() < READ_CHUNK_SIZE {
-        scratch.resize(READ_CHUNK_SIZE, 0);
-    }
-    while out.len() < READ_OUT_BUDGET {
-        let mut read_buf = ReadBuf::new(scratch.as_mut_slice());
-        match Pin::new(&mut peer.stream).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled();
-                if filled.is_empty() {
-                    peer.read_eof = true;
-                    parse_frames(&mut peer.buffer, out)?;
-                    if !peer.buffer.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "Spate stream ended with incomplete frame",
-                        ));
-                    }
-                    shrink_idle_buffer(&mut peer.buffer);
-                    break;
+    let mut raw_read = 0usize;
+    while out.len() < READ_OUT_BUDGET && raw_read < READ_PEER_RAW_BUDGET {
+        let max_bytes = READ_CHUNK_SIZE.min(READ_PEER_RAW_BUDGET - raw_read);
+        match poll_read_into_buffer(cx, &mut peer.stream, &mut peer.buffer, max_bytes) {
+            Poll::Ready(Ok(0)) => {
+                peer.read_eof = true;
+                parse_frames(&mut peer.buffer, out)?;
+                if !peer.buffer.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Spate stream ended with incomplete frame",
+                    ));
                 }
-                peer.buffer.extend_from_slice(filled);
+                shrink_idle_buffer(&mut peer.buffer);
+                return Ok(false);
+            },
+            Poll::Ready(Ok(n)) => {
+                raw_read += n;
                 parse_frames(&mut peer.buffer, out)?;
                 shrink_idle_buffer(&mut peer.buffer);
             },
             Poll::Ready(Err(error)) => return Err(error),
-            Poll::Pending => break,
+            Poll::Pending => return Ok(false),
         }
     }
-    Ok(())
+    Ok(raw_read >= READ_PEER_RAW_BUDGET && out.len() < READ_OUT_BUDGET)
 }
 
 pub(crate) struct SpateStream {
@@ -532,10 +628,7 @@ impl AsyncRead for SpateStream {
                     return Poll::Ready(Ok(()));
                 }
                 if !mux.out.is_empty() {
-                    let copied = buf.remaining().min(mux.out.len());
-                    buf.put_slice(&mux.out[..copied]);
-                    mux.out.advance(copied);
-                    shrink_idle_buffer(&mut mux.out);
+                    mux.out.copy_to(buf);
                     return Poll::Ready(Ok(()));
                 }
                 while let Poll::Ready(Some(stream)) = poll_accept(cx, &this.connection, mux) {
@@ -547,12 +640,12 @@ impl AsyncRead for SpateStream {
                 let MuxState {
                     streams,
                     out,
-                    scratch,
                     last_read,
                     ..
                 } = mux.as_mut();
                 let last = *last_read;
                 let mut processed = None;
+                let mut hit_raw_budget = false;
                 if let Some(last) = last {
                     for (&id, peer) in streams
                         .range_mut((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
@@ -560,7 +653,7 @@ impl AsyncRead for SpateStream {
                         if out.len() >= READ_OUT_BUDGET {
                             break;
                         }
-                        drain_peer(cx, peer, out, scratch)?;
+                        hit_raw_budget |= drain_peer(cx, peer, out)?;
                         processed = Some(id);
                     }
                     if out.len() < READ_OUT_BUDGET {
@@ -571,7 +664,7 @@ impl AsyncRead for SpateStream {
                             if out.len() >= READ_OUT_BUDGET {
                                 break;
                             }
-                            drain_peer(cx, peer, out, scratch)?;
+                            hit_raw_budget |= drain_peer(cx, peer, out)?;
                             processed = Some(id);
                         }
                     }
@@ -580,7 +673,7 @@ impl AsyncRead for SpateStream {
                         if out.len() >= READ_OUT_BUDGET {
                             break;
                         }
-                        drain_peer(cx, peer, out, scratch)?;
+                        hit_raw_budget |= drain_peer(cx, peer, out)?;
                         processed = Some(id);
                     }
                 }
@@ -588,10 +681,7 @@ impl AsyncRead for SpateStream {
                     *last_read = processed;
                 }
                 if !out.is_empty() {
-                    let copied = buf.remaining().min(out.len());
-                    buf.put_slice(&out[..copied]);
-                    out.advance(copied);
-                    shrink_idle_buffer(out);
+                    out.copy_to(buf);
                     return Poll::Ready(Ok(()));
                 }
                 if !streams.is_empty() && streams.values().all(|peer| peer.read_eof) {
@@ -599,6 +689,9 @@ impl AsyncRead for SpateStream {
                 }
                 if streams.is_empty() && mux.accept_closed {
                     return Poll::Ready(Ok(()));
+                }
+                if hit_raw_budget {
+                    cx.waker().wake_by_ref();
                 }
                 Poll::Pending
             },
@@ -826,8 +919,20 @@ mod tests {
         time::timeout,
     };
 
+    fn build_test_frame(method_id: u16, body: &[u8]) -> Vec<u8> {
+        let declared_len = (1 + 2 + body.len() + 2) as u64;
+        let mut frame = Vec::with_capacity(10 + declared_len as usize);
+        frame.extend_from_slice(&9177u16.to_le_bytes());
+        frame.extend_from_slice(&declared_len.to_le_bytes());
+        frame.push(1); // constructor_id
+        frame.extend_from_slice(&method_id.to_le_bytes());
+        frame.extend_from_slice(body);
+        frame.extend_from_slice(&7719u16.to_le_bytes());
+        frame
+    }
+
     #[tokio::test]
-    async fn mux_state_starts_with_empty_scratch_and_shrinks_pending_after_large_frame() {
+    async fn mux_state_holds_no_scratch_and_shrinks_buffers_after_large_frame() {
         let mut config = SpateConfig::default();
         config.endpoint.max_concurrent_streams = 4;
 
@@ -857,32 +962,36 @@ mod tests {
             .unwrap();
 
         match &client.inner {
-            Inner::Mux(mux) => assert_eq!(mux.scratch.capacity(), 0),
+            Inner::Mux(mux) => {
+                assert!(mux.streams.values().all(|p| p.buffer.capacity() == 0));
+                assert!(mux.out.is_empty());
+            },
             Inner::Single(_) => panic!("expected mux stream"),
         }
         match &server.inner {
-            Inner::Mux(mux) => assert_eq!(mux.scratch.capacity(), 0),
+            Inner::Mux(mux) => {
+                assert!(mux.streams.values().all(|p| p.buffer.capacity() == 0));
+                assert!(mux.out.is_empty());
+            },
             Inner::Single(_) => panic!("expected mux stream"),
         }
 
         // Build a valid protocol frame larger than IDLE_BUFFER_SHRINK_THRESHOLD (64 KiB).
-        let body_len = 80 * 1024usize;
-        let declared_len = (1 + 2 + body_len + 2) as u64;
-        let mut frame = Vec::with_capacity(10 + declared_len as usize);
-        frame.extend_from_slice(&9177u16.to_le_bytes());
-        frame.extend_from_slice(&declared_len.to_le_bytes());
-        frame.push(1); // constructor_id
-        frame.extend_from_slice(&1u16.to_le_bytes()); // method_id
-        frame.resize(13 + body_len, 0x5A);
-        frame.extend_from_slice(&7719u16.to_le_bytes());
-
+        let frame = build_test_frame(1, &vec![0x5Au8; 80 * 1024]);
         let expected = frame.clone();
         let reader = tokio::spawn(async move {
             let mut got = vec![0u8; expected.len()];
             server.read_exact(&mut got).await.unwrap();
             assert_eq!(got, expected);
             match &server.inner {
-                Inner::Mux(mux) => assert_eq!(mux.scratch.len(), READ_CHUNK_SIZE),
+                Inner::Mux(mux) => {
+                    assert!(mux.out.is_empty());
+                    assert!(
+                        mux.streams
+                            .values()
+                            .all(|p| p.buffer.capacity() <= IDLE_BUFFER_SHRINK_THRESHOLD)
+                    );
+                },
                 Inner::Single(_) => panic!("expected mux stream"),
             }
             server
@@ -907,9 +1016,107 @@ mod tests {
             Inner::Single(_) => panic!("expected mux stream"),
         }
 
-        let _server = timeout(Duration::from_secs(5), reader)
+        let mut server = timeout(Duration::from_secs(5), reader)
             .await
             .unwrap()
             .unwrap();
+        // Polling once while idle must release any residual peer buffer capacity to zero.
+        let mut probe = [0u8; 16];
+        let _ = timeout(Duration::from_millis(20), server.read(&mut probe)).await;
+        match &server.inner {
+            Inner::Mux(mux) => {
+                assert!(
+                    mux.streams.values().all(|p| p.buffer.capacity() == 0),
+                    "idle mux peers must not retain heap buffers"
+                );
+            },
+            Inner::Single(_) => panic!("expected mux stream"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_raw_read_budget_yields_to_small_frame_on_other_stream_without_hol_starvation() {
+        let mut config = SpateConfig::default();
+        config.endpoint.max_concurrent_streams = 4;
+        config.endpoint.ack_delay = Duration::from_millis(1);
+        config.stream_routes.insert(2, 2);
+
+        let server_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+            .await
+            .unwrap();
+        let addr = server_ep.local_addr().unwrap();
+        let server_cfg = config.clone();
+        let server_task = tokio::spawn(async move {
+            let conn = server_ep.accept().await.unwrap();
+            let stream = SpateStream::accept(conn, &server_cfg, Mode::Plain)
+                .await
+                .unwrap();
+            (server_ep, stream)
+        });
+
+        // Raw Spate client writes a partial 256 KiB frame (> READ_PEER_RAW_BUDGET) on stream 1
+        // and a complete small frame on stream 2 concurrently.
+        let client_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+            .await
+            .unwrap();
+        let client_conn = client_ep.connect(addr, 77).await.unwrap();
+        let mut s1 = client_conn.open_stream(1).await.unwrap();
+        let hello = Mode::Plain.hello();
+        s1.write_all(hello).await.unwrap();
+        client_conn.flush().await.unwrap();
+        let mut echo = vec![0u8; hello.len()];
+        s1.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo.as_slice(), hello);
+
+        let (_server_ep, mut server) = timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut s2 = client_conn.open_stream(2).await.unwrap();
+        let large_frame = build_test_frame(1, &vec![0xA5u8; 256 * 1024]);
+        let small_frame = build_test_frame(2, b"fast-small-frame");
+
+        // Send 160 KiB (> READ_PEER_RAW_BUDGET) of the large frame on stream 1 without completing it,
+        // plus the complete small frame on stream 2.
+        let split_at = 160 * 1024;
+        s1.write_all(&large_frame[..split_at]).await.unwrap();
+        s2.write_all(&small_frame).await.unwrap();
+        client_conn.flush().await.unwrap();
+
+        // Stream 2's small frame must arrive immediately without waiting for stream 1's large frame.
+        let mut got_small = vec![0u8; small_frame.len()];
+        timeout(Duration::from_secs(3), server.read_exact(&mut got_small))
+            .await
+            .expect(
+                "small frame on stream 2 must not be starved by partial large frame on stream 1",
+            )
+            .unwrap();
+        assert_eq!(got_small, small_frame);
+
+        // Complete the large frame on stream 1; continuation scheduling must deliver it intact.
+        s1.write_all(&large_frame[split_at..]).await.unwrap();
+        client_conn.flush().await.unwrap();
+
+        let mut got_large = vec![0u8; large_frame.len()];
+        timeout(Duration::from_secs(5), server.read_exact(&mut got_large))
+            .await
+            .expect("remaining bytes of large frame must be delivered via continuation wake")
+            .unwrap();
+        assert_eq!(got_large, large_frame);
+
+        // Idle check: no peer retains >64 KiB buffer and after idle poll capacity drops to 0.
+        let mut probe = [0u8; 16];
+        let _ = timeout(Duration::from_millis(20), server.read(&mut probe)).await;
+        match &server.inner {
+            Inner::Mux(mux) => {
+                assert!(mux.out.is_empty());
+                assert!(
+                    mux.streams.values().all(|p| p.buffer.capacity() == 0),
+                    "all idle mux peer buffers must release to 0 capacity"
+                );
+            },
+            Inner::Single(_) => panic!("expected mux stream"),
+        }
     }
 }
