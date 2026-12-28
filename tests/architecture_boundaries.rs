@@ -3,10 +3,8 @@
 //!
 //! Rules enforced on non-test production code:
 //! - `src/domain/routing/`, `src/domain/handler/`, `src/domain/state/`: 0 cross-layer references.
-//! - `src/domain/**`: must not add any `crate::application` or `crate::infrastructure` dependency
-//!   (existing debt is locked to exact per-file ceilings and may only decrease).
-//! - `src/infrastructure/**`: must not add any `crate::application` dependency
-//!   (existing debt is locked to exact per-file ceilings and may only decrease).
+//! - `src/domain/**`: 0 `crate::application` or `crate::infrastructure` dependencies.
+//! - `src/infrastructure/**`: 0 `crate::application` dependencies.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,10 +32,8 @@ const DOMAIN_ZERO_TOLERANCE_DIRS: &[&str] = &[
 
 /// Locked per-file ceilings for legacy cross-layer references in `src/domain/`.
 /// Counts may only decrease as technical debt is cleaned up; new files or increases fail CI.
-const DOMAIN_LEGACY_ALLOWLIST: &[(&str, usize)] = &[
-    ("src/domain/model/lynn_user.rs", 6),
-    ("src/domain/model/session.rs", 2),
-];
+/// Currently 0: `src/domain/` has no production dependency on `crate::application` or `crate::infrastructure`.
+const DOMAIN_LEGACY_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Locked per-file ceilings for legacy cross-layer references in `src/infrastructure/`.
 /// Counts may only decrease as technical debt is cleaned up; new files or increases fail CI.

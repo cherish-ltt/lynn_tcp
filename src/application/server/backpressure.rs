@@ -14,8 +14,10 @@ use tokio::{
 use tracing::{error, warn};
 
 use crate::{
-    application::server::server_tasks::ServerTasks,
-    domain::model::lynn_user::{LastActive, LynnUserSignal, ResponseFrame, now_millis},
+    application::server::{
+        lynn_user::{LastActive, LynnUserSignal, ResponseFrame, now_millis},
+        server_tasks::ServerTasks,
+    },
     infrastructure::metrics::metrics::{
         METRICS, observe_response_watermarks_local, should_sample_low_watermark,
     },
@@ -889,7 +891,7 @@ pub(crate) fn test_backpressure() -> Backpressure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::model::lynn_user::new_last_active;
+    use crate::application::server::lynn_user::new_last_active;
     use tokio::{
         sync::mpsc::channel,
         time::{sleep, timeout},

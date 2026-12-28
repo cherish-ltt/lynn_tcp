@@ -11,9 +11,8 @@ use std::{
     time::Instant,
 };
 
-use dashmap::DashMap;
-
 use bytes::{Bytes, BytesMut};
+use dashmap::DashMap;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::{
@@ -27,6 +26,9 @@ use tracing::error;
 use crate::application::server::{
     backpressure::{Backpressure, ConnectionQuota, ResponseByteGuard, ResponseTarget},
     server_tasks::ServerTasks,
+};
+use crate::domain::handler::handler_system::{
+    ClientsDirectory, ClientsDirectoryRef, ClientsDirectorySource,
 };
 use crate::infrastructure::metrics::metrics::METRICS;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
@@ -571,9 +573,24 @@ impl LynnUser {
     }
 }
 
-/// Implementation of the Drop trait for the LynnUser struct.
-/// Type alias for the clients collection: a concurrent map from socket address to LynnUser.
+/// Type alias for the clients collection: a concurrent map from socket address to `LynnUser`.
 pub(crate) type ClientsStructType = Arc<DashMap<SocketAddr, LynnUser>>;
+
+impl ClientsDirectory for DashMap<SocketAddr, LynnUser> {
+    fn all_client_addrs(&self) -> Vec<SocketAddr> {
+        let mut result = Vec::new();
+        for client in self.iter() {
+            result.push(*client.key());
+        }
+        result
+    }
+}
+
+impl ClientsDirectorySource for ClientsStructType {
+    fn to_directory(&self) -> ClientsDirectoryRef {
+        Arc::clone(self) as ClientsDirectoryRef
+    }
+}
 
 /// Newtype wrapper for `ClientsStructType`.
 #[derive(Clone)]
@@ -581,10 +598,6 @@ pub(crate) struct ClientsStruct(pub(crate) ClientsStructType);
 
 impl Drop for LynnUser {
     /// Notifies the connection task that the user has been removed.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - The mutable reference to the LynnUser instance.
     fn drop(&mut self) {
         let _ = self.close.send(true);
     }

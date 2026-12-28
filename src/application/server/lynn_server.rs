@@ -15,6 +15,7 @@ use tracing_subscriber::fmt;
 
 use crate::application::server::backpressure::Backpressure;
 use crate::application::server::broadcast::BroadcastHandle;
+use crate::application::server::lynn_user::{ClientsStruct, new_last_active};
 use crate::application::server::server_common::{
     add_client, observe_processing_duration_global, read_connection, spawn_check_heart,
 };
@@ -26,7 +27,6 @@ use crate::domain::handler::handler_system::IntoSystem;
 use crate::domain::handler::middleware::{MiddlewareChain, Next};
 use crate::domain::handler::request_context::MiddlewareRequest;
 use crate::domain::model::handler_result::HandlerResult;
-use crate::domain::model::lynn_user::{ClientsStruct, new_last_active};
 use crate::domain::routing::router::LynnRouter;
 use crate::domain::state::state_registry::StateRegistry;
 use crate::infrastructure::connection::connection_limiter::{ConnectionLimiter, ConnectionPermits};

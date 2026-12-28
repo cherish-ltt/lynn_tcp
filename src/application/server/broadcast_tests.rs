@@ -4,11 +4,12 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt;
 
-use super::{broadcast::*, server_tasks::ServerTasks};
-use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
-    domain::model::lynn_user::{LynnUser, new_last_active},
+use super::{
+    broadcast::*,
+    lynn_user::{LynnUser, new_last_active},
+    server_tasks::ServerTasks,
 };
+use crate::const_config::DEFAULT_SYSTEM_CHANNEL_SIZE;
 
 #[tokio::test]
 async fn full_and_closed_targets_do_not_block_healthy_target() {

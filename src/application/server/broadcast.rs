@@ -11,14 +11,11 @@ use dashmap::DashMap;
 
 use super::{
     backpressure::{EnqueueOutcome, TimeoutAction, TryEnqueueError},
+    lynn_user::{ClientsStructType, LynnUser},
     server_tasks::ServerTasks,
 };
 use crate::{
-    LynnError, Result,
-    domain::model::{
-        handler_result::HandlerResult,
-        lynn_user::{ClientsStructType, LynnUser},
-    },
+    LynnError, Result, domain::model::handler_result::HandlerResult,
     infrastructure::metrics::metrics::METRICS,
 };
 

@@ -1,6 +1,12 @@
 use super::*;
 use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE, domain::model::lynn_user::new_last_active,
+    application::server::{
+        lynn_user::{LynnUser, new_last_active},
+        server_tasks::ServerTasks,
+        session_port::new_session_handle,
+    },
+    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
+    domain::model::handler_result::HandlerResult,
     infrastructure::tcp::session_io::SessionIo,
 };
 use std::{collections::HashSet, time::Duration};
@@ -23,7 +29,7 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
         tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
-    let handle = SessionHandle::new(
+    let handle = new_session_handle(
         &user,
         observer,
         removed,
@@ -59,7 +65,7 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
         tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
-    let healthy_handle = SessionHandle::new(
+    let healthy_handle = new_session_handle(
         &healthy,
         observer,
         removed,
@@ -138,7 +144,7 @@ async fn owner_cancellation_rejects_enqueue_before_transport_teardown() {
         tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
-    let handle = SessionHandle::new(
+    let handle = new_session_handle(
         &user,
         observer,
         removed,
@@ -321,7 +327,7 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
         tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
-    let handle = SessionHandle::new(
+    let handle = new_session_handle(
         &user,
         observer,
         removed,
@@ -360,7 +366,7 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
         tasks.clone(),
         crate::application::server::backpressure::test_backpressure(),
     );
-    let healthy_handle = SessionHandle::new(
+    let healthy_handle = new_session_handle(
         &healthy,
         observer,
         removed,
@@ -437,7 +443,7 @@ async fn concurrent_send_wait_under_global_full_cancel_and_timeout_restores_quot
         tasks.clone(),
         backpressure.clone(),
     );
-    let handle = SessionHandle::new(
+    let handle = new_session_handle(
         &user,
         observer,
         removed,
