@@ -185,6 +185,25 @@ impl LynnRouter {
         });
     }
 
+    /// Looks up a frozen route by reference without cloning its `Arc`.
+    ///
+    /// Returns `Some(route)` when the router is frozen and `method_id` exists;
+    /// returns `None` when not yet frozen or when `method_id` is absent.
+    #[inline(always)]
+    pub(crate) fn get_frozen_ref(&self, method_id: u16) -> Option<&Arc<Route>> {
+        let frozen = self.frozen.get()?;
+        if (method_id as usize) < FAST_ROUTE_TABLE_LEN {
+            frozen.fast[method_id as usize].as_ref()
+        } else {
+            frozen.slow.get(&method_id)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.get().is_some()
+    }
+
     #[inline(always)]
     pub(crate) fn get_handler_by_method_id(&self, method_id: &u16) -> Option<Arc<Route>> {
         let id = *method_id;
@@ -279,5 +298,32 @@ mod tests {
         router.freeze(MiddlewareChain::new().with(|req, next| next.run(req)));
         let route = router.get_handler_by_method_id(&1).unwrap();
         assert!(route.duration_observer.is_some());
+    }
+
+    #[test]
+    fn frozen_ref_lookup_skips_arc_clone_on_fast_and_slow_paths() {
+        let router = LynnRouter::new();
+        router.add_router(1, noop);
+        router.add_router(300, noop);
+        assert!(!router.is_frozen());
+        assert!(router.get_frozen_ref(1).is_none());
+
+        router.freeze(MiddlewareChain::new());
+        assert!(router.is_frozen());
+        assert!(router.get_frozen_ref(2).is_none());
+
+        let fast_ref = router.get_frozen_ref(1).unwrap();
+        let slow_ref = router.get_frozen_ref(300).unwrap();
+        let fast_count = Arc::strong_count(fast_ref);
+        let slow_count = Arc::strong_count(slow_ref);
+
+        for _ in 0..8 {
+            let r1 = router.get_frozen_ref(1).unwrap();
+            let r2 = router.get_frozen_ref(300).unwrap();
+            assert!(Arc::ptr_eq(r1, fast_ref));
+            assert!(Arc::ptr_eq(r2, slow_ref));
+            assert_eq!(Arc::strong_count(r1), fast_count);
+            assert_eq!(Arc::strong_count(r2), slow_count);
+        }
     }
 }

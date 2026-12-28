@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering, fence},
     },
     time::Duration,
 };
@@ -62,6 +62,12 @@ pub(crate) enum TryEnqueueError {
     Closed,
 }
 
+#[derive(Debug)]
+pub(crate) enum TryEnqueueOwnedError {
+    Full(Bytes),
+    Closed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimeoutAction {
     Disconnect,
@@ -106,7 +112,9 @@ impl FairNotify {
 
     #[inline(always)]
     fn notify_release(&self) {
-        if self.waiters.load(Ordering::SeqCst) > 0 {
+        // Dekker pairing: caller must have already published the quota release
+        // followed by a `SeqCst` fence (or RMW) before loading `waiters`.
+        if self.waiters.load(Ordering::Acquire) > 0 {
             self.epoch.fetch_add(1, Ordering::Release);
             self.notify.notify_one();
         }
@@ -114,7 +122,7 @@ impl FairNotify {
 
     #[inline(always)]
     fn relay_one(&self) {
-        if self.waiters.load(Ordering::SeqCst) > 1 {
+        if self.waiters.load(Ordering::Acquire) > 1 {
             self.notify.notify_one();
         }
     }
@@ -209,9 +217,12 @@ impl ResponseQuota {
 
     #[inline(always)]
     fn notify_global_drop(&self, prev_global: usize, next_global: usize) {
+        // Caller has already issued `fence(Ordering::SeqCst)` after updating
+        // `global_used`, establishing the Dekker pair with `WaiterGuard::enter`
+        // + `try_reserve_inner` so waiters cannot be missed.
         if prev_global >= self.threshold
             && next_global < self.threshold
-            && self.borrow_waiters.0.load(Ordering::SeqCst) > 0
+            && self.borrow_waiters.0.load(Ordering::Acquire) > 0
         {
             self.borrow_notify.notify_waiters();
         }
@@ -220,8 +231,9 @@ impl ResponseQuota {
 
     #[inline(always)]
     fn rollback_global(&self, bytes: usize) {
-        let prev_global = self.global_used.0.fetch_sub(bytes, Ordering::SeqCst);
+        let prev_global = self.global_used.0.fetch_sub(bytes, Ordering::AcqRel);
         let next_global = prev_global.saturating_sub(bytes);
+        fence(Ordering::SeqCst);
         self.notify_global_drop(prev_global, next_global);
     }
 
@@ -236,7 +248,7 @@ impl ResponseQuota {
             match self
                 .global_used
                 .0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     cur.checked_add(bytes)
                         .filter(|&next| next <= self.global_limit)
                 }) {
@@ -254,7 +266,7 @@ impl ResponseQuota {
 
         let prev_conn = match conn
             .used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let next = cur.checked_add(bytes)?;
                 let single_frame = cur == 0 && bytes > allowed;
                 (single_frame || next <= allowed).then_some(next)
@@ -328,10 +340,14 @@ impl ResponseQuota {
         if frame_count == 0 {
             return;
         }
-        conn.used.fetch_sub(total_bytes, Ordering::SeqCst);
+        conn.used.fetch_sub(total_bytes, Ordering::AcqRel);
         conn.frames.fetch_sub(frame_count, Ordering::Relaxed);
-        let prev_global = self.global_used.0.fetch_sub(total_bytes, Ordering::SeqCst);
+        let prev_global = self.global_used.0.fetch_sub(total_bytes, Ordering::AcqRel);
         let next_global = prev_global.saturating_sub(total_bytes);
+        // Single full barrier after both `conn.used` and `global_used` releases so any
+        // waiter that ran `WaiterGuard::enter` + `fence(SeqCst)` + `try_reserve_inner`
+        // either observes our decremented usage or has its waiter count observed below.
+        fence(Ordering::SeqCst);
         conn.notify.notify_release();
         self.notify_global_drop(prev_global, next_global);
     }
@@ -354,6 +370,10 @@ impl ResponseQuota {
         let notified = self.global_notify.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        // Establish Dekker ordering with `release_batch` / `rollback_global`:
+        // `waiters` increment + `notified.enable()` must be globally visible
+        // before `try_reserve_inner` loads `global_used`.
+        fence(Ordering::SeqCst);
         match self.try_reserve_inner(conn, bytes, false) {
             Ok(guard) => {
                 self.relay_global_if_capacity();
@@ -401,6 +421,7 @@ impl ResponseQuota {
         let notified = conn.notify.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        fence(Ordering::SeqCst);
         match self.try_reserve_inner(conn, bytes, false) {
             Ok(guard) => {
                 conn.notify.relay_one();
@@ -452,6 +473,7 @@ impl ResponseQuota {
         tokio::pin!(borrow_notified);
         conn_notified.as_mut().enable();
         borrow_notified.as_mut().enable();
+        fence(Ordering::SeqCst);
         match self.try_reserve_inner(conn, bytes, false) {
             Ok(guard) => {
                 conn.notify.relay_one();
@@ -656,9 +678,23 @@ impl ResponseTarget {
         self.try_enqueue_inner(len, move || bytes, false)
     }
 
-    pub(crate) fn try_enqueue_batched(&self, bytes: Bytes) -> Result<(), TryEnqueueError> {
+    pub(crate) fn try_enqueue_batched(&self, bytes: Bytes) -> Result<(), TryEnqueueOwnedError> {
         let len = bytes.len();
-        self.try_enqueue_inner(len, move || bytes, true)
+        let guard = match self.quota.try_reserve_batched(&self.conn, len) {
+            Ok(guard) => guard,
+            Err(_) => return Err(TryEnqueueOwnedError::Full(bytes)),
+        };
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                permit.send(LynnUserSignal::SendResponse(ResponseFrame::new(
+                    bytes,
+                    Some(guard),
+                )));
+                Ok(())
+            },
+            Err(TrySendError::Full(())) => Err(TryEnqueueOwnedError::Full(bytes)),
+            Err(TrySendError::Closed(())) => Err(TryEnqueueOwnedError::Closed),
+        }
     }
 
     /// Reserves byte quota and a channel slot for `encoded_len` before invoking `encode`.
@@ -1448,5 +1484,53 @@ mod tests {
         )
         .await;
         assert_eq!(resolved, Some(42));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reserve_and_release_stress_has_zero_lost_wakeups() {
+        // Stress all three wait partitions: GlobalFull, ConnectionFull, and ConnectionBorrowBlocked.
+        // base = 100, hard = 200, global = 400 (75% borrow threshold = 300).
+        let quota = ResponseQuota::new(100, 200, 400);
+        let conns: Vec<_> = (0..6).map(|_| quota.connection_state()).collect();
+        let last_active = new_last_active();
+
+        let mut handles = Vec::new();
+        for worker in 0..12usize {
+            let quota = quota.clone();
+            let conn = conns[worker % conns.len()].clone();
+            let last_active = last_active.clone();
+            handles.push(tokio::spawn(async move {
+                for iter in 0..250usize {
+                    let bytes = match (worker + iter) % 3 {
+                        0 => 60,
+                        1 => 100,
+                        _ => 150,
+                    };
+                    let guard = timeout(
+                        Duration::from_secs(3),
+                        quota.acquire(&conn, bytes, Some(Duration::from_secs(3)), &last_active),
+                    )
+                    .await
+                    .expect("waiter must not suffer lost wakeup")
+                    .expect("reserve must succeed under bounded stress");
+                    if iter % 4 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    drop(guard);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(quota.global_used(), 0);
+        assert_eq!(quota.global_notify.waiters.load(Ordering::SeqCst), 0);
+        assert_eq!(quota.borrow_waiters.0.load(Ordering::SeqCst), 0);
+        for conn in &conns {
+            assert_eq!(conn.used.load(Ordering::SeqCst), 0);
+            assert_eq!(conn.frames.load(Ordering::Relaxed), 0);
+            assert_eq!(conn.notify.waiters.load(Ordering::SeqCst), 0);
+        }
     }
 }
