@@ -48,6 +48,10 @@ mod sessions;
 #[path = "tls_draining_tests.rs"]
 mod draining;
 
+#[cfg(all(feature = "client", feature = "server"))]
+#[path = "tls_mux_tests.rs"]
+mod mux;
+
 #[cfg(feature = "server")]
 fn test_config() -> SpateConfig {
     let mut config = SpateConfig::default();

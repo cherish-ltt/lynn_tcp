@@ -1,9 +1,6 @@
 use std::time::{Duration, Instant};
 
-use lynn_tcp::{
-    lynn_client::LynnClient,
-    lynn_tcp_dependents::{HandlerResult, InputBufVOTrait},
-};
+use lynn_tcp::{lynn_client::LynnClient, lynn_tcp_dependents::HandlerResult};
 use tokio::time::timeout;
 
 /// Accept late replies to requests sent inside the measurement window.
@@ -53,7 +50,7 @@ pub(crate) async fn model1_client(
         let wait = (deadline + DRAIN).saturating_duration_since(Instant::now());
         result.exit = match timeout(wait, client.get_receive_data()).await {
             Ok(Some(response)) => {
-                let bytes = response.get_all_bytes();
+                let bytes = response.payload_slice();
                 if bytes.len() != payload || bytes.iter().any(|byte| *byte != b'a') {
                     result.exit = "payload_mismatch";
                     break;
