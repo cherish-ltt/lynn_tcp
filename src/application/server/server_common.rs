@@ -936,7 +936,6 @@ pub(crate) async fn read_connection(
     max_receive_bytes_size: usize,
     backpressure: Backpressure,
 ) {
-    let tasks = session.tasks.clone();
     let Some(self_target) = clients.get(&addr).map(|user| user.response_target()) else {
         return;
     };
@@ -972,7 +971,7 @@ pub(crate) async fn read_connection(
                             &clients,
                             &lynn_router,
                             &states,
-                            &tasks,
+                            &session.tasks,
                             &session.handle,
                             message_header_mark,
                             message_tail_mark,
@@ -1000,7 +999,7 @@ pub(crate) async fn read_connection(
                                     addr,
                                     &self_target,
                                     &clients,
-                                    &tasks,
+                                    &session.tasks,
                                     owned_proc,
                                     &backpressure,
                                 ))
@@ -1021,7 +1020,7 @@ pub(crate) async fn read_connection(
                                     &self_target,
                                     &clients,
                                     &states,
-                                    &tasks,
+                                    &session.tasks,
                                     &session.handle,
                                     message_header_mark,
                                     message_tail_mark,
@@ -1051,7 +1050,7 @@ pub(crate) async fn read_connection(
                 },
                 Err(e) => {
                     error!("Failed to read from socket: {}", e.to_string());
-                    tasks.record_failure();
+                    session.tasks.record_failure();
                     break false;
                 },
             }
@@ -1059,14 +1058,15 @@ pub(crate) async fn read_connection(
     };
     let graceful = tokio::select! {
         biased;
-        _ = tasks.draining() => true,
+        _ = session.tasks.draining() => true,
         graceful = read => graceful,
-        _ = &mut session.writer => { tasks.record_failure(); false },
-        _ = session.closed.changed() => { tasks.record_failure(); false },
+        _ = &mut session.writer => { session.tasks.record_failure(); false },
+        _ = session.closed.changed() => { session.tasks.record_failure(); false },
     };
     if !graceful {
         return;
     }
+    let tasks = session.tasks.clone();
     Box::pin(finish_and_close_connection(
         &mut session,
         &tasks,
@@ -1084,7 +1084,7 @@ mod tests {
     use dashmap::DashMap;
 
     #[tokio::test]
-    async fn read_connection_future_size_stays_under_2kb() {
+    async fn read_connection_future_size_stays_compact() {
         let (_owner, tasks) = ServerTasks::new();
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
@@ -1134,8 +1134,8 @@ mod tests {
         );
         let fut_size = std::mem::size_of_val(&fut);
         assert!(
-            fut_size < 2048,
-            "read_connection future size must stay < 2048 B, got {fut_size} B"
+            fut_size <= 1408,
+            "read_connection future size must stay <= 1408 B, got {fut_size} B"
         );
         drop(fut);
     }
