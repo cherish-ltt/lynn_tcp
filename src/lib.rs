@@ -236,6 +236,7 @@ pub mod lynn_state {
     /// The global state extractor (`AppState<T>`), injected into server handler parameters.
     pub use super::domain::state::app_state::AppState;
     /// The type-keyed registry holding the shared state values of a server.
+    #[cfg(feature = "server")]
     pub use super::domain::state::state_registry::StateRegistry;
 }
 
@@ -273,7 +274,7 @@ pub mod lynn_tls {
 /// clients through `LynnClientConfigBuilder::with_spate(...)`. Spate is
 /// plaintext by default; enable `spate-tls` and configure TLS on both
 /// endpoints for TLS 1.3 over Spate. Spate cannot be combined with KCP.
-#[cfg(all(feature = "spate", any(feature = "client", feature = "server")))]
+#[cfg(feature = "spate")]
 pub mod lynn_spate {
     /// Spate adapter configuration.
     pub use crate::infrastructure::spate::SpateConfig;
@@ -294,7 +295,7 @@ pub mod lynn_client {
 }
 
 /// Optional plaintext KCP transport settings.
-#[cfg(all(feature = "kcp", any(feature = "client", feature = "server")))]
+#[cfg(feature = "kcp")]
 pub mod lynn_kcp {
     pub use crate::infrastructure::kcp::KcpConfig;
     pub use kcp_ovo::KcpConfig as KcpOptions;
