@@ -13,26 +13,43 @@
 
 use lynn_tcp::{
     lynn_server::{LynnServer, LynnServerConfigBuilder},
-    lynn_tcp_dependents::{HandlerResult, InputBufVO, InputBufVOTrait},
+    lynn_tcp_dependents::{HandlerResult, InputBufVO},
 };
 
 const METHOD_ID: u16 = 1;
-
-/// Static constants used to satisfy the `&'a` config builder lifetimes.
-static MAX_CONNECTIONS: usize = 32768;
-static TASKPOOL: usize = 128;
+const MAX_CONNECTIONS: usize = 32768;
+const TASKPOOL: usize = 128;
 /// The default per-IP connection limit (10) and rate limit (100/s) make
 /// loopback load tests impossible; both are disabled here.
-static UNLIMITED_PER_IP: usize = 0;
-static UNLIMITED_RATE: u64 = 0;
+const UNLIMITED_PER_IP: usize = 0;
+const UNLIMITED_RATE: u64 = 0;
 
 async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
-    let addr = match input_buf_vo.get_input_addr() {
-        Some(addr) => addr,
-        None => return HandlerResult::new_without_send(),
-    };
-    HandlerResult::new_with_send(METHOD_ID, input_buf_vo.get_all_bytes().into(), vec![addr])
+    input_buf_vo
+        .reply(METHOD_ID, input_buf_vo.payload_bytes())
         .expect("payload fits the protocol limit")
+}
+
+fn parse_port<I>(args: I) -> u16
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut it = args.into_iter().skip(1);
+    while let Some(arg) = it.next() {
+        if arg == "--port" {
+            return it
+                .next()
+                .and_then(|v| v.parse().ok())
+                .expect("valid port after --port");
+        }
+        if let Some(rest) = arg.strip_prefix("--port=") {
+            return rest.parse().expect("valid port after --port=");
+        }
+        if let Ok(port) = arg.parse() {
+            return port;
+        }
+    }
+    0
 }
 
 fn main() {
@@ -52,10 +69,7 @@ fn main() {
     );
     #[cfg(not(feature = "tls"))]
     assert!(tls_cert.is_none(), "rebuild with --features tls");
-    let port: u16 = std::env::args()
-        .nth(1)
-        .and_then(|arg| arg.parse().ok())
-        .unwrap_or(0);
+    let port = parse_port(std::env::args());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -66,10 +80,10 @@ fn main() {
         let config = LynnServerConfigBuilder::new()
             .with_addr(&addr)
             .expect("valid addr")
-            .with_server_max_connections(Some(&MAX_CONNECTIONS))
-            .with_server_max_taskpool_size(&TASKPOOL)
-            .with_max_connections_per_ip(&UNLIMITED_PER_IP)
-            .with_connection_rate_limit(&UNLIMITED_RATE);
+            .with_server_max_connections(MAX_CONNECTIONS)
+            .with_server_max_taskpool_size(TASKPOOL)
+            .with_max_connections_per_ip(UNLIMITED_PER_IP)
+            .with_connection_rate_limit(UNLIMITED_RATE);
         #[cfg(feature = "kcp")]
         let config = if kcp {
             config.with_kcp(match std::env::var("LYNN_BENCH_KCP_MODE").as_deref() {
