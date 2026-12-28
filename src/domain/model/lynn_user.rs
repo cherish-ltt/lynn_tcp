@@ -1,4 +1,5 @@
 use std::{
+    io::{self, IoSlice},
     net::SocketAddr,
     sync::{
         Arc, OnceLock,
@@ -11,7 +12,7 @@ use dashmap::DashMap;
 
 use bytes::{Bytes, BytesMut};
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     sync::{
         mpsc::{Receiver, Sender, channel, error::TryRecvError},
         watch,
@@ -26,7 +27,7 @@ use crate::application::server::{
 };
 use crate::infrastructure::metrics::metrics::METRICS;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
-use crate::infrastructure::tcp::stream::BoxedWriteHalf;
+use crate::infrastructure::tcp::stream::TransportWriteHalf;
 
 pub(crate) type LastActive = Arc<AtomicU64>;
 
@@ -66,30 +67,13 @@ pub(crate) enum LynnUserSignal {
 
 const MAX_BATCH_BYTES: usize = 64 * 1024;
 const MAX_IDLE_BATCH_CAPACITY: usize = 8 * 1024;
+const MAX_VECTORED_FRAMES: usize = 64;
 
-fn fail_write(e: std::io::Error, count: u64, writer_tasks: &ServerTasks) -> std::io::Error {
+fn fail_write(e: io::Error, count: u64, writer_tasks: &ServerTasks) -> io::Error {
     METRICS.messages.dropped_total.inc_by(count as f64);
     error!("Failed to write to socket: {e}");
     writer_tasks.record_failure();
     e
-}
-
-async fn write_slice(
-    write_half: &mut BoxedWriteHalf,
-    bytes: &[u8],
-    count: u64,
-    write_timeout_secs: u64,
-    writer_tasks: &ServerTasks,
-) -> std::io::Result<()> {
-    let write = async {
-        write_half.write_all(bytes).await?;
-        write_half.flush().await
-    };
-    with_io_timeout(write_timeout_secs, write)
-        .await
-        .map_err(|e| fail_write(e, count, writer_tasks))?;
-    METRICS.messages.sent_total.inc_by(count as f64);
-    Ok(())
 }
 
 fn collect_extra_batch(
@@ -134,15 +118,127 @@ impl Drop for BatchQuotaGuard<'_> {
     }
 }
 
+/// Writes all non-empty slices using vectored `writev` syscalls without copying
+/// frame bytes into an intermediate buffer.
+async fn write_all_vectored(
+    write_half: &mut TransportWriteHalf,
+    frames: &[Bytes],
+) -> io::Result<()> {
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    while idx < frames.len() {
+        if offset >= frames[idx].len() {
+            idx += 1;
+            offset = 0;
+            continue;
+        }
+        let mut slices = [IoSlice::new(&[]); MAX_VECTORED_FRAMES];
+        let mut count = 0usize;
+        slices[count] = IoSlice::new(&frames[idx][offset..]);
+        count += 1;
+        for frame in &frames[idx + 1..] {
+            if !frame.is_empty() {
+                slices[count] = IoSlice::new(frame);
+                count += 1;
+            }
+        }
+        let written = write_half.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write vectored batch to transport",
+            ));
+        }
+        let mut remaining = written;
+        while idx < frames.len() && remaining > 0 {
+            let avail = frames[idx].len() - offset;
+            if remaining < avail {
+                offset += remaining;
+                remaining = 0;
+            } else {
+                remaining -= avail;
+                idx += 1;
+                offset = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_vectored_batch(
+    write_half: &mut TransportWriteHalf,
+    first: Bytes,
+    second: ResponseFrame,
+    rx: &mut Receiver<LynnUserSignal>,
+    frames: &mut Vec<Bytes>,
+    write_timeout_secs: u64,
+    writer_tasks: &ServerTasks,
+    release: BatchQuotaGuard<'_>,
+) -> io::Result<()> {
+    let mut release = release;
+    frames.clear();
+    let mut total_bytes = first.len().saturating_add(second.bytes.len());
+    let mut last_len = second.bytes.len();
+    frames.push(first);
+    frames.push(second.bytes);
+    if let Some(guard) = second.quota {
+        release.bytes += guard.disarm();
+        release.frames += 1;
+    }
+
+    while frames.len() < MAX_VECTORED_FRAMES
+        && total_bytes < MAX_BATCH_BYTES
+        && total_bytes.saturating_add(last_len) <= MAX_BATCH_BYTES
+    {
+        match rx.try_recv() {
+            Ok(LynnUserSignal::SendResponse(next)) => {
+                last_len = next.bytes.len();
+                total_bytes = total_bytes.saturating_add(last_len);
+                if let Some(guard) = next.quota {
+                    release.bytes += guard.disarm();
+                    release.frames += 1;
+                }
+                frames.push(next.bytes);
+            },
+            Ok(LynnUserSignal::Shutdown) => {
+                rx.close();
+                break;
+            },
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+
+    let total = frames.len() as u64;
+    let write = async {
+        write_all_vectored(write_half, frames).await?;
+        write_half.flush().await
+    };
+    let result = with_io_timeout(write_timeout_secs, write).await;
+    frames.clear();
+    if frames.capacity() > 16 && rx.is_empty() {
+        *frames = Vec::new();
+    }
+    result.map_err(|e| fail_write(e, total, writer_tasks))?;
+    drop(release);
+    METRICS.messages.sent_total.inc_by(total as f64);
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal writer hot-path helper avoids boxing state across batch calls"
+)]
 async fn write_coalesced(
-    write_half: &mut BoxedWriteHalf,
+    write_half: &mut TransportWriteHalf,
     first: ResponseFrame,
     rx: &mut Receiver<LynnUserSignal>,
     batch: &mut BytesMut,
+    vectored_frames: &mut Vec<Bytes>,
+    write_timeout_secs: u64,
     writer_tasks: &ServerTasks,
     quota: &crate::application::server::backpressure::ResponseQuota,
     conn_quota: &ConnectionQuota,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let mut release = BatchQuotaGuard {
         quota,
         conn: conn_quota,
@@ -171,16 +267,34 @@ async fn write_coalesced(
         let single = async {
             write_half.write_all(&first.bytes).await?;
             write_half.flush().await
-        }
-        .await;
-        single.map_err(|e| fail_write(e, 1, writer_tasks))?;
+        };
+        with_io_timeout(write_timeout_secs, single)
+            .await
+            .map_err(|e| fail_write(e, 1, writer_tasks))?;
         drop(release);
         METRICS.messages.sent_total.inc();
         if batch.capacity() > MAX_IDLE_BATCH_CAPACITY && rx.is_empty() {
             *batch = BytesMut::new();
         }
+        if vectored_frames.capacity() > 16 && rx.is_empty() {
+            *vectored_frames = Vec::new();
+        }
         return Ok(());
     };
+
+    if write_half.is_write_vectored() {
+        return write_vectored_batch(
+            write_half,
+            first.bytes,
+            second,
+            rx,
+            vectored_frames,
+            write_timeout_secs,
+            writer_tasks,
+            release,
+        )
+        .await;
+    }
 
     batch.clear();
     let initial_len = first.bytes.len().saturating_add(second.bytes.len());
@@ -199,9 +313,10 @@ async fn write_coalesced(
     let combined = async {
         write_half.write_all(batch).await?;
         write_half.flush().await
-    }
-    .await;
-    combined.map_err(|e| fail_write(e, total, writer_tasks))?;
+    };
+    with_io_timeout(write_timeout_secs, combined)
+        .await
+        .map_err(|e| fail_write(e, total, writer_tasks))?;
     drop(release);
     METRICS.messages.sent_total.inc_by(total as f64);
     if batch.capacity() > MAX_IDLE_BATCH_CAPACITY && rx.is_empty() {
@@ -222,13 +337,13 @@ pub(crate) struct LynnUser {
 
 impl LynnUser {
     pub(crate) fn new(
-        write_half: BoxedWriteHalf,
+        write_half: TransportWriteHalf,
         last_communicate_time: LastActive,
         write_timeout_secs: u64,
         channel_size: usize,
         tasks: ServerTasks,
         backpressure: Backpressure,
-    ) -> (Self, JoinHandle<std::io::Result<()>>, watch::Receiver<bool>) {
+    ) -> (Self, JoinHandle<io::Result<()>>, watch::Receiver<bool>) {
         let connection_quota = backpressure.quota.connection_state();
         let writer_quota = backpressure.quota.clone();
         let writer_conn_quota = connection_quota.clone();
@@ -238,6 +353,7 @@ impl LynnUser {
         let main_join_handle = tasks.track(async move {
             let mut write_half = write_half;
             let mut batch = BytesMut::new();
+            let mut vectored_frames = Vec::new();
 
             while let Some(signal) = rx.recv().await {
                 let LynnUserSignal::SendResponse(response) = signal else {
@@ -245,29 +361,18 @@ impl LynnUser {
                     rx.close();
                     continue;
                 };
-                if write_timeout_secs > 0 {
-                    let guard = response.quota;
-                    write_slice(
-                        &mut write_half,
-                        &response.bytes,
-                        1,
-                        write_timeout_secs,
-                        &writer_tasks,
-                    )
-                    .await?;
-                    drop(guard);
-                } else {
-                    write_coalesced(
-                        &mut write_half,
-                        response,
-                        &mut rx,
-                        &mut batch,
-                        &writer_tasks,
-                        &writer_quota,
-                        &writer_conn_quota,
-                    )
-                    .await?;
-                }
+                write_coalesced(
+                    &mut write_half,
+                    response,
+                    &mut rx,
+                    &mut batch,
+                    &mut vectored_frames,
+                    write_timeout_secs,
+                    &writer_tasks,
+                    &writer_quota,
+                    &writer_conn_quota,
+                )
+                .await?;
             }
             if let Err(e) = with_io_timeout(write_timeout_secs, write_half.shutdown()).await {
                 error!("Failed to shut down socket: {}", e);
@@ -443,7 +548,7 @@ mod tests {
             written: written.clone(),
         };
         let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
+            TransportWriteHalf::boxed(transport),
             new_last_active(),
             1,
             64,
@@ -455,6 +560,9 @@ mod tests {
         if matches!(operation, BlockedOperation::Shutdown) {
             user.shutdown().await;
         } else {
+            // Let the writer start flushing/writing the first frame before queueing a second,
+            // so the test asserts that a timed-out write does not proceed to later responses.
+            tokio::task::yield_now().await;
             user.send_response(&Bytes::from_static(b"never sent")).await;
         }
         let error = timeout(Duration::from_secs(2), writer)
@@ -491,7 +599,7 @@ mod tests {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(1);
         let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
+            TransportWriteHalf::boxed(transport),
             new_last_active(),
             0,
             64,
@@ -516,7 +624,7 @@ mod tests {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(64);
         let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
+            TransportWriteHalf::boxed(transport),
             new_last_active(),
             0,
             64,
@@ -541,7 +649,7 @@ mod tests {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, _peer) = tokio::io::duplex(64);
         let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
+            TransportWriteHalf::boxed(transport),
             new_last_active(),
             0,
             3,
@@ -599,12 +707,13 @@ mod tests {
         let (tx, mut rx) = channel(16);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
-        let mut write_half: BoxedWriteHalf = Box::new(RecordingWriter {
+        let mut write_half = TransportWriteHalf::boxed(RecordingWriter {
             writes: writes.clone(),
             flushes: flushes.clone(),
             fail: false,
         });
         let mut batch = BytesMut::new();
+        let mut vectored = Vec::new();
 
         // Single frame with empty queue writes directly without coalescing into `batch`.
         let single = ResponseFrame::unaccounted(Bytes::from_static(b"one"));
@@ -613,6 +722,8 @@ mod tests {
             single,
             &mut rx,
             &mut batch,
+            &mut vectored,
+            0,
             &tasks,
             &bp.quota,
             &conn,
@@ -639,6 +750,8 @@ mod tests {
             first,
             &mut rx,
             &mut batch,
+            &mut vectored,
+            0,
             &tasks,
             &bp.quota,
             &conn,
@@ -657,6 +770,8 @@ mod tests {
             last,
             &mut rx,
             &mut batch,
+            &mut vectored,
+            0,
             &tasks,
             &bp.quota,
             &conn,
@@ -694,18 +809,21 @@ mod tests {
             LynnUserSignal::SendResponse(first) => first,
             LynnUserSignal::Shutdown => unreachable!("expected first frame"),
         };
-        let mut failing: BoxedWriteHalf = Box::new(RecordingWriter {
+        let mut failing = TransportWriteHalf::boxed(RecordingWriter {
             writes: Arc::new(std::sync::Mutex::new(Vec::new())),
             flushes: Arc::new(AtomicUsize::new(0)),
             fail: true,
         });
         let mut batch = BytesMut::new();
+        let mut vectored = Vec::new();
         let dropped_before = METRICS.messages.dropped_total.get();
         let err = write_coalesced(
             &mut failing,
             first,
             &mut rx,
             &mut batch,
+            &mut vectored,
+            0,
             &tasks,
             &bp.quota,
             &conn,
@@ -726,12 +844,13 @@ mod tests {
         let (tx, mut rx) = channel(128);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
-        let mut write_half: BoxedWriteHalf = Box::new(RecordingWriter {
+        let mut write_half = TransportWriteHalf::boxed(RecordingWriter {
             writes: writes.clone(),
             flushes: flushes.clone(),
             fail: false,
         });
         let mut batch = BytesMut::new();
+        let mut vectored = Vec::new();
 
         // Enqueue 70 x 1 KiB frames: one round coalesces up to <= 64 KiB without doubling to 128 KiB,
         // and keeps `batch` while more frames remain queued.
@@ -751,6 +870,8 @@ mod tests {
             first,
             &mut rx,
             &mut batch,
+            &mut vectored,
+            0,
             &tasks,
             &bp.quota,
             &conn,
@@ -771,6 +892,8 @@ mod tests {
                 next,
                 &mut rx,
                 &mut batch,
+                &mut vectored,
+                0,
                 &tasks,
                 &bp.quota,
                 &conn,
@@ -784,5 +907,159 @@ mod tests {
             0,
             "batch must shrink to 0 B once queue drains idle"
         );
+    }
+
+    struct VectoredWriter {
+        calls: Arc<std::sync::Mutex<Vec<Vec<Vec<u8>>>>>,
+        max_per_call: usize,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for VectoredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let take = buf.len().min(self.max_per_call);
+            self.calls.lock().unwrap().push(vec![buf[..take].to_vec()]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let mut remaining = self.max_per_call;
+            let mut written = 0usize;
+            let mut slices = Vec::new();
+            for buf in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = buf.len().min(remaining);
+                slices.push(buf[..take].to_vec());
+                written += take;
+                remaining -= take;
+            }
+            self.calls.lock().unwrap().push(slices);
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_coalesced_uses_vectored_write_without_copy_and_handles_partial_writes() {
+        let (_owner, tasks) = ServerTasks::new();
+        let bp = crate::application::server::backpressure::test_backpressure();
+        let conn = bp.quota.connection_state();
+        let (tx, mut rx) = channel(16);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut write_half = TransportWriteHalf::boxed(VectoredWriter {
+            calls: calls.clone(),
+            max_per_call: 5,
+            flushes: flushes.clone(),
+        });
+        let mut batch = BytesMut::new();
+        let mut vectored = Vec::new();
+
+        let first = ResponseFrame::unaccounted(Bytes::from_static(b"abcd"));
+        tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+            Bytes::from_static(b"efgh"),
+        )))
+        .unwrap();
+        tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+            Bytes::from_static(b"ijkl"),
+        )))
+        .unwrap();
+
+        let sent_before = METRICS.messages.sent_total.get();
+        write_coalesced(
+            &mut write_half,
+            first,
+            &mut rx,
+            &mut batch,
+            &mut vectored,
+            5,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            batch.capacity(),
+            0,
+            "vectored path must never allocate or copy into `batch`"
+        );
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+        assert!(METRICS.messages.sent_total.get() >= sent_before + 3.0);
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        let flat: Vec<u8> = recorded
+            .iter()
+            .flat_map(|call| call.iter().flat_map(|s| s.iter().copied()))
+            .collect();
+        assert_eq!(flat, b"abcdefghijkl");
+    }
+
+    #[tokio::test]
+    async fn write_timeout_preserves_batch_coalescing() {
+        let (_owner, tasks) = ServerTasks::new();
+        let bp = crate::application::server::backpressure::test_backpressure();
+        let conn = bp.quota.connection_state();
+        let (tx, mut rx) = channel(16);
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut write_half = TransportWriteHalf::boxed(RecordingWriter {
+            writes: writes.clone(),
+            flushes: flushes.clone(),
+            fail: false,
+        });
+        let mut batch = BytesMut::new();
+        let mut vectored = Vec::new();
+
+        let first = ResponseFrame::unaccounted(Bytes::from_static(b"111"));
+        tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+            Bytes::from_static(b"222"),
+        )))
+        .unwrap();
+        tx.try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+            Bytes::from_static(b"333"),
+        )))
+        .unwrap();
+
+        write_coalesced(
+            &mut write_half,
+            first,
+            &mut rx,
+            &mut batch,
+            &mut vectored,
+            5,
+            &tasks,
+            &bp.quota,
+            &conn,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(writes.lock().unwrap().as_slice(), &[b"111222333".to_vec()]);
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
     }
 }

@@ -115,7 +115,7 @@ mod tests {
             state::state_registry::StateRegistry,
         },
         infrastructure::connection::connection_limiter::ConnectionLimiter,
-        infrastructure::tcp::stream::BoxedWriteHalf,
+        infrastructure::tcp::stream::{TransportReadHalf, TransportWriteHalf},
     };
     use bytes::BytesMut;
     use dashmap::DashMap;
@@ -216,16 +216,16 @@ mod tests {
 
     #[tokio::test]
     async fn write_error_cleans_up_reader_online_entry_and_quota() {
-        assert_writer_cleanup(Box::new(BrokenWriter), 0).await;
+        assert_writer_cleanup(TransportWriteHalf::boxed(BrokenWriter), 0).await;
     }
 
     #[tokio::test]
     async fn write_timeout_cleans_up_reader_online_entry_and_quota() {
         let (writer, _blocked_peer) = tokio::io::duplex(1);
-        assert_writer_cleanup(Box::new(writer), 1).await;
+        assert_writer_cleanup(TransportWriteHalf::boxed(writer), 1).await;
     }
 
-    async fn assert_writer_cleanup(write_half: BoxedWriteHalf, write_timeout_secs: u64) {
+    async fn assert_writer_cleanup(write_half: TransportWriteHalf, write_timeout_secs: u64) {
         let (_owner, tasks) = ServerTasks::new();
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
@@ -260,7 +260,7 @@ mod tests {
         };
         let (read, mut peer) = tokio::io::duplex(64);
         tokio::spawn(read_connection(
-            Box::new(read),
+            TransportReadHalf::boxed(read),
             Arc::new(Semaphore::new(1)),
             addr,
             clients.clone(),
@@ -297,7 +297,7 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::new(0, 2));
         let old_time = new_last_active();
         let (old_user, writer, closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            TransportWriteHalf::boxed(tokio::io::sink()),
             old_time.clone(),
             0,
             64,
@@ -321,7 +321,7 @@ mod tests {
         };
         let new_permit = limiter.acquire(addr.ip()).await;
         let (new_user, new_writer, _) = LynnUser::new(
-            Box::new(tokio::io::sink()),
+            TransportWriteHalf::boxed(tokio::io::sink()),
             new_last_active(),
             0,
             64,
@@ -346,7 +346,7 @@ mod tests {
         let clients = Arc::new(DashMap::new());
         let (transport, _peer) = tokio::io::duplex(1);
         let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
+            TransportWriteHalf::boxed(transport),
             new_last_active(),
             0,
             64,

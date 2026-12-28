@@ -102,7 +102,8 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
                 },
                 completion.clone(),
                 tasks.connection(),
-            )),
+            ))
+            .into(),
             identity.clone(),
             0,
             64,
@@ -149,7 +150,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
         };
         let (read, _peer) = tokio::io::duplex(64);
         tasks.spawn(read_connection(
-            Box::new(SessionIo::new(read, completion, tasks.connection())),
+            Box::new(SessionIo::new(read, completion, tasks.connection())).into(),
             Arc::new(Semaphore::new(1)),
             address,
             server.clients.0.clone(),

@@ -52,8 +52,8 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_connection_rate_limit()` | 连接速率限制（每秒，0=禁用） | `100` |
 | `with_read_timeout_secs()` | 读取空闲超时（秒，0=禁用） | `0` |
 | `with_write_timeout_secs()` | 单次响应写入及关闭超时（秒，0=禁用） | `0` |
-| `with_recv_buffer_size()` | 接收缓冲区（字节） | `8192` |
-| `with_send_buffer_size()` | 发送缓冲区（字节） | `8192` |
+| `with_recv_buffer_size()` | 接收缓冲区（字节，0=交由系统内核自动调优 `SO_RCVBUF`） | `0` |
+| `with_send_buffer_size()` | 发送缓冲区（字节，0=交由系统内核自动调优 `SO_SNDBUF`） | `0` |
 | `with_max_receive_bytes_size()` | 单次读取缓冲大小（字节，同时作为接收缓冲上限的增量）；零值由 `start()` 以配置错误拒绝 | `16384` |
 | `with_server_system_channel_size()` | 每连接响应写通道容量；零值由 `start()` 以配置错误拒绝 | `64` |
 | `with_backpressure_policy()` | 背压策略：`BackpressurePolicy::Wait`（等待容量并在超时后处理）或 `BackpressurePolicy::Drop`（旧行为：满即丢） | `Wait` |
