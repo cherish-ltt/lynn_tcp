@@ -152,6 +152,10 @@ name = "server_client_integration"
 required-features = ["server", "client"]
 
 [[test]]
+name = "usability_and_resilience_blackbox"
+required-features = ["server", "client"]
+
+[[test]]
 name = "state_injection"
 required-features = ["server"]
 
