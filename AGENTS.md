@@ -216,7 +216,14 @@ msrv = "1.101.0"
 
 ## 8. 项目结构
 
-- **使用DDD+洋葱结构，严格遵循此结构开发**
+- **DDD 与洋葱架构（不可动摇的永久红线）**：
+  - 严格遵守四层洋葱结构及**由外向内单向依赖**方向：
+    - 外层 Interface（`src/lib.rs` 门面重导出）与 Infrastructure（`src/infrastructure/` 传输/协议/TLS/KCP/Spate/监控适配器）→ Application（`src/application/` 服务端/客户端用例编排、背压与生命周期）→ 最内层 Domain（`src/domain/` 领域模型、路由、Handler/中间件与状态注册）。
+  - **Domain 纯净红线**：`src/domain/` 生产代码严禁新增任何 `crate::application::*`、`crate::infrastructure::*` 或外层门面重导出（`crate::lynn_*`）反向依赖；`src/domain/routing/`、`src/domain/handler/`、`src/domain/state/` 必须永久保持 **0 条** 越层引用。
+  - **Infrastructure 边界红线**：`src/infrastructure/` 生产代码严禁新增对 `crate::application::*`（或 `crate::lynn_server` / `crate::lynn_client`）的反向直接调用。
+  - **禁止为性能拍扁分层**：严禁以追求性能为由破坏 DDD 领域边界、合并/拍扁洋葱分层或跨层直连；所有性能优化必须在既定分层内通过零拷贝值对象（`Bytes`）、静态泛型/封闭枚举分发、零分配函数指针回调、内存池、无锁/线程本地统计与批处理实现。
+  - **性能与背压基线红线**：任何改动相对 `main` 同配置基线的核心吞吐、尾延迟（p99）或常驻/峰值内存（RSS）不得回退超过 **5%**，严禁削弱背压策略或引入无界内存增长。
+  - **存量越层清债原则**：由 `tests/architecture_boundaries.rs` 在 `cargo test` 中静态扫描生产代码并锁定文件级存量白名单上限，后续 PR 违例数**只减不增**，任何新增越层依赖必须由 CI 阻断。
 - **禁止单`mod.rs`文件写入大量代码，代码较多时候将代码拆分到更小的带具体名称的代码文件中(如 utils.rs)**
 - **保持单代码文件简洁和更细致的 crate 划分以加速增量编译**
 
@@ -706,3 +713,12 @@ docs/
 - 将可选依赖 `spate-udp` 从 `=0.4.2026122706` 升级并精确锁定至 `=0.4.2026122716`（PR #130）随 `v2.16.1` 发布；`Cargo.toml` / `Cargo.lock` 版本升级至 `2.16.1`，其余工具链与锁定依赖（Rust `1.101.0`、`tokio =1.54.1`、`bytes =1.12.2`、`tokio-rustls =0.26.5`、`rustls =0.23.45`、`kcp-ovo =0.15.0`）保持不变。
 - 上游变更与兼容性：与 `v0.4.2026122706` 线协议完全兼容（仍不与 `0.3.x` 互通）；`EndpointConfig` 字段与默认值无变化，`ConnectionStats`（`#[non_exhaustive]`）新增 `spurious_retransmissions: u64`；核心改进包括 RACK-TLP 乱序/抖动容忍与假重传闭环回滚、丢包态 ACK 节流与流控帧合并、客户端已连接 socket 拒绝迟到控制帧误建入站路由、DPLPMTUD 1500B 公网 MTU 阶梯探测（`1437B` / 失败回退 `1417B` → `4096B` → `9181B` 及 `failed_ceiling` 收敛）与 BBRv2 浅队列尾丢治理。适配层生产代码无需修改；单槽 TLS 非法帧单元测试 `src/infrastructure/spate/tls_frame_tests.rs` 的监听端设置 `ack_batch_threshold = 1`（同 §10.50 单槽握手测试做法），避免拒绝非法帧时未 ACK 报文触发客户端 PTO 重传用旧 CID 重占唯一连接槽（生产配置不变）。
 - 同步新增 `docs/update_logs/v2.16.1.md`，更新 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节（保留历史性能基准存档不改写）；推送 `v2.16.1` tag 后分别核实 GitHub CI、GitHub Release 与 crates.io 发布结果。
+
+### 10.55 DDD 与洋葱架构静态守门与 `domain::routing` 清债
+
+- **架构红线固化**：升级第 8 节明确四层洋葱架构单向依赖铁律（Interface / Infrastructure → Application → Domain）、禁止为性能拍扁分层、相对 `main` 同配置核心性能/尾延迟/RSS 不回退超过 5%、以及存量越层白名单只减不增原则。
+- **静态依赖边界守门测试（`tests/architecture_boundaries.rs`）**：词法/语法级扫描 `src/domain/**/*.rs` 与 `src/infrastructure/**/*.rs` 非测试生产代码（自动跳过注释、字符串/原始字符串、`*_tests.rs`/`tests.rs` 与 `#[cfg(test)]` 项，精确识别单行引用与多行分组导入 `use crate::{...}` 及 `crate::lynn_*` 门面绕过）：
+  - `src/domain/routing/`、`src/domain/handler/`、`src/domain/state/` 强制断言 **0 条** 越层依赖；
+  - 对剩余存量越层文件锁定文件级最大允许违例上限：`src/domain/model/lynn_user.rs`（6）、`src/domain/model/session.rs`（2）、`src/infrastructure/kcp/listener.rs`（2）、`src/infrastructure/kcp/stream.rs`（1）、`src/infrastructure/spate/listener.rs`（1）、`src/infrastructure/tcp/listener.rs`（1）、`src/infrastructure/tcp/reactor.rs`（3）、`src/infrastructure/tcp/session_io.rs`（1）、`src/infrastructure/tcp/stream.rs`（2），共 19 处（较清债前 20 处减少 1 处）；任何新增越层依赖直接导致 `cargo test` 失败，后续清债 PR 应同步收紧白名单上限。
+- **`domain::routing::router` 无损清债**：将 `DurationGuard` / `LocalDurationGuard` 及其对 `infrastructure::metrics` 的调用迁回 `src/application/server/server_common.rs`；`Route::start_handler` 供同步无中间件快路径直接内联配合 `LocalDurationGuard` 使用（0 额外分配、0 虚表、严格内联）；`LynnRouter::with_duration_observer` 通过 8 字节零分配函数指针回调 `DurationObserver = fn(f64)` 由 `LynnServer` 注入 `Route::run_handler`，完整保留中间件排除 before/after、短路跳过及 handler panic/timeout/cancel 精确采样语义（`tests/middleware_metrics.rs` 全绿），实现 `src/domain/routing/` 0 反向依赖。
+
