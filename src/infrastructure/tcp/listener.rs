@@ -64,9 +64,9 @@ impl TransportListener {
                 crate::infrastructure::spate::listener::SpateListener::bind_with_marks(
                     &config.server_addr.to_string(),
                     spate,
-                    config.server_max_connections.copied(),
+                    config.server_max_connections,
                     mode,
-                    (*config.message_header_mark, *config.message_tail_mark),
+                    (config.message_header_mark, config.message_tail_mark),
                 )
                 .await?,
             ));
