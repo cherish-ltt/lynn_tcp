@@ -28,7 +28,42 @@ pub trait InputBufVOTrait {
 impl InputBufVO {
     #[cfg(feature = "server")]
     pub(crate) fn payload(&self) -> &[u8] {
-        &self.data[3..]
+        self.payload_slice()
+    }
+
+    /// Returns the frame payload (bytes after the 3-byte metadata prefix) as a zero-copy `Bytes`.
+    pub fn payload_bytes(&self) -> Bytes {
+        if self.data.len() > 3 {
+            self.data.slice(3..)
+        } else {
+            Bytes::new()
+        }
+    }
+
+    /// Returns the frame payload (bytes after the 3-byte metadata prefix) as a borrowed slice.
+    pub fn payload_slice(&self) -> &[u8] {
+        if self.data.len() > 3 {
+            &self.data[3..]
+        } else {
+            &[]
+        }
+    }
+
+    /// Builds a single-target response addressed to this request's peer without allocating a `Vec`.
+    ///
+    /// Returns `Ok(HandlerResult::new_without_send())` when no peer address is attached.
+    #[cfg(feature = "server")]
+    pub fn reply(
+        &self,
+        method_id: u16,
+        payload: Bytes,
+    ) -> crate::Result<super::handler_result::HandlerResult> {
+        match self.input_addr {
+            Some(addr) => {
+                super::handler_result::HandlerResult::new_with_send_to_one(method_id, payload, addr)
+            },
+            None => Ok(super::handler_result::HandlerResult::new_without_send()),
+        }
     }
 
     pub(crate) fn new(buf: Bytes, input_addr: SocketAddr) -> Self {
@@ -221,5 +256,55 @@ mod tests {
         let vo = InputBufVO::new_without_socket_addr(sample_body());
         assert_eq!(vo.get_input_addr(), None);
         assert_eq!(vo.get_remaining_data_len(), 3);
+    }
+
+    #[test]
+    fn payload_bytes_and_slice_are_zero_copy() {
+        let raw = sample_body();
+        let expected_ptr = raw[3..].as_ptr();
+        let vo = InputBufVO::new(raw, "127.0.0.1:1".parse().unwrap());
+
+        assert_eq!(vo.payload_slice(), b"hey");
+        assert_eq!(vo.payload_slice().as_ptr(), expected_ptr);
+
+        let zero_copy = vo.payload_bytes();
+        assert_eq!(zero_copy.as_ref(), b"hey");
+        assert_eq!(
+            zero_copy.as_ptr(),
+            expected_ptr,
+            "payload_bytes must share the underlying Bytes allocation without copying"
+        );
+
+        let empty = InputBufVO::new_none();
+        assert!(empty.payload_slice().is_empty());
+        assert!(empty.payload_bytes().is_empty());
+
+        let short = InputBufVO::new_without_socket_addr(Bytes::from_static(&[1, 2, 3]));
+        assert!(short.payload_slice().is_empty());
+        assert!(short.payload_bytes().is_empty());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn reply_targets_peer_or_returns_without_send_when_addr_missing() {
+        let addr: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let vo = InputBufVO::new(sample_body(), addr);
+        let reply = vo.reply(42, vo.payload_bytes()).unwrap();
+        assert!(reply.get_is_send());
+        let view = reply.response_view().unwrap();
+        assert_eq!(view.method_id(), 42);
+        assert_eq!(view.payload(), b"hey");
+        assert_eq!(view.target_addrs(), &[addr]);
+
+        let no_addr = InputBufVO::new_without_socket_addr(sample_body());
+        let noop = no_addr.reply(42, no_addr.payload_bytes()).unwrap();
+        assert!(!noop.get_is_send());
+        assert!(noop.response_view().is_none());
+
+        let oversized = Bytes::from(vec![0u8; MAX_MESSAGE_SIZE - 4]);
+        assert!(matches!(
+            vo.reply(42, oversized),
+            Err(crate::LynnError::Protocol(_))
+        ));
     }
 }
