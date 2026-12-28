@@ -75,31 +75,31 @@ impl BigBufReader {
     /// Reads socket bytes directly into the internal buffer, invoking `on_idle` when the
     /// connection transitions to `Poll::Pending` with no buffered frame data.
     #[cfg(any(feature = "server", feature = "client"))]
-    pub(crate) async fn read_from_with_on_idle<R: AsyncRead + Unpin, F: FnMut()>(
-        &mut self,
-        reader: &mut R,
+    pub(crate) fn read_from_with_on_idle<'a, R: AsyncRead + Unpin, F: FnMut() + 'a>(
+        &'a mut self,
+        reader: &'a mut R,
         mut on_idle: F,
-    ) -> std::io::Result<usize> {
-        if self.failed {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "receive parser is closed",
-            ));
-        }
-        let remaining = self.max_buffer_size.saturating_sub(self.data.len());
-        if remaining == 0 {
-            let _ = self.reject(LynnError::protocol("receive buffer limit exceeded"));
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "receive buffer limit exceeded",
-            ));
-        }
-        let read_cap = remaining.min(self.read_chunk_size);
-        if read_cap == 0 {
-            return Ok(0);
-        }
+    ) -> impl Future<Output = std::io::Result<usize>> + 'a {
+        std::future::poll_fn(move |cx| {
+            if self.failed {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "receive parser is closed",
+                )));
+            }
+            let remaining = self.max_buffer_size.saturating_sub(self.data.len());
+            if remaining == 0 {
+                let _ = self.reject(LynnError::protocol("receive buffer limit exceeded"));
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "receive buffer limit exceeded",
+                )));
+            }
+            let read_cap = remaining.min(self.read_chunk_size);
+            if read_cap == 0 {
+                return Poll::Ready(Ok(0));
+            }
 
-        std::future::poll_fn(|cx| {
             let target_window = read_cap.min(self.read_window);
             // Keep idle / freshly shrunk / low-tail empty connections at 0 heap bytes by
             // probing with a stack buffer local to this synchronous poll closure (never held
@@ -162,7 +162,6 @@ impl BigBufReader {
                 Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             }
         })
-        .await
     }
 
     #[cfg(test)]
