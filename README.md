@@ -92,9 +92,14 @@ pub async fn ping_handler() -> HandlerResult {
 }
 
 pub async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
-    let addr = input_buf_vo.get_input_addr().unwrap();
-    println!("📨 来自: {}", addr);
-    HandlerResult::new_without_send()
+    println!(
+        "📨 来自 {}: {} 字节",
+        input_buf_vo.get_input_addr().unwrap(),
+        input_buf_vo.payload_slice().len()
+    );
+    input_buf_vo
+        .reply(2, input_buf_vo.payload_bytes())
+        .expect("payload fits the protocol limit")
 }
 
 pub async fn broadcast_handler(clients_context: ClientsContext) -> HandlerResult {
@@ -116,18 +121,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let mut client = LynnClient::new_with_addr("127.0.0.1:9177")
-            .await
-            .start()
-            .await;
+        .await
+        .try_start()
+        .await?;
 
-    // 发送消息
-    client.send_data(
-        HandlerResult::new_with_send_to_server(1, "你好".into())?
-    ).await?;
+    // 发送消息（也可通过 `client.sender()` 获取可克隆的发送句柄）
+    client
+        .send_data(HandlerResult::new_with_send_to_server(2, "你好".into())?)
+        .await?;
 
     // 接收响应
     if let Some(response) = client.get_receive_data().await {
-        println!("收到响应: {:?}", response.get_all_bytes());
+        println!("收到响应: {:?}", response.payload_slice());
     }
 
     Ok(())
