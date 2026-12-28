@@ -1,4 +1,23 @@
-use crate::application::server::server_config::LynnServerConfig;
+use std::net::SocketAddr;
+
+/// Transport-layer listener binding parameters decoupled from `LynnServerConfig`.
+pub(crate) struct ListenerBindConfig<'a> {
+    pub(crate) addr: SocketAddr,
+    #[cfg(feature = "spate")]
+    pub(crate) max_connections: Option<usize>,
+    #[cfg(feature = "spate")]
+    pub(crate) marks: (u16, u16),
+    #[cfg(any(feature = "kcp", feature = "spate"))]
+    pub(crate) has_tls: bool,
+    #[cfg(feature = "spate-tls")]
+    pub(crate) tls_handshake_timeout_secs: Option<u64>,
+    #[cfg(feature = "kcp")]
+    pub(crate) kcp: Option<&'a crate::infrastructure::kcp::KcpConfig>,
+    #[cfg(feature = "spate")]
+    pub(crate) spate: Option<&'a crate::infrastructure::spate::SpateConfig>,
+    #[cfg(not(any(feature = "kcp", feature = "spate")))]
+    pub(crate) _marker: std::marker::PhantomData<&'a ()>,
+}
 
 pub(crate) enum TransportListener {
     Tcp(tokio::net::TcpListener),
@@ -9,7 +28,7 @@ pub(crate) enum TransportListener {
 }
 
 impl TransportListener {
-    pub(crate) fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+    pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
         match self {
             Self::Tcp(listener) => listener.local_addr(),
             #[cfg(feature = "kcp")]
@@ -19,9 +38,9 @@ impl TransportListener {
         }
     }
 
-    pub(crate) async fn bind(config: &LynnServerConfig<'_>) -> crate::Result<Self> {
+    pub(crate) async fn bind(config: &ListenerBindConfig<'_>) -> crate::Result<Self> {
         #[cfg(feature = "spate")]
-        if let Some(spate) = &config.spate {
+        if let Some(spate) = config.spate {
             spate.validate()?;
             #[cfg(feature = "kcp")]
             if config.kcp.is_some() {
@@ -30,14 +49,14 @@ impl TransportListener {
                 ));
             }
             #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
-            if config.tls.is_some() {
+            if config.has_tls {
                 return Err(crate::LynnError::config(
                     "Spate cannot be combined with TLS",
                 ));
             }
             let mode = crate::infrastructure::spate::Mode::Plain;
             #[cfg(feature = "spate-tls")]
-            let mode = if config.tls.is_some() {
+            let mode = if config.has_tls {
                 spate.tls_mode()
             } else {
                 mode
@@ -53,49 +72,47 @@ impl TransportListener {
                         | crate::infrastructure::spate::Mode::TlsMux
                 ) {
                     spate.validate_tls()?;
-                    if let Some(tls) = &config.tls {
+                    if let Some(tls_timeout) = config.tls_handshake_timeout_secs {
                         spate.handshake_timeout_secs =
-                            spate.handshake_timeout_secs.min(tls.handshake_timeout_secs);
+                            spate.handshake_timeout_secs.min(tls_timeout);
                     }
                 }
                 spate
             };
             return Ok(Self::Spate(
                 crate::infrastructure::spate::listener::SpateListener::bind_with_marks(
-                    &config.server_addr.to_string(),
+                    &config.addr.to_string(),
                     spate,
-                    config.server_max_connections,
+                    config.max_connections,
                     mode,
-                    (config.message_header_mark, config.message_tail_mark),
+                    config.marks,
                 )
                 .await?,
             ));
         }
         #[cfg(feature = "kcp")]
-        if let Some(kcp) = &config.kcp {
+        if let Some(kcp) = config.kcp {
             kcp.validate()?;
             #[cfg(all(feature = "tls", not(feature = "kcp-tls")))]
-            if config.tls.is_some() {
+            if config.has_tls {
                 return Err(crate::LynnError::config("TLS over KCP is not supported"));
             }
             let mode = crate::infrastructure::kcp::Mode::Plain;
             #[cfg(feature = "kcp-tls")]
-            let mode = if config.tls.is_some() {
+            let mode = if config.has_tls {
                 crate::infrastructure::kcp::Mode::Tls
             } else {
                 mode
             };
             return Ok(Self::Kcp(
                 crate::infrastructure::kcp::listener::KcpListener::bind(
-                    &config.server_addr.to_string(),
+                    &config.addr.to_string(),
                     kcp.clone(),
                     mode,
                 )
                 .await?,
             ));
         }
-        Ok(Self::Tcp(
-            tokio::net::TcpListener::bind(config.server_addr).await?,
-        ))
+        Ok(Self::Tcp(tokio::net::TcpListener::bind(config.addr).await?))
     }
 }

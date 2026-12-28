@@ -41,15 +41,8 @@ const DOMAIN_LEGACY_ALLOWLIST: &[(&str, usize)] = &[
 
 /// Locked per-file ceilings for legacy cross-layer references in `src/infrastructure/`.
 /// Counts may only decrease as technical debt is cleaned up; new files or increases fail CI.
-const INFRASTRUCTURE_LEGACY_ALLOWLIST: &[(&str, usize)] = &[
-    ("src/infrastructure/kcp/listener.rs", 2),
-    ("src/infrastructure/kcp/stream.rs", 1),
-    ("src/infrastructure/spate/listener.rs", 1),
-    ("src/infrastructure/tcp/listener.rs", 1),
-    ("src/infrastructure/tcp/reactor.rs", 3),
-    ("src/infrastructure/tcp/session_io.rs", 1),
-    ("src/infrastructure/tcp/stream.rs", 2),
-];
+/// Currently 0: `src/infrastructure/` has no production dependency on `crate::application`.
+const INFRASTRUCTURE_LEGACY_ALLOWLIST: &[(&str, usize)] = &[];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {

@@ -1,14 +1,22 @@
 use super::*;
-use crate::domain::{
-    handler::{
-        handler_system::{ClientsContext, HandlerContext},
-        middleware::MiddlewareChain,
-        request_context::RequestContext,
+use crate::{
+    application::server::{
+        backpressure::test_backpressure, server_common::check_handler_result,
+        server_tasks::ServerTasks,
     },
-    model::{
-        handler_result::HandlerResult,
-        input_buf_vo::InputBufVO,
-        lynn_user::{LynnUser, new_last_active},
+    domain::{
+        handler::{
+            handler_system::{ClientsContext, HandlerContext},
+            middleware::MiddlewareChain,
+            request_context::RequestContext,
+        },
+        model::{
+            handler_result::HandlerResult,
+            input_buf_vo::InputBufVO,
+            lynn_user::{LynnUser, new_last_active},
+        },
+        routing::router::LynnRouter,
+        state::state_registry::StateRegistry,
     },
 };
 use bytes::Bytes;
@@ -21,7 +29,6 @@ use tokio::{
 
 async fn blocked_response_keeps_permit(cancel_owner: bool) {
     let (owner, tasks) = ServerTasks::new();
-    let manager = EventManager::new(Arc::new(StateRegistry::new()), tasks);
     let clients = Arc::new(DashMap::new());
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let (transport, mut peer) = tokio::io::duplex(1);
@@ -30,8 +37,8 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         new_last_active(),
         0,
         64,
-        manager.tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        tasks.clone(),
+        test_backpressure(),
     );
     let mut queued_bytes = 0usize;
     timeout(Duration::from_secs(3), async {
@@ -66,37 +73,37 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
         }),
     );
     let permits = Arc::new(Semaphore::new(1));
-    manager.run(ReactorParams {
-        clients: clients.clone(),
-        process_limit: 1,
-        marks: (9177, 7719),
-        router: router.clone(),
-        taskpool_size: 1,
-        acceptor: Arc::new(StreamAcceptor::Plain),
-        read_timeout_secs: 0,
-        write_timeout_secs: 0,
-        max_receive_bytes_size: 16384,
-        system_channel_size: 64,
-        backpressure: crate::application::server::backpressure::test_backpressure(),
+    let route = router.get_handler_by_method_id(&1).unwrap();
+    let context = HandlerContext::new(
+        InputBufVO::new([1, 1, 0].as_slice().into(), addr),
+        ClientsContext::new_none(),
+        Arc::new(StateRegistry::new()),
+        RequestContext::new(
+            1,
+            addr,
+            crate::domain::model::session::SessionHandle::closed_for_test(),
+        ),
+    );
+    let permit = permits.clone().acquire_owned().await.unwrap();
+    let work = tasks.request();
+    let dispatch_tasks = tasks.clone();
+    let dispatch_clients = clients.clone();
+    let backpressure = test_backpressure();
+    tasks.spawn(async move {
+        if let Ok(res) = route.run(context).await {
+            check_handler_result(
+                res,
+                dispatch_clients,
+                9177,
+                7719,
+                &dispatch_tasks,
+                &backpressure,
+            )
+            .await;
+        }
+        drop(permit);
+        work.complete();
     });
-    manager
-        .get_global_queue()
-        .push(ReactorEvent::crate_execute_task_event((
-            router.get_handler_by_method_id(&1).unwrap(),
-            HandlerContext::new(
-                InputBufVO::new([1, 1, 0].as_slice().into(), addr),
-                ClientsContext::new_none(),
-                Arc::new(StateRegistry::new()),
-                RequestContext::new(
-                    1,
-                    addr,
-                    crate::domain::model::session::SessionHandle::closed_for_test(),
-                ),
-            ),
-            clients.clone(),
-            permits.clone().acquire_owned().await.unwrap(),
-            manager.tasks.request(),
-        )));
     timeout(Duration::from_secs(3), after.acquire())
         .await
         .unwrap()
@@ -156,7 +163,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        test_backpressure(),
     );
     let old_handle = SessionHandle::new(
         &old_user,
@@ -164,7 +171,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         old_removed,
         tasks.clone(),
         (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
+        test_backpressure(),
     );
     clients.insert(addr, old_user);
     let (seen, mut observed) = mpsc::unbounded_channel();
@@ -184,11 +191,10 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
             next.run(request)
         }),
     );
-    let queue = ReactorEventSender::new();
     let process_permit = Arc::new(Semaphore::new(1));
-    {
+    let (route, context, permit, work) = {
         let _admission = tasks.try_admit().unwrap();
-        queue.push(ReactorEvent::crate_execute_task_event((
+        (
             router.get_handler_by_method_id(&1).unwrap(),
             HandlerContext::new(
                 InputBufVO::new([1, 1, 0].as_slice().into(), addr),
@@ -196,11 +202,10 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
                 Arc::new(StateRegistry::new()),
                 RequestContext::new(1, addr, old_handle.clone()),
             ),
-            clients.clone(),
             process_permit.try_acquire_owned().unwrap(),
             tasks.request(),
-        )));
-    }
+        )
+    };
 
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
@@ -210,7 +215,7 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        test_backpressure(),
     );
     let new_handle = SessionHandle::new(
         &new_user,
@@ -218,16 +223,12 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
         new_removed,
         tasks,
         (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
+        test_backpressure(),
     );
     clients.insert(addr, new_user);
     drop(old_completion);
     old_writer.await.unwrap().unwrap();
 
-    let event = queue.steal().success().unwrap();
-    let EventType::ExecuteTask((route, context, _, permit, work)) = event.event_type else {
-        return Err("expected the queued original request");
-    };
     route.run(context).await.unwrap();
     work.complete();
     drop(permit);
