@@ -21,9 +21,9 @@ use crate::{
 pub(super) struct ConnectionParams {
     addr: String,
     #[cfg(feature = "kcp")]
-    kcp: Option<crate::infrastructure::kcp::KcpConfig>,
+    kcp: Option<Box<crate::infrastructure::kcp::KcpConfig>>,
     #[cfg(feature = "spate")]
-    spate: Option<crate::infrastructure::spate::SpateConfig>,
+    spate: Option<Box<crate::infrastructure::spate::SpateConfig>>,
     check_heart_interval_secs: u64,
     connect_timeout_secs: u64,
     reconnect_max_attempts: usize,
@@ -32,7 +32,7 @@ pub(super) struct ConnectionParams {
     message_tail_mark: u16,
     max_receive_bytes_size: usize,
     #[cfg(feature = "tls")]
-    tls: Option<crate::infrastructure::tls::tls_provider::ClientTls>,
+    tls: Option<Box<crate::infrastructure::tls::tls_provider::ClientTls>>,
 }
 
 impl ConnectionParams {
@@ -44,9 +44,9 @@ impl ConnectionParams {
         Ok(Self {
             addr,
             #[cfg(feature = "kcp")]
-            kcp: config.kcp.clone(),
+            kcp: config.kcp.clone().map(Box::new),
             #[cfg(feature = "spate")]
-            spate: config.spate.clone(),
+            spate: config.spate.clone().map(Box::new),
             check_heart_interval_secs: config.client_check_heart_interval,
             connect_timeout_secs: config.connect_timeout_secs.max(1),
             reconnect_max_attempts: config.reconnect_max_attempts.max(1),
@@ -56,7 +56,7 @@ impl ConnectionParams {
             max_receive_bytes_size: config.max_receive_bytes_size,
             #[cfg(feature = "tls")]
             tls: match config.tls.as_ref() {
-                Some(tls_config) => Some(
+                Some(tls_config) => Some(Box::new(
                     crate::infrastructure::tls::tls_provider::build_client_tls_mode(
                         tls_config,
                         &config.server_addr.to_string(),
@@ -72,7 +72,7 @@ impl ConnectionParams {
                             secure_kcp || secure_spate
                         },
                     )?,
-                ),
+                )),
                 None => None,
             },
         })
@@ -181,7 +181,7 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
             } else {
                 mode
             };
-            let stream = KcpStream::connect(peer, config.clone(), mode).await?;
+            let stream = KcpStream::connect(peer, (**config).clone(), mode).await?;
             #[cfg(feature = "kcp-tls")]
             if let Some(tls) = &params.tls {
                 let tls_stream =
@@ -256,7 +256,7 @@ pub(super) async fn connection_supervisor(
             info!("Client - [connection supervisor] client dropped, exiting");
             break;
         }
-        match try_connect(&params).await {
+        match Box::pin(try_connect(&params)).await {
             Ok(stream) => {
                 attempts = 0;
                 generation += 1;
