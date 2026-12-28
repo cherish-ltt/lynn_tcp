@@ -323,7 +323,7 @@ impl AsyncWrite for LynnStream {
 #[cfg(feature = "server")]
 struct SessionCloseGuard {
     _completion: tokio::sync::watch::Sender<()>,
-    _active: crate::application::server::server_shutdown::ActivityGuard,
+    _active: crate::infrastructure::connection::lifecycle::ActivityGuard,
 }
 
 #[cfg(feature = "server")]
@@ -494,7 +494,7 @@ impl AsyncWrite for SpateSingleMeasuredWriteHalf {
 #[cfg(feature = "server")]
 pub(crate) fn split_transport(
     stream: LynnStream,
-    active: crate::application::server::server_shutdown::ActivityGuard,
+    active: crate::infrastructure::connection::lifecycle::ActivityGuard,
 ) -> (
     TransportReadHalf,
     TransportWriteHalf,
