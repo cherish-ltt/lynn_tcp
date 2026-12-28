@@ -21,7 +21,7 @@ async fn pair_with_config(config: KcpConfig) -> (KcpStream, KcpStream) {
     let source = a.local_addr().unwrap();
     let conv = 42;
     a.connect(b.local_addr().unwrap()).await.unwrap();
-    let (left, ready) = KcpStream::start(
+    let (left, ready) = KcpStream::start_bytes(
         a,
         b.local_addr().unwrap(),
         conv,
@@ -31,7 +31,7 @@ async fn pair_with_config(config: KcpConfig) -> (KcpStream, KcpStream) {
     )
     .unwrap();
     let (right, other) =
-        KcpStream::start(b.clone(), source, conv, config, Mode::Plain, Some(rx)).unwrap();
+        KcpStream::start_bytes(b.clone(), source, conv, config, Mode::Plain, Some(rx)).unwrap();
     tokio::spawn(async move {
         let mut bytes = [0; 65536];
         loop {
@@ -39,7 +39,7 @@ async fn pair_with_config(config: KcpConfig) -> (KcpStream, KcpStream) {
                 _=tx.closed()=>break,
                 packet=b.recv_from(&mut bytes)=> {
                     let (n,_)=packet.unwrap();
-                    if tx.send(bytes[..n].to_vec()).await.is_err() {break;}
+                    if tx.send(bytes[..n].to_vec().into()).await.is_err() {break;}
                 }
             }
         }
@@ -80,7 +80,7 @@ async fn client_state_waits_for_kcp_handshake_and_ends_on_owner_drop() {
     );
 
     let (tx, rx) = mpsc::channel(KcpConfig::default().packet_queue_size);
-    let (mut peer, ready) = KcpStream::start(
+    let (mut peer, ready) = KcpStream::start_bytes(
         socket.clone(),
         addr,
         header.conv,
@@ -89,14 +89,14 @@ async fn client_state_waits_for_kcp_handshake_and_ends_on_owner_drop() {
         Some(rx),
     )
     .unwrap();
-    tx.send(packet[..n].to_vec()).await.unwrap();
+    tx.send(packet[..n].to_vec().into()).await.unwrap();
     let forwarder = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
                 received = socket.recv_from(&mut packet) => {
                     let (n, _) = received.unwrap();
-                    if tx.send(packet[..n].to_vec()).await.is_err() { break; }
+                    if tx.send(packet[..n].to_vec().into()).await.is_err() { break; }
                 }
             }
         }
@@ -244,7 +244,7 @@ async fn handshake_and_invalid_datagram_errors_terminate_worker() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (tx, rx) = mpsc::channel(8);
-        let (mut stream, ready) = KcpStream::start(
+        let (mut stream, ready) = KcpStream::start_bytes(
             socket,
             peer.local_addr().unwrap(),
             5,
@@ -253,7 +253,7 @@ async fn handshake_and_invalid_datagram_errors_terminate_worker() {
             Some(rx),
         )
         .unwrap();
-        tx.send(packet).await.unwrap();
+        tx.send(packet.into()).await.unwrap();
         assert!(ready.await.is_err());
         assert!(stream.read(&mut [0]).await.is_err());
         assert!(stream.write(b"x").await.is_err());
@@ -265,7 +265,7 @@ async fn wrong_conversation_is_ignored_but_invalid_session_message_closes() {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (tx, rx) = mpsc::channel(8);
-    let (mut stream, ready) = KcpStream::start(
+    let (mut stream, ready) = KcpStream::start_bytes(
         socket,
         peer.local_addr().unwrap(),
         5,
@@ -277,17 +277,17 @@ async fn wrong_conversation_is_ignored_but_invalid_session_message_closes() {
     let mut header = KcpPacketHeader::new(9, KcpCmd::Push, 0, 128, 0, 0, 0, HELLO.len() as u32);
     let mut packet = header.to_bytes().unwrap();
     packet.extend_from_slice(HELLO);
-    tx.send(packet).await.unwrap();
+    tx.send(packet.into()).await.unwrap();
     header.conv = 5;
     let mut packet = header.to_bytes().unwrap();
     packet.extend_from_slice(HELLO);
-    tx.send(packet).await.unwrap();
+    tx.send(packet.into()).await.unwrap();
     ready.await.unwrap().unwrap();
     header.sn = 1;
     header.len = 1;
     let mut packet = header.to_bytes().unwrap();
     packet.push(99);
-    tx.send(packet).await.unwrap();
+    tx.send(packet.into()).await.unwrap();
     assert!(
         timeout(Duration::from_secs(2), stream.read(&mut [0]))
             .await
@@ -302,7 +302,7 @@ async fn idle_timeout_and_cancelled_connect_release_socket() {
     let local = socket.local_addr().unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(peer.local_addr().unwrap()).await.unwrap();
-    let (stream, ready) = KcpStream::start(
+    let (stream, ready) = KcpStream::start_bytes(
         socket,
         peer.local_addr().unwrap(),
         7,
@@ -401,7 +401,7 @@ async fn client_rejects_oversized_mtu_plus_one_udp_datagram() {
     client_sock.connect(peer_addr).await.unwrap();
 
     let (_stream, ready) =
-        KcpStream::start(client_sock, peer_addr, 77, config, Mode::Plain, None).unwrap();
+        KcpStream::start_bytes(client_sock, peer_addr, 77, config, Mode::Plain, None).unwrap();
 
     // Wait for the client's initial HELLO packet so the driver loop is active.
     let mut hello = [0u8; 2048];

@@ -1,5 +1,6 @@
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use kcp_ovo::{KcpError, core::kcp::Kcp};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -19,7 +20,7 @@ fn shrink_kcp_pending(pending: &mut Vec<u8>) {
     }
 }
 
-async fn recv_incoming(incoming: &mut Option<mpsc::Receiver<Vec<u8>>>) -> io::Result<Vec<u8>> {
+async fn recv_incoming(incoming: &mut Option<mpsc::Receiver<Bytes>>) -> io::Result<Bytes> {
     match incoming {
         Some(incoming) => incoming
             .recv()
@@ -32,7 +33,7 @@ async fn recv_incoming(incoming: &mut Option<mpsc::Receiver<Vec<u8>>>) -> io::Re
 pub(crate) struct Driver {
     kcp: Kcp,
     socket: Arc<UdpSocket>,
-    incoming: Option<mpsc::Receiver<Vec<u8>>>,
+    incoming: Option<mpsc::Receiver<Bytes>>,
     idle: Duration,
     mode: Mode,
     mtu: usize,
@@ -51,7 +52,7 @@ impl Driver {
         conv: u32,
         config: KcpConfig,
         mode: Mode,
-        incoming: Option<mpsc::Receiver<Vec<u8>>>,
+        incoming: Option<mpsc::Receiver<Bytes>>,
     ) -> io::Result<Self> {
         config.validate().map_err(io::Error::other)?;
         let mtu = config.protocol.mtu as usize;

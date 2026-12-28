@@ -1,9 +1,12 @@
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
+use bytes::{Bytes, BytesMut};
 use kcp_ovo::KcpCmd;
 #[cfg(test)]
 use kcp_ovo::helper::KcpPacketHeader;
 use tokio::{net::UdpSocket, sync::mpsc, time::interval};
+
+const KCP_RECV_SLAB_CAPACITY: usize = 64 * 1024;
 
 use crate::{
     application::server::lynn_server::ReactorEventSender,
@@ -61,13 +64,21 @@ impl KcpListener {
         #[cfg(feature = "kcp-tls")]
         let handshakes = Arc::new(tokio::sync::Semaphore::new(max_handshakes));
         let count = Arc::new(AtomicUsize::new(0));
-        let mut sessions: HashMap<SocketAddr, (u32, mpsc::Sender<Vec<u8>>)> = HashMap::new();
-        let mut buffer = vec![0; 65536];
+        let mut sessions: HashMap<SocketAddr, (u32, mpsc::Sender<Bytes>)> = HashMap::new();
+        let recv_cap = (self.config.protocol.mtu as usize)
+            .saturating_add(1)
+            .min(65536);
+        let slab_capacity = KCP_RECV_SLAB_CAPACITY.max(recv_cap);
+        let mut slab = BytesMut::with_capacity(slab_capacity);
         let mut cleanup = interval(Duration::from_millis(100));
         loop {
+            slab.clear();
+            if slab.capacity() < recv_cap && !slab.try_reclaim(slab_capacity) {
+                slab = BytesMut::with_capacity(slab_capacity);
+            }
             let received = tokio::select! {
                 _ = cleanup.tick() => { sessions.retain(|_, (_, tx)| !tx.is_closed()); continue; },
-                received = self.socket.recv_from(&mut buffer) => received,
+                received = self.socket.recv_buf_from(&mut slab) => received,
             };
             let (n, addr) = match received {
                 Ok(value) => value,
@@ -76,7 +87,7 @@ impl KcpListener {
                     continue;
                 },
             };
-            let packet = &buffer[..n];
+            let packet = &slab[..n];
             let Some((header, payload, single_segment)) =
                 validate_datagram(packet, self.config.protocol.mtu as usize, None)
             else {
@@ -89,9 +100,11 @@ impl KcpListener {
                 sessions.remove(&addr);
             }
             if let Some((conv, tx)) = sessions.get(&addr) {
-                if *conv == header.conv {
+                if *conv == header.conv
+                    && let Ok(slot) = tx.try_reserve()
+                {
                     // Queue overflow drops UDP input; KCP retransmission supplies backpressure recovery.
-                    let _ = tx.try_send(packet.to_vec());
+                    slot.send(slab.split_to(n).freeze());
                 }
                 continue;
             }
@@ -147,7 +160,7 @@ impl KcpListener {
                 continue;
             };
             let (tx, rx) = mpsc::channel(self.config.packet_queue_size);
-            let mut stream = match KcpStream::start(
+            let mut stream = match KcpStream::start_bytes(
                 self.socket.clone(),
                 addr,
                 header.conv,
@@ -162,9 +175,10 @@ impl KcpListener {
                 },
             };
             stream.track_server_worker(&tasks);
-            if tx.try_send(packet.to_vec()).is_err() {
+            let Ok(slot) = tx.try_reserve() else {
                 continue;
-            }
+            };
+            slot.send(slab.split_to(n).freeze());
             sessions.insert(addr, (header.conv, tx));
             #[cfg(feature = "kcp-tls")]
             if let Some(handshake_permit) = handshake_permit {
