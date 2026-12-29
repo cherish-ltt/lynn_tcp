@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.101.0+-orange.svg" alt="rust version"/>
   </a>
 </p>
 </div>
@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-Latest release: v2.14.0 — upgrades optional `spate-udp` to `0.3.2026122406` (byte-based congestion window, `single_conn_budget_ratio`, and dynamically auto-tuned buffer budgets) with full `EndpointConfig` pass-through. See the [v2.14.0 changelog](docs/update_logs/v2.14.0.md) and [version history](docs/version.md).
+v2.17.0 delivers zero-debt DDD/Onion architecture enforcement (`0/0`), Wave 1–6 hot-path throughput and per-connection memory optimizations, value-based config builders with zero-copy `InputBufVO::reply`, feature-gated minimal client dependencies, and upgrades of optional `kcp-ovo` to `=0.16.0` and `spate-udp` to `=0.5.2026122910` (standard QUIC v1 + TLS 1.3). See the [v2.17.0 changelog](docs/update_logs/v2.17.0.md) and [version history](docs/version.md).
 
 ---
 
@@ -59,7 +59,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.14.0"
+lynn_tcp = "=2.17.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -92,9 +92,14 @@ pub async fn ping_handler() -> HandlerResult {
 }
 
 pub async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
-    let addr = input_buf_vo.get_input_addr().unwrap();
-    println!("📨 Echo from: {}", addr);
-    HandlerResult::new_without_send()
+    println!(
+        "📨 Echo from {}: {} bytes",
+        input_buf_vo.get_input_addr().unwrap(),
+        input_buf_vo.payload_slice().len()
+    );
+    input_buf_vo
+        .reply(2, input_buf_vo.payload_bytes())
+        .expect("payload fits the protocol limit")
 }
 
 pub async fn broadcast_handler(clients_context: ClientsContext) -> HandlerResult {
@@ -116,18 +121,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let mut client = LynnClient::new_with_addr("127.0.0.1:9177")
-            .await
-            .start()
-            .await;
+        .await
+        .try_start()
+        .await?;
 
-    // Send a message
-    client.send_data(
-        HandlerResult::new_with_send_to_server(1, "hello".into())?
-    ).await?;
+    // Send a message (or clone a non-async sender handle via `client.sender()`)
+    client
+        .send_data(HandlerResult::new_with_send_to_server(2, "hello".into())?)
+        .await?;
 
     // Receive response
     if let Some(response) = client.get_receive_data().await {
-        println!("Received: {:?}", response.get_all_bytes());
+        println!("Received: {:?}", response.payload_slice());
     }
 
     Ok(())

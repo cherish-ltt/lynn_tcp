@@ -334,6 +334,7 @@ async fn verified_tls_uses_the_same_context_short_circuit_and_response_chain() {
     .await;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
