@@ -239,6 +239,7 @@ mod tests {
             crate::application::server::backpressure::test_backpressure(),
         );
         let send = user.send_response(&bytes::Bytes::from_static(b"response"));
+        let self_target = user.response_target();
         let response_tx = user.response_sender();
         clients.insert(addr, user);
         let session = ConnectionSession {
@@ -258,14 +259,12 @@ mod tests {
         let (read, mut peer) = tokio::io::duplex(64);
         tokio::spawn(read_connection(
             TransportReadHalf::boxed(read),
+            self_target,
             Arc::new(Semaphore::new(1)),
-            addr,
-            clients.clone(),
             9177,
             7719,
             Arc::new(LynnRouter::new()),
             Arc::new(Semaphore::new(1)),
-            time,
             Arc::new(StateRegistry::new()),
             session,
             1,

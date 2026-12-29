@@ -49,6 +49,7 @@ impl SystemParamState for InputBufVO {
 
 impl SystemParam for ClientsContext {
     type State = ClientsContext;
+    const NEEDS_CLIENTS: bool = true;
 }
 
 impl SystemParamState for ClientsContext {

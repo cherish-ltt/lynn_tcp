@@ -221,6 +221,7 @@ struct LocalMessageHistograms {
     low_watermark_counter: Cell<u64>,
     dirty_mask: Cell<u8>,
     pending_obs: Cell<u32>,
+    batch_depth: Cell<u32>,
 }
 
 #[cfg(feature = "server")]
@@ -234,6 +235,7 @@ thread_local! {
         low_watermark_counter: Cell::new(0),
         dirty_mask: Cell::new(0),
         pending_obs: Cell::new(0),
+        batch_depth: Cell::new(0),
     };
 }
 
@@ -257,6 +259,9 @@ pub(crate) struct BatchMetricsGuard {
 impl BatchMetricsGuard {
     #[inline(always)]
     pub(crate) fn new() -> Self {
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            h.batch_depth.set(h.batch_depth.get().saturating_add(1));
+        });
         Self {
             _not_send: PhantomData,
         }
@@ -267,7 +272,13 @@ impl BatchMetricsGuard {
 impl Drop for BatchMetricsGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        flush_local_message_histograms_throttled();
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            let next = h.batch_depth.get().saturating_sub(1);
+            h.batch_depth.set(next);
+            if next == 0 {
+                flush_local_message_histograms_throttled_inner(h);
+            }
+        });
     }
 }
 
@@ -289,6 +300,25 @@ pub(crate) fn observe_processing_duration_local(secs: f64) {
         h.dirty_mask
             .set(h.dirty_mask.get() | DIRTY_PROCESSING_DURATION);
         h.pending_obs.set(h.pending_obs.get().saturating_add(1));
+    });
+}
+
+/// Observes terminal handler processing duration into the thread-local histogram when
+/// executing inside an active [`BatchMetricsGuard`] (synchronous inline dispatch), and
+/// flushes immediately to the global histogram when called outside a batch (e.g. an
+/// async middleware/handler completing on a spawned task, cancel, or unwind).
+#[cfg(feature = "server")]
+#[inline(always)]
+pub(crate) fn observe_processing_duration_batched(secs: f64) {
+    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+        if h.batch_depth.get() > 0 {
+            h.processing_duration_seconds.observe(secs);
+            h.dirty_mask
+                .set(h.dirty_mask.get() | DIRTY_PROCESSING_DURATION);
+            h.pending_obs.set(h.pending_obs.get().saturating_add(1));
+        } else {
+            METRICS.messages.processing_duration_seconds.observe(secs);
+        }
     });
 }
 
@@ -338,19 +368,17 @@ fn flush_dirty(h: &LocalMessageHistograms, mask: u8) {
 
 #[cfg(feature = "server")]
 #[inline(always)]
-fn flush_local_message_histograms_throttled() {
-    LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
-        let mask = h.dirty_mask.get();
-        if mask == 0 {
-            return;
-        }
-        if h.pending_obs.get() < HIGH_CONCURRENCY_FLUSH_OBS
-            && METRICS.connections.active.get() > HIGH_CONCURRENCY_ACTIVE_THRESHOLD
-        {
-            return;
-        }
-        flush_dirty(h, mask);
-    });
+fn flush_local_message_histograms_throttled_inner(h: &LocalMessageHistograms) {
+    let mask = h.dirty_mask.get();
+    if mask == 0 {
+        return;
+    }
+    if h.pending_obs.get() < HIGH_CONCURRENCY_FLUSH_OBS
+        && METRICS.connections.active.get() > HIGH_CONCURRENCY_ACTIVE_THRESHOLD
+    {
+        return;
+    }
+    flush_dirty(h, mask);
 }
 
 #[cfg(feature = "server")]
@@ -461,6 +489,75 @@ mod tests {
         let _ = export_metrics();
         assert!(METRICS.messages.size_bytes.get_sample_count() > before);
         LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            assert_eq!(h.dirty_mask.get(), 0);
+            assert_eq!(h.pending_obs.get(), 0);
+        });
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn observe_processing_duration_batched_routes_local_inside_guard_and_global_outside() {
+        flush_local_message_histograms();
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            assert_eq!(h.batch_depth.get(), 0);
+            assert_eq!(h.dirty_mask.get(), 0);
+            assert_eq!(h.pending_obs.get(), 0);
+        });
+
+        // Outside any BatchMetricsGuard (e.g. deferred async task completion), observations
+        // must hit the global histogram immediately without leaving thread-local residue.
+        let before_outside = METRICS
+            .messages
+            .processing_duration_seconds
+            .get_sample_count();
+        observe_processing_duration_batched(0.001);
+        assert!(
+            METRICS
+                .messages
+                .processing_duration_seconds
+                .get_sample_count()
+                > before_outside
+        );
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            assert_eq!(h.dirty_mask.get(), 0);
+            assert_eq!(h.pending_obs.get(), 0);
+        });
+
+        // Inside a BatchMetricsGuard, observations accumulate in the thread-local histogram
+        // and flush when the outermost guard drops.
+        let before_inside = METRICS
+            .messages
+            .processing_duration_seconds
+            .get_sample_count();
+        {
+            let _outer = BatchMetricsGuard::new();
+            {
+                let _inner = BatchMetricsGuard::new();
+                observe_processing_duration_batched(0.002);
+                LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+                    assert_eq!(h.batch_depth.get(), 2);
+                    assert_ne!(h.dirty_mask.get() & DIRTY_PROCESSING_DURATION, 0);
+                    assert_eq!(h.pending_obs.get(), 1);
+                });
+            }
+            // Inner guard drop must not flush while outer guard is still active.
+            LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+                assert_eq!(h.batch_depth.get(), 1);
+                assert_eq!(h.pending_obs.get(), 1);
+            });
+        }
+        // Flush explicitly in case high-concurrency throttling deferred the drop flush
+        // under concurrent test execution.
+        flush_local_message_histograms();
+        assert!(
+            METRICS
+                .messages
+                .processing_duration_seconds
+                .get_sample_count()
+                > before_inside
+        );
+        LOCAL_MESSAGE_HISTOGRAMS.with(|h| {
+            assert_eq!(h.batch_depth.get(), 0);
             assert_eq!(h.dirty_mask.get(), 0);
             assert_eq!(h.pending_obs.get(), 0);
         });

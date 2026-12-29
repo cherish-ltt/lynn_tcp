@@ -1,6 +1,6 @@
 use crate::domain::handler::{
     handler_system::{HandlerContext, IHandler, IntoSystem, ParamContext},
-    middleware::{Middleware, MiddlewareChain, MiddlewareFuture, Next},
+    middleware::{HandlerFuture, Middleware, MiddlewareChain, MiddlewareFuture, Next},
     request_context::MiddlewareRequest,
 };
 use crate::domain::model::handler_result::HandlerResult;
@@ -19,7 +19,7 @@ const FAST_ROUTE_TABLE_LEN: usize = 256;
 /// Zero-allocation callback invoked when a terminal handler finishes (including panic unwind or cancel).
 pub(crate) type DurationObserver = fn(f64);
 
-struct ObserveDurationGuard {
+pub(crate) struct ObserveDurationGuard {
     started: Instant,
     observer: DurationObserver,
 }
@@ -45,12 +45,18 @@ pub(crate) struct Route {
     handler: Arc<dyn IHandler>,
     pub(crate) middleware: Option<Box<[Arc<dyn Middleware>]>>,
     duration_observer: Option<DurationObserver>,
+    needs_clients: bool,
 }
 
 impl Route {
     #[inline(always)]
     pub(crate) fn has_middleware(&self) -> bool {
         self.middleware.is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn needs_clients(&self) -> bool {
+        self.needs_clients
     }
 
     #[inline(always)]
@@ -61,22 +67,23 @@ impl Route {
         self.handler.handler(context)
     }
 
-    pub(crate) fn start_middleware(self: Arc<Self>, context: HandlerContext) -> MiddlewareFuture {
-        let first = self
-            .middleware
-            .as_ref()
-            .and_then(|entries| entries.first())
-            .cloned();
-        match first {
-            Some(middleware) => middleware.call(
-                MiddlewareRequest::new(context),
+    /// Starts the middleware chain by borrowing `&Arc<Route>` so the first layer is invoked
+    /// directly via slice borrow (`&*entries[0]`) without cloning `Arc<dyn Middleware>`,
+    /// performing only a single `Arc::clone(self)` to build `Next`.
+    pub(crate) fn start_middleware(
+        self: &Arc<Self>,
+        request: MiddlewareRequest,
+    ) -> MiddlewareFuture {
+        if let Some([first, ..]) = self.middleware.as_deref() {
+            return first.call(
+                request,
                 Next {
-                    route: self,
+                    route: Arc::clone(self),
                     index: 1,
                 },
-            ),
-            None => Box::pin(async move { Ok(self.run_handler(context).await) }),
+            );
         }
+        Box::pin(self.start_observed_handler(request.into_context()))
     }
 
     pub(crate) async fn run(
@@ -84,7 +91,7 @@ impl Route {
         context: HandlerContext,
     ) -> crate::Result<HandlerResult> {
         if self.middleware.is_none() {
-            return Ok(self.run_handler(context).await);
+            return self.start_observed_handler(context).await;
         }
         Next {
             route: self,
@@ -94,9 +101,11 @@ impl Route {
         .await
     }
 
-    pub(crate) async fn run_handler(&self, context: HandlerContext) -> HandlerResult {
-        let _guard = self.duration_observer.map(ObserveDurationGuard::start);
-        self.handler.handler(&context.as_param_context()).await
+    #[inline]
+    pub(crate) fn start_observed_handler(&self, context: HandlerContext) -> HandlerFuture {
+        let guard = self.duration_observer.map(ObserveDurationGuard::start);
+        let fut = self.handler.handler(&context.as_param_context());
+        HandlerFuture::new(guard, fut)
     }
 }
 
@@ -144,12 +153,15 @@ impl LynnRouter {
                 method_id
             );
         }
+        let system = handler.to_system();
+        let needs_clients = system.needs_clients();
         self.routes.insert(
             method_id,
             Arc::new(Route {
-                handler: Arc::new(handler.to_system()),
+                handler: Arc::new(system),
                 middleware: (!chain.entries.is_empty()).then(|| chain.entries.into_boxed_slice()),
                 duration_observer: self.duration_observer,
+                needs_clients,
             }),
         );
     }
@@ -165,6 +177,7 @@ impl LynnRouter {
                     handler: route.handler.clone(),
                     middleware: Some(entries.into_boxed_slice()),
                     duration_observer: route.duration_observer,
+                    needs_clients: route.needs_clients,
                 });
             }
         }
@@ -324,6 +337,92 @@ mod tests {
             assert!(Arc::ptr_eq(r2, slow_ref));
             assert_eq!(Arc::strong_count(r1), fast_count);
             assert_eq!(Arc::strong_count(r2), slow_count);
+        }
+    }
+
+    #[test]
+    fn route_needs_clients_reflects_handler_parameter_signature_and_survives_freeze() {
+        use crate::domain::handler::handler_system::ClientsContext;
+        use crate::domain::handler::request_context::RequestContext;
+        use crate::domain::model::input_buf_vo::InputBufVO;
+
+        async fn without_clients(_input: InputBufVO, _ctx: RequestContext) -> HandlerResult {
+            HandlerResult::new_without_send()
+        }
+        async fn with_clients(_input: InputBufVO, _clients: ClientsContext) -> HandlerResult {
+            HandlerResult::new_without_send()
+        }
+
+        let router = LynnRouter::new();
+        router.add_router(1, noop);
+        router.add_router(2, without_clients);
+        router.add_router(3, with_clients);
+        router.freeze(MiddlewareChain::new().with(|req, next| next.run(req)));
+
+        assert!(!router.get_frozen_ref(1).unwrap().needs_clients());
+        assert!(!router.get_frozen_ref(2).unwrap().needs_clients());
+        assert!(router.get_frozen_ref(3).unwrap().needs_clients());
+    }
+
+    #[tokio::test]
+    async fn middleware_dispatch_borrows_entries_without_cloning_middleware_arc() {
+        use crate::domain::handler::handler_system::ClientsContext;
+        use crate::domain::model::input_buf_vo::InputBufVO;
+        use crate::domain::model::session::SessionHandle;
+        use crate::domain::state::state_registry::StateRegistry;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hops = Arc::new(AtomicUsize::new(0));
+        let hops1 = Arc::clone(&hops);
+        let hops2 = Arc::clone(&hops);
+
+        let router = LynnRouter::new();
+        router.add_router_with_middleware(
+            1,
+            noop,
+            MiddlewareChain::new()
+                .with(move |req, next| {
+                    let hops1 = Arc::clone(&hops1);
+                    async move {
+                        hops1.fetch_add(1, Ordering::Relaxed);
+                        next.run(req).await
+                    }
+                })
+                .with(move |req, next| {
+                    let hops2 = Arc::clone(&hops2);
+                    async move {
+                        hops2.fetch_add(1, Ordering::Relaxed);
+                        next.run(req).await
+                    }
+                }),
+        );
+        router.freeze(MiddlewareChain::new());
+
+        let route = router.get_frozen_ref(1).unwrap();
+        let entries = route.middleware.as_deref().unwrap();
+        assert_eq!(entries.len(), 2);
+        let before_counts: Vec<usize> = entries.iter().map(Arc::strong_count).collect();
+
+        let addr = "127.0.0.1:9000".parse().unwrap();
+        let req = MiddlewareRequest::from_parts(
+            InputBufVO::new([1, 1, 0].as_slice().into(), addr),
+            ClientsContext::new_none(),
+            Arc::new(StateRegistry::new()),
+            1,
+            addr,
+            SessionHandle::closed_for_test(),
+        );
+        let fut = route.start_middleware(req);
+        // Even while the middleware future is live before completion, no Arc<dyn Middleware>
+        // entry should have been cloned.
+        for (entry, &before) in entries.iter().zip(&before_counts) {
+            assert_eq!(Arc::strong_count(entry), before);
+        }
+        let result = fut.await.unwrap();
+        assert!(!result.get_is_send());
+        assert_eq!(hops.load(Ordering::Relaxed), 2);
+        for (entry, &before) in entries.iter().zip(&before_counts) {
+            assert_eq!(Arc::strong_count(entry), before);
         }
     }
 }

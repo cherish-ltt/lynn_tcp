@@ -65,21 +65,84 @@ pub struct Next {
     pub(crate) index: usize,
 }
 
+/// Terminal handler future that preserves exact duration observation on completion,
+/// panic unwind, or cancellation without adding an extra outer async state machine.
+pub(crate) struct HandlerFuture {
+    _guard: Option<crate::domain::routing::router::ObserveDurationGuard>,
+    inner: Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>,
+}
+
+impl HandlerFuture {
+    #[inline(always)]
+    pub(crate) fn new(
+        guard: Option<crate::domain::routing::router::ObserveDurationGuard>,
+        inner: Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>,
+    ) -> Self {
+        Self {
+            _guard: guard,
+            inner,
+        }
+    }
+}
+
+impl Future for HandlerFuture {
+    type Output = Result<HandlerResult>;
+
+    #[inline(always)]
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.inner.as_mut().poll(cx).map(Ok)
+    }
+}
+
+/// Future returned by [`Next::run`], dispatching the next middleware layer or terminal
+/// handler synchronously on `run()` without an extra async state machine or `Arc<dyn Middleware>`
+/// refcount clone.
+struct NextFuture(NextFutureInner);
+
+enum NextFutureInner {
+    Middleware(MiddlewareFuture),
+    Handler(HandlerFuture),
+}
+
+impl Future for NextFuture {
+    type Output = Result<HandlerResult>;
+
+    #[inline(always)]
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match &mut self.get_mut().0 {
+            NextFutureInner::Middleware(fut) => fut.as_mut().poll(cx),
+            NextFutureInner::Handler(fut) => Pin::new(fut).poll(cx),
+        }
+    }
+}
+
 impl Next {
     /// Runs the remaining chain. The result has not been queued or sent yet.
-    pub async fn run(mut self, request: MiddlewareRequest) -> Result<HandlerResult> {
-        let middleware = self
-            .route
-            .middleware
-            .as_ref()
-            .and_then(|entries| entries.get(self.index))
-            .cloned();
-        match middleware {
-            Some(middleware) => {
-                self.index += 1;
-                middleware.call(request, self).await
-            },
-            None => Ok(self.route.run_handler(request.into_context()).await),
+    pub fn run(
+        self,
+        request: MiddlewareRequest,
+    ) -> impl Future<Output = Result<HandlerResult>> + Send + 'static {
+        if let Some(entries) = self.route.middleware.as_deref()
+            && let Some(middleware) = entries.get(self.index)
+        {
+            // Borrow `&*middleware` directly from `self.route` while cloning only the
+            // `Arc<Route>` handle for the next `Next`, avoiding `Arc<dyn Middleware>`
+            // refcount churn and an extra `async fn` state machine.
+            let next = Next {
+                route: Arc::clone(&self.route),
+                index: self.index + 1,
+            };
+            let fut = middleware.call(request, next);
+            return NextFuture(NextFutureInner::Middleware(fut));
         }
+        NextFuture(NextFutureInner::Handler(
+            self.route.start_observed_handler(request.into_context()),
+        ))
     }
 }
