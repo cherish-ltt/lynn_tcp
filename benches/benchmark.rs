@@ -38,12 +38,14 @@ use lynn_tcp::{
     bytes::Bytes,
     lynn_client::{LynnClient, LynnClientConfigBuilder},
     lynn_tcp_dependents::HandlerResult,
-    tokio::time::timeout,
 };
 
 #[path = "support/model1.rs"]
 mod model1;
+#[path = "support/model2.rs"]
+mod model2;
 use model1::{ClientResult, DRAIN, model1_client};
+use model2::{Model2ClientResult, Model2Schedule, model2_cell_succeeded, model2_client};
 
 const METHOD_ID: u16 = 1;
 /// Per-connection write channel capacity (bounds in-flight pipelined requests).
@@ -159,23 +161,40 @@ struct CellResult {
     payload: usize,
     requests: u64,
     responses: u64,
+    /// Valid replies received during `[deadline, deadline + DRAIN)` (model 2 only).
+    /// Recorded for total-delivery auditing; excluded from steady-state `responses`
+    /// and `throughput_rps`.
+    drained_responses: u64,
+    /// Warmup requests enqueued before `measure_start` (model 2 only).
+    warmup_requests: u64,
+    /// Warmup responses received before `measure_start` (model 2 only).
+    warmup_responses: u64,
     /// Round-trip latencies in nanoseconds (model 1 only).
     rtts_ns: Vec<u64>,
     client_results: Vec<ClientResult>,
+    model2_results: Vec<Model2ClientResult>,
     server_stop_succeeded: bool,
     connection_setup_ms: f64,
 }
 
 impl CellResult {
     fn succeeded(&self) -> bool {
-        self.server_stop_succeeded
-            && (self.model != 1
-                || (self.client_results.len() == self.clients
-                    && self.client_results.iter().all(|client| {
-                        client.exit == "window_complete"
-                            && client.requests > 0
-                            && client.requests == client.responses
-                    })))
+        if !self.server_stop_succeeded {
+            return false;
+        }
+        if self.model == 1 {
+            return self.client_results.len() == self.clients
+                && self.client_results.iter().all(|client| {
+                    client.exit == "window_complete"
+                        && client.requests > 0
+                        && client.requests == client.responses
+                });
+        }
+        model2_cell_succeeded(
+            self.clients,
+            &self.model2_results,
+            self.server_stop_succeeded,
+        )
     }
 
     fn throughput_rps(&self, duration: Duration) -> f64 {
@@ -320,8 +339,8 @@ async fn connect_client(addr: SocketAddr) -> LynnClient<'static> {
         let config = LynnClientConfigBuilder::new()
             .with_server_addr(addr)
             .expect("valid addr")
-            .with_server_single_channel_size(&CLIENT_CHANNEL_SIZE)
-            .with_reconnect_max_attempts(&CONNECT_ATTEMPTS);
+            .with_server_single_channel_size(CLIENT_CHANNEL_SIZE)
+            .with_reconnect_max_attempts(CONNECT_ATTEMPTS);
         #[cfg(feature = "kcp")]
         let config = if std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("kcp") {
             config.with_kcp(match std::env::var("LYNN_BENCH_KCP_MODE").as_deref() {
@@ -412,8 +431,12 @@ async fn run_model1_cell(addr: SocketAddr, clients: usize, args: &Args) -> CellR
         payload: args.payload,
         requests: 0,
         responses: 0,
+        drained_responses: 0,
+        warmup_requests: 0,
+        warmup_responses: 0,
         rtts_ns: Vec::new(),
         client_results: Vec::with_capacity(clients),
+        model2_results: Vec::new(),
         server_stop_succeeded: true,
         connection_setup_ms,
     };
@@ -441,83 +464,29 @@ async fn run_model1_cell(addr: SocketAddr, clients: usize, args: &Args) -> CellR
 
 // model 2: concurrent send/receive
 
-/// Sends requests as fast as the bounded write channel allows.
-async fn model2_sender(
-    tx: tokio::sync::mpsc::Sender<HandlerResult>,
-    request: HandlerResult,
-    measure_start: Instant,
-    deadline: Instant,
-) -> u64 {
-    let mut requests = 0u64;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        if tx.send(request.clone()).await.is_err() {
-            break;
-        }
-        if now >= measure_start {
-            requests += 1;
-        }
-    }
-    requests
-}
-
-/// Receives responses until the drain window closes, counting those received
-/// inside the measurement window.
-async fn model2_receiver(
-    mut client: LynnClient<'static>,
-    measure_start: Instant,
-    deadline: Instant,
-) -> u64 {
-    let mut responses = 0u64;
-    loop {
-        let now = Instant::now();
-        if now >= deadline + DRAIN {
-            break;
-        }
-        let wait = (deadline + DRAIN).saturating_duration_since(now);
-        match timeout(wait, client.get_receive_data()).await {
-            Ok(Some(_)) => {
-                if now >= measure_start && now < deadline + DRAIN {
-                    responses += 1;
-                }
-            },
-            _ => break,
-        }
-    }
-    responses
-}
-
 async fn run_model2_cell(addr: SocketAddr, clients: usize, args: &Args) -> CellResult {
     let connecting = Instant::now();
     let mut connected = connect_clients(addr, clients).await;
     let connection_setup_ms = connecting.elapsed().as_secs_f64() * 1000.0;
     let request = build_request(args.payload);
     let t0 = Instant::now();
-    let measure_start = t0 + args.warmup;
-    let deadline = t0 + args.warmup + args.duration;
+    let schedule = Model2Schedule {
+        measure_start: t0 + args.warmup,
+        deadline: t0 + args.warmup + args.duration,
+        drain: DRAIN,
+    };
 
-    let mut sender_handles = Vec::with_capacity(clients);
-    let mut receiver_handles = Vec::with_capacity(clients);
-    for mut client in connected.drain(..) {
-        let tx = client
-            .get_sender()
-            .await
-            .expect("connected client has a sender");
-        sender_handles.push(tokio::spawn(model2_sender(
-            tx,
-            request.clone(),
-            measure_start,
-            deadline,
-        )));
-        receiver_handles.push(tokio::spawn(model2_receiver(
-            client,
-            measure_start,
-            deadline,
-        )));
-    }
+    let handles: Vec<_> = connected
+        .drain(..)
+        .map(|client| {
+            tokio::spawn(model2_client(
+                client,
+                request.clone(),
+                args.payload,
+                schedule,
+            ))
+        })
+        .collect();
 
     let mut result = CellResult {
         model: 2,
@@ -525,16 +494,37 @@ async fn run_model2_cell(addr: SocketAddr, clients: usize, args: &Args) -> CellR
         payload: args.payload,
         requests: 0,
         responses: 0,
+        drained_responses: 0,
+        warmup_requests: 0,
+        warmup_responses: 0,
         rtts_ns: Vec::new(),
         client_results: Vec::new(),
+        model2_results: Vec::with_capacity(clients),
         server_stop_succeeded: true,
         connection_setup_ms,
     };
-    for handle in sender_handles {
-        result.requests += handle.await.expect("model2 sender panicked");
-    }
-    for handle in receiver_handles {
-        result.responses += handle.await.expect("model2 receiver panicked");
+    for handle in handles {
+        let client = match handle.await {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("model2 client task failed: {error}");
+                Model2ClientResult {
+                    requests: 0,
+                    responses: 0,
+                    warmup_requests: 0,
+                    warmup_responses: 0,
+                    drained_responses: 0,
+                    exit: "task_failed",
+                    failure_in_warmup: false,
+                }
+            },
+        };
+        result.requests += client.requests;
+        result.responses += client.responses;
+        result.drained_responses += client.drained_responses;
+        result.warmup_requests += client.warmup_requests;
+        result.warmup_responses += client.warmup_responses;
+        result.model2_results.push(client);
     }
     result
 }
@@ -583,7 +573,7 @@ fn write_json(path: &str, results: &[CellResult], args: &Args) -> std::io::Resul
     let mut out = String::with_capacity(1024 + results.len() * 256);
     let _ = writeln!(
         out,
-        "{{\n  \"meta\": {{\n    \"crate_version\": \"{}\",\n    \"os\": \"{}\",\n    \"arch\": \"{}\",\n    \"transport\": \"{transport}\",\n    \"kcp_mode\": \"{kcp_mode}\",\n    \"request_counter\": \"successful local enqueue counted by send start time; model-1 replies payload-checked\",\n    \"logical_cores\": {cores},\n    \"topology\": \"loopback, echo server in an independent process (bench_echo_server binary)\",\n    \"payload_bytes\": {},\n    \"warmup_secs\": {},\n    \"duration_secs\": {},\n    \"client_channel_size\": {CLIENT_CHANNEL_SIZE},\n    \"unix_timestamp\": {}\n  }},\n  \"results\": [",
+        "{{\n  \"meta\": {{\n    \"crate_version\": \"{}\",\n    \"os\": \"{}\",\n    \"arch\": \"{}\",\n    \"transport\": \"{transport}\",\n    \"kcp_mode\": \"{kcp_mode}\",\n    \"request_counter\": \"successful local enqueue counted by send start time; model-1 and model-2 replies payload-checked; model-2 steady-state responses counted strictly within [measure_start, deadline) by post-receive timestamp with drain replies tracked separately\",\n    \"logical_cores\": {cores},\n    \"topology\": \"loopback, echo server in an independent process (bench_echo_server binary)\",\n    \"payload_bytes\": {},\n    \"warmup_secs\": {},\n    \"duration_secs\": {},\n    \"client_channel_size\": {CLIENT_CHANNEL_SIZE},\n    \"unix_timestamp\": {}\n  }},\n  \"results\": [",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -596,17 +586,35 @@ fn write_json(path: &str, results: &[CellResult], args: &Args) -> std::io::Resul
             .unwrap_or(0),
     );
     for (index, r) in results.iter().enumerate() {
-        let client_outcomes = r
-            .client_results
-            .iter()
-            .map(|client| {
-                format!(
-                    "{{\"requests\":{},\"responses\":{},\"exit\":\"{}\",\"failure_in_warmup\":{}}}",
-                    client.requests, client.responses, client.exit, client.failure_in_warmup
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let client_outcomes = if r.model == 1 {
+            r.client_results
+                .iter()
+                .map(|client| {
+                    format!(
+                        "{{\"requests\":{},\"responses\":{},\"exit\":\"{}\",\"failure_in_warmup\":{}}}",
+                        client.requests, client.responses, client.exit, client.failure_in_warmup
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            r.model2_results
+                .iter()
+                .map(|client| {
+                    format!(
+                        "{{\"requests\":{},\"responses\":{},\"drained_responses\":{},\"warmup_requests\":{},\"warmup_responses\":{},\"exit\":\"{}\",\"failure_in_warmup\":{}}}",
+                        client.requests,
+                        client.responses,
+                        client.drained_responses,
+                        client.warmup_requests,
+                        client.warmup_responses,
+                        client.exit,
+                        client.failure_in_warmup
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         let (avg, p50, p95, p99) = r.latency_ms_report();
         let latency_json = match (avg, p50, p95, p99) {
             (Some(avg), Some(p50), Some(p95), Some(p99)) => {
@@ -621,12 +629,15 @@ fn write_json(path: &str, results: &[CellResult], args: &Args) -> std::io::Resul
         };
         let _ = writeln!(
             out,
-            "    {{\"model\": {}, \"clients\": {}, \"tls\": {tls}, \"connection_setup_ms\": {}, \"requests\": {}, \"responses\": {}, \"throughput_rps\": {:.1}, \"latency\": {}, \"success\": {}, \"server_stop_succeeded\": {}, \"client_outcomes\": [{}]}}{}",
+            "    {{\"model\": {}, \"clients\": {}, \"tls\": {tls}, \"connection_setup_ms\": {}, \"requests\": {}, \"responses\": {}, \"drained_responses\": {}, \"warmup_requests\": {}, \"warmup_responses\": {}, \"throughput_rps\": {:.1}, \"latency\": {}, \"success\": {}, \"server_stop_succeeded\": {}, \"client_outcomes\": [{}]}}{}",
             r.model,
             r.clients,
             r.connection_setup_ms,
             r.requests,
             r.responses,
+            r.drained_responses,
+            r.warmup_requests,
+            r.warmup_responses,
             r.throughput_rps(args.duration),
             latency_json,
             r.succeeded(),
@@ -713,13 +724,44 @@ async fn main() {
             // Dropping the handle kills the server child process, giving
             // every cell a pristine server.
             drop(server);
-            println!(
-                "{:.0} resp/s ({} responses in {}s, cell took {:.1}s)",
-                result.throughput_rps(args.duration),
-                result.responses,
-                args.duration.as_secs(),
-                started.elapsed().as_secs_f64()
-            );
+            if model == 2 {
+                let completed = result
+                    .model2_results
+                    .iter()
+                    .filter(|client| client.exit == "window_complete")
+                    .count();
+                let disconnected = result.clients.saturating_sub(completed);
+                if disconnected > 0 {
+                    println!(
+                        "{:.0} resp/s ({} responses + {} drained in {}s, {}/{} clients completed, {} disconnected, cell took {:.1}s)",
+                        result.throughput_rps(args.duration),
+                        result.responses,
+                        result.drained_responses,
+                        args.duration.as_secs(),
+                        completed,
+                        result.clients,
+                        disconnected,
+                        started.elapsed().as_secs_f64()
+                    );
+                } else {
+                    println!(
+                        "{:.0} resp/s ({} responses + {} drained in {}s, cell took {:.1}s)",
+                        result.throughput_rps(args.duration),
+                        result.responses,
+                        result.drained_responses,
+                        args.duration.as_secs(),
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+            } else {
+                println!(
+                    "{:.0} resp/s ({} responses in {}s, cell took {:.1}s)",
+                    result.throughput_rps(args.duration),
+                    result.responses,
+                    args.duration.as_secs(),
+                    started.elapsed().as_secs_f64()
+                );
+            }
             results.push(result);
             if let Some(path) = &args.json
                 && let Err(error) = write_json(path, &results, &args)

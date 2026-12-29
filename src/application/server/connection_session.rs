@@ -1,13 +1,16 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use tokio::{
-    sync::{Semaphore, mpsc::Sender, watch},
+    sync::{Semaphore, mpsc::Sender},
     task::JoinHandle,
 };
 
 use crate::{
-    application::server::server_tasks::ServerTasks,
-    domain::model::lynn_user::{ClientsStructType, LastActive, LynnUserSignal},
+    application::server::{
+        backpressure::ConnectionQuota,
+        lynn_user::{ClientsStructType, LynnUserSignal},
+        server_tasks::ServerTasks,
+    },
     infrastructure::connection::connection_limiter::ConnectionPermits,
 };
 
@@ -18,11 +21,10 @@ mod lifetime_tests;
 pub(crate) struct ConnectionSession {
     pub(crate) handle: crate::domain::model::session::SessionHandle,
     pub(crate) writer: JoinHandle<std::io::Result<()>>,
-    pub(crate) closed: watch::Receiver<bool>,
-    pub(crate) clients: ClientsStructType,
     pub(crate) addr: SocketAddr,
-    pub(crate) last_communicate_time: LastActive,
+    pub(crate) conn: Arc<ConnectionQuota>,
     pub(crate) permit: ConnectionPermits,
+    pub(crate) clients: ClientsStructType,
     pub(crate) tasks: ServerTasks,
 }
 
@@ -43,14 +45,10 @@ impl ConnectionSession {
         let sender = self
             .clients
             .get(&self.addr)
-            .filter(|user| {
-                Arc::ptr_eq(
-                    &user.get_last_communicate_time(),
-                    &self.last_communicate_time,
-                )
-            })
+            .filter(|user| Arc::ptr_eq(&user.connection_quota(), &self.conn))
             .map(|user| user.response_sender());
         let tasks = &self.tasks;
+        let conn = &self.conn;
         tokio::select! {
             _ = async {
                 if let Some(sender) = sender {
@@ -62,7 +60,7 @@ impl ConnectionSession {
                     tasks.record_failure();
                 }
             } => {},
-            _ = self.closed.changed() => tasks.record_failure(),
+            _ = conn.wait_closed() => tasks.record_failure(),
         }
     }
 }
@@ -96,10 +94,7 @@ impl Drop for ConnectionSession {
     fn drop(&mut self) {
         self.writer.abort();
         self.clients.remove_if(&self.addr, |_, user| {
-            Arc::ptr_eq(
-                &user.get_last_communicate_time(),
-                &self.last_communicate_time,
-            )
+            Arc::ptr_eq(&user.connection_quota(), &self.conn)
         });
     }
 }
@@ -108,14 +103,13 @@ impl Drop for ConnectionSession {
 mod tests {
     use super::*;
     use crate::{
-        application::server::server_common::read_connection,
-        domain::{
-            model::lynn_user::{LynnUser, new_last_active},
-            routing::router::LynnRouter,
-            state::state_registry::StateRegistry,
+        application::server::{
+            lynn_user::{LynnUser, ResponseFrame},
+            server_common::read_connection,
         },
+        domain::{routing::router::LynnRouter, state::state_registry::StateRegistry},
         infrastructure::connection::connection_limiter::ConnectionLimiter,
-        infrastructure::tcp::stream::BoxedWriteHalf,
+        infrastructure::tcp::stream::{TransportReadHalf, TransportWriteHalf},
     };
     use bytes::BytesMut;
     use dashmap::DashMap;
@@ -139,11 +133,9 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(
-                    crate::domain::model::lynn_user::ResponseFrame::unaccounted(
-                        bytes::Bytes::from_static(b"queued"),
-                    )
-                ))
+                .try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                    bytes::Bytes::from_static(b"queued"),
+                )))
                 .is_ok()
         );
         let mut shutdown = std::pin::pin!(queue_shutdown(sender.clone(), &tasks));
@@ -158,11 +150,9 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(
             sender
-                .try_send(LynnUserSignal::SendResponse(
-                    crate::domain::model::lynn_user::ResponseFrame::unaccounted(
-                        bytes::Bytes::from_static(b"accepted"),
-                    )
-                ))
+                .try_send(LynnUserSignal::SendResponse(ResponseFrame::unaccounted(
+                    bytes::Bytes::from_static(b"accepted"),
+                )))
                 .is_ok()
         );
         request.complete();
@@ -216,41 +206,39 @@ mod tests {
 
     #[tokio::test]
     async fn write_error_cleans_up_reader_online_entry_and_quota() {
-        assert_writer_cleanup(Box::new(BrokenWriter), 0).await;
+        assert_writer_cleanup(TransportWriteHalf::boxed(BrokenWriter), 0).await;
     }
 
     #[tokio::test]
     async fn write_timeout_cleans_up_reader_online_entry_and_quota() {
         let (writer, _blocked_peer) = tokio::io::duplex(1);
-        assert_writer_cleanup(Box::new(writer), 1).await;
+        assert_writer_cleanup(TransportWriteHalf::boxed(writer), 1).await;
     }
 
-    async fn assert_writer_cleanup(write_half: BoxedWriteHalf, write_timeout_secs: u64) {
+    async fn assert_writer_cleanup(write_half: TransportWriteHalf, write_timeout_secs: u64) {
         let (_owner, tasks) = ServerTasks::new();
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
-        let time = new_last_active();
         let limiter = Arc::new(ConnectionLimiter::new(0, 1));
         let permit = limiter.acquire(addr.ip()).await;
         let global = Arc::new(AtomicUsize::new(1));
-        let (user, writer, closed) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             write_half,
-            time.clone(),
             write_timeout_secs,
             64,
             tasks.clone(),
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         let send = user.send_response(&bytes::Bytes::from_static(b"response"));
-        let response_tx = user.response_sender();
+        let self_target = user.response_target();
+        let conn = user.connection_quota();
         clients.insert(addr, user);
         let session = ConnectionSession {
             handle: crate::domain::model::session::SessionHandle::closed_for_test(),
             writer,
-            closed,
             clients: clients.clone(),
             addr,
-            last_communicate_time: time.clone(),
+            conn,
             permit: ConnectionPermits {
                 per_ip: permit,
                 global: Some(global.clone()),
@@ -259,22 +247,27 @@ mod tests {
             tasks,
         };
         let (read, mut peer) = tokio::io::duplex(64);
+        let ctx = Arc::new(
+            crate::application::server::server_common::ServerConnectionContext {
+                clients: clients.clone(),
+                lynn_router: Arc::new(LynnRouter::new()),
+                states: Arc::new(StateRegistry::new()),
+                task_slots: Arc::new(Semaphore::new(1)),
+                tasks: session.tasks.clone(),
+                backpressure: crate::application::server::backpressure::test_backpressure(),
+                process_limit: 1,
+                read_timeout_secs: 0,
+                max_receive_bytes_size: 16384,
+                message_header_mark: 9177,
+                message_tail_mark: 7719,
+            },
+        );
         tokio::spawn(read_connection(
-            Box::new(read),
+            TransportReadHalf::boxed(read),
+            self_target,
             Arc::new(Semaphore::new(1)),
-            addr,
-            clients.clone(),
-            9177,
-            7719,
-            Arc::new(LynnRouter::new()),
-            Arc::new(Semaphore::new(1)),
-            time,
-            Arc::new(StateRegistry::new()),
+            ctx,
             session,
-            1,
-            0,
-            16384,
-            crate::application::server::backpressure::test_backpressure(),
         ));
         send.await;
         timeout(Duration::from_secs(2), async {
@@ -295,23 +288,21 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
         let limiter = Arc::new(ConnectionLimiter::new(0, 2));
-        let old_time = new_last_active();
-        let (old_user, writer, closed) = LynnUser::new(
-            Box::new(tokio::io::sink()),
-            old_time.clone(),
+        let (old_user, writer) = LynnUser::new(
+            TransportWriteHalf::boxed(tokio::io::sink()),
             0,
             64,
             tasks.clone(),
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
+        let old_conn = old_user.connection_quota();
         clients.insert(addr, old_user);
         let session = ConnectionSession {
             handle: crate::domain::model::session::SessionHandle::closed_for_test(),
             writer,
-            closed,
             clients: clients.clone(),
             addr,
-            last_communicate_time: old_time,
+            conn: old_conn,
             permit: ConnectionPermits {
                 per_ip: limiter.acquire(addr.ip()).await,
                 global: None,
@@ -320,13 +311,12 @@ mod tests {
             tasks: tasks.clone(),
         };
         let new_permit = limiter.acquire(addr.ip()).await;
-        let (new_user, new_writer, _) = LynnUser::new(
-            Box::new(tokio::io::sink()),
-            new_last_active(),
+        let (new_user, new_writer) = LynnUser::new(
+            TransportWriteHalf::boxed(tokio::io::sink()),
             0,
             64,
             tasks,
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         clients.insert(addr, new_user);
         drop(session);
@@ -345,13 +335,12 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
         let (transport, _peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(
-            Box::new(transport),
-            new_last_active(),
+        let (user, writer) = LynnUser::new(
+            TransportWriteHalf::boxed(transport),
             0,
             64,
             tasks,
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         let response = bytes::Bytes::from_static(b"pending");
         user.send_response(&response).await;

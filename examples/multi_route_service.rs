@@ -31,14 +31,13 @@ use tracing_subscriber::fmt;
 
 /// Login handler — processes login requests.
 ///
-/// This handler demonstrates how to parse a payload and return a structured response.
+/// This handler demonstrates borrowing the payload slice and replying via `InputBufVO::reply()`.
 pub async fn login_handler(input_buf_vo: InputBufVO) -> HandlerResult {
     let client_addr = input_buf_vo
         .get_input_addr()
         .expect("expected client address");
 
-    let payload = input_buf_vo.get_all_bytes();
-    let payload_str = String::from_utf8_lossy(&payload);
+    let payload_str = String::from_utf8_lossy(input_buf_vo.payload_slice());
 
     println!(
         "🔐 [login_handler] Login request from [{}]: {:?}",
@@ -55,9 +54,10 @@ pub async fn login_handler(input_buf_vo: InputBufVO) -> HandlerResult {
     let response = format!("login success: welcome {}", username);
     println!("🔐 [login_handler] Responding: {}", response);
 
-    match HandlerResult::new_with_send(1, response.into(), vec![client_addr]) {
+    match input_buf_vo.reply(1, response.into()) {
         Ok(result) => result,
-        Err(error) => HandlerResult::new_with_send(1, error.to_string().into(), vec![client_addr])
+        Err(error) => input_buf_vo
+            .reply(1, error.to_string().into())
             .expect("short protocol error response"),
     }
 }
@@ -70,8 +70,7 @@ pub async fn user_info_handler(input_buf_vo: InputBufVO) -> HandlerResult {
         .get_input_addr()
         .expect("expected client address");
 
-    let payload = input_buf_vo.get_all_bytes();
-    let payload_str = String::from_utf8_lossy(&payload);
+    let payload_str = String::from_utf8_lossy(input_buf_vo.payload_slice());
 
     println!(
         "👤 [user_info_handler] User info request from [{}]: {:?}",
@@ -85,9 +84,10 @@ pub async fn user_info_handler(input_buf_vo: InputBufVO) -> HandlerResult {
     );
     println!("👤 [user_info_handler] Responding: {}", response);
 
-    match HandlerResult::new_with_send(2, response.into(), vec![client_addr]) {
+    match input_buf_vo.reply(2, response.into()) {
         Ok(result) => result,
-        Err(error) => HandlerResult::new_with_send(2, error.to_string().into(), vec![client_addr])
+        Err(error) => input_buf_vo
+            .reply(2, error.to_string().into())
             .expect("short protocol error response"),
     }
 }
@@ -98,18 +98,18 @@ pub async fn logout_handler(input_buf_vo: InputBufVO) -> HandlerResult {
         .get_input_addr()
         .expect("expected client address");
 
-    let payload = input_buf_vo.get_all_bytes();
-    let payload_str = String::from_utf8_lossy(&payload);
+    let payload_str = String::from_utf8_lossy(input_buf_vo.payload_slice());
 
     println!(
         "🚪 [logout_handler] Logout request from [{}]: {:?}",
         client_addr, payload_str
     );
 
-    let response = "logout success".to_string();
+    let response = "logout success";
     println!("🚪 [logout_handler] Responding: {}", response);
 
-    HandlerResult::new_with_send(3, response.into(), vec![client_addr])
+    input_buf_vo
+        .reply(3, response.into())
         .expect("payload fits the protocol limit")
 }
 
@@ -121,26 +121,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🚀 Starting multi-route service example...");
     println!();
 
-    // Step 1: Start the server in a background task
-    let _server_handle = tokio::spawn(async {
-        LynnServer::new()
-            .await
-            .add_router(1, login_handler)
-            .add_router(2, user_info_handler)
-            .add_router(3, logout_handler)
-            .start()
-            .await
-            .expect("server failed");
-    });
-
-    // Give the server time to start listening
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Step 2: Create and start the client
-    let mut client = LynnClient::new_with_addr("127.0.0.1:9177")
+    // Step 1: Start the server on an ephemeral port using startup_handle()
+    let config = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")?
+        .try_build()?;
+    let server = LynnServer::new_with_config(config)
         .await
-        .start()
-        .await;
+        .add_router(1, login_handler)
+        .add_router(2, user_info_handler)
+        .add_router(3, logout_handler);
+    let ready = server.startup_handle();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.start().await;
+    });
+    let bound_addr = ready.wait().await?;
+
+    // Step 2: Create and start the client with explicit error handling
+    let mut client = LynnClient::new_with_addr(bound_addr)
+        .await
+        .try_start()
+        .await?;
 
     // Test 1: Send login request (route 1)
     println!("--- Test 1: Login (route 1) ---");
@@ -152,8 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     if let Some(response) = client.get_receive_data().await {
-        let payload = response.get_all_bytes();
-        let payload_str = String::from_utf8_lossy(&payload);
+        let payload_str = String::from_utf8_lossy(response.payload_slice());
         println!("✅ Received response: {:?}", payload_str);
     } else {
         println!("❌ No response for login request");
@@ -170,8 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     if let Some(response) = client.get_receive_data().await {
-        let payload = response.get_all_bytes();
-        let payload_str = String::from_utf8_lossy(&payload);
+        let payload_str = String::from_utf8_lossy(response.payload_slice());
         println!("✅ Received response: {:?}", payload_str);
     } else {
         println!("❌ No response for user info request");
@@ -194,8 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Use timeout to detect that no response will come for unknown routes
     match tokio::time::timeout(Duration::from_secs(2), client.get_receive_data()).await {
         Ok(Some(response)) => {
-            let payload = response.get_all_bytes();
-            let payload_str = String::from_utf8_lossy(&payload);
+            let payload_str = String::from_utf8_lossy(response.payload_slice());
             // Unexpected — unknown routes might get a response in some implementations
             println!("⚠️  Unexpectedly received response: {:?}", payload_str);
         },
@@ -211,8 +208,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
 
-    // Give a moment for logs to flush, then exit
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Clean up and exit
+    drop(client);
+    server_handle.abort();
+    let _ = server_handle.await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     println!("🏁 Multi-route service example completed successfully!");
 
     Ok(())

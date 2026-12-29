@@ -1,13 +1,16 @@
 mod config;
+#[cfg(any(feature = "client", feature = "server"))]
 mod driver;
 #[cfg(feature = "server")]
 pub(crate) mod listener;
+#[cfg(any(feature = "client", feature = "server"))]
 pub(crate) mod stream;
 
 pub use config::KcpConfig;
 
 pub(crate) const KCP_HEADER_OVERHEAD: usize = 24;
 
+#[cfg(any(feature = "client", feature = "server"))]
 pub(crate) fn validate_datagram(
     mut data: &[u8],
     mtu: usize,
@@ -39,12 +42,13 @@ pub(crate) fn validate_datagram(
     Some((first, first_payload, single_segment))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "client", feature = "server")))]
 const HELLO: &[u8] = b"\0lynn-kcp/1";
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "client", feature = "server")))]
 mod tests;
 
+#[cfg(any(feature = "client", feature = "server"))]
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Plain,
@@ -52,6 +56,7 @@ pub(crate) enum Mode {
     Tls,
 }
 
+#[cfg(any(feature = "client", feature = "server"))]
 impl Mode {
     fn hello(self) -> &'static [u8] {
         match self {
@@ -62,8 +67,8 @@ impl Mode {
     }
 }
 
-#[cfg(all(test, feature = "kcp-tls"))]
+#[cfg(all(test, feature = "kcp-tls", any(feature = "client", feature = "server")))]
 mod tls_tests;
 
-#[cfg(feature = "kcp-tls")]
+#[cfg(all(feature = "kcp-tls", any(feature = "client", feature = "server")))]
 pub(crate) const TLS_READY: &[u8] = b"\0lynn-kcp-tls/ready";

@@ -1,3 +1,5 @@
+use std::borrow::Borrow;
+use std::marker::PhantomData;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use crate::const_config::{
@@ -11,41 +13,87 @@ use crate::{LynnError, Result};
 #[cfg(feature = "client")]
 pub struct LynnClientConfig<'a> {
     pub(crate) server_addr: SocketAddr,
-    pub(crate) client_single_channel_size: &'a usize,
-    pub(crate) client_check_heart_interval: &'a u64,
-    pub(crate) message_header_mark: &'a u16,
-    pub(crate) message_tail_mark: &'a u16,
-    pub(crate) reconnect_max_attempts: &'a usize,
-    pub(crate) reconnect_interval_secs: &'a u64,
-    pub(crate) connect_timeout_secs: &'a u64,
-    pub(crate) max_receive_bytes_size: &'a usize,
+    pub(crate) client_single_channel_size: usize,
+    pub(crate) client_check_heart_interval: u64,
+    pub(crate) message_header_mark: u16,
+    pub(crate) message_tail_mark: u16,
+    pub(crate) reconnect_max_attempts: usize,
+    pub(crate) reconnect_interval_secs: u64,
+    pub(crate) connect_timeout_secs: u64,
+    pub(crate) max_receive_bytes_size: usize,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<crate::infrastructure::tls::tls_config::TlsClientConfig>,
     #[cfg(feature = "kcp")]
     pub(crate) kcp: Option<crate::infrastructure::kcp::KcpConfig>,
     #[cfg(feature = "spate")]
     pub(crate) spate: Option<crate::infrastructure::spate::SpateConfig>,
+    _marker: PhantomData<&'a ()>,
 }
 
 impl<'a> LynnClientConfig<'a> {
     pub(crate) fn default() -> Self {
         Self {
             server_addr: *DEFAULT_ADDR,
-            client_single_channel_size: &DEFAULT_SYSTEM_CHANNEL_SIZE,
-            client_check_heart_interval: &DEFAULT_CHECK_HEART_INTERVAL,
-            message_header_mark: &DEFAULT_MESSAGE_HEADER_MARK,
-            message_tail_mark: &DEFAULT_MESSAGE_TAIL_MARK,
-            reconnect_max_attempts: &DEFAULT_RECONNECT_MAX_ATTEMPTS,
-            reconnect_interval_secs: &DEFAULT_RECONNECT_INTERVAL_SECS,
-            connect_timeout_secs: &DEFAULT_CONNECT_TIMEOUT_SECS,
-            max_receive_bytes_size: &DEFAULT_MAX_RECEIVE_BYTES_SIZE,
+            client_single_channel_size: DEFAULT_SYSTEM_CHANNEL_SIZE,
+            client_check_heart_interval: DEFAULT_CHECK_HEART_INTERVAL,
+            message_header_mark: DEFAULT_MESSAGE_HEADER_MARK,
+            message_tail_mark: DEFAULT_MESSAGE_TAIL_MARK,
+            reconnect_max_attempts: DEFAULT_RECONNECT_MAX_ATTEMPTS,
+            reconnect_interval_secs: DEFAULT_RECONNECT_INTERVAL_SECS,
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            max_receive_bytes_size: DEFAULT_MAX_RECEIVE_BYTES_SIZE,
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "kcp")]
             kcp: None,
             #[cfg(feature = "spate")]
             spate: None,
+            _marker: PhantomData,
         }
+    }
+
+    /// Validates static client configuration invariants before startup.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.client_single_channel_size == 0 {
+            return Err(LynnError::config(
+                "client channel size must be greater than zero",
+            ));
+        }
+        if self.max_receive_bytes_size == 0 {
+            return Err(LynnError::config(
+                "client max_receive_bytes_size must be greater than zero",
+            ));
+        }
+        if self.client_check_heart_interval == 0 {
+            return Err(LynnError::config(
+                "client check heart interval must be greater than zero (got 0; expected >= 1 second)",
+            ));
+        }
+        #[cfg(feature = "spate")]
+        if let Some(spate) = &self.spate {
+            spate.validate()?;
+            #[cfg(feature = "kcp")]
+            if self.kcp.is_some() {
+                return Err(LynnError::config("Spate cannot be combined with KCP"));
+            }
+            #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
+            if self.tls.is_some() {
+                return Err(LynnError::config("Spate cannot be combined with TLS"));
+            }
+            #[cfg(feature = "spate-tls")]
+            if self.tls.is_some() {
+                spate.validate_tls()?;
+            }
+        }
+        #[cfg(feature = "kcp")]
+        if let Some(kcp) = &self.kcp {
+            kcp.validate()?;
+            #[cfg(all(feature = "tls", not(feature = "kcp-tls")))]
+            if self.tls.is_some() {
+                return Err(LynnError::config("TLS over KCP is not supported"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -63,11 +111,12 @@ pub struct LynnClientConfigBuilder<'a> {
 }
 
 macro_rules! client_setters {
-    ($($fn_name:ident($field:ident: &'a $ty:ty)),* $(,)?) => {
+    ($($(#[$meta:meta])* $fn_name:ident($field:ident: $ty:ty)),* $(,)?) => {
         impl<'a> LynnClientConfigBuilder<'a> {
             $(
-                pub fn $fn_name(mut self, val: &'a $ty) -> Self {
-                    self.lynn_config.$field = val;
+                $(#[$meta])*
+                pub fn $fn_name(mut self, val: impl Borrow<$ty>) -> Self {
+                    self.lynn_config.$field = *val.borrow();
                     self
                 }
             )*
@@ -76,14 +125,15 @@ macro_rules! client_setters {
 }
 
 client_setters!(
-    with_server_single_channel_size(client_single_channel_size: &'a usize),
-    with_server_check_heart_interval(client_check_heart_interval: &'a u64),
-    with_message_header_mark(message_header_mark: &'a u16),
-    with_message_tail_mark(message_tail_mark: &'a u16),
-    with_reconnect_max_attempts(reconnect_max_attempts: &'a usize),
-    with_reconnect_interval_secs(reconnect_interval_secs: &'a u64),
-    with_connect_timeout_secs(connect_timeout_secs: &'a u64),
-    with_max_receive_bytes_size(max_receive_bytes_size: &'a usize),
+    with_server_single_channel_size(client_single_channel_size: usize),
+    /// Sets the idle heartbeat interval in seconds; zero is rejected by `try_build()` / `try_start()`.
+    with_server_check_heart_interval(client_check_heart_interval: u64),
+    with_message_header_mark(message_header_mark: u16),
+    with_message_tail_mark(message_tail_mark: u16),
+    with_reconnect_max_attempts(reconnect_max_attempts: usize),
+    with_reconnect_interval_secs(reconnect_interval_secs: u64),
+    with_connect_timeout_secs(connect_timeout_secs: u64),
+    with_max_receive_bytes_size(max_receive_bytes_size: usize),
 );
 
 impl<'a> LynnClientConfigBuilder<'a> {
@@ -127,8 +177,15 @@ impl<'a> LynnClientConfigBuilder<'a> {
         self
     }
 
+    /// Builds the configuration without running eager validation (`start()`/`try_start()` still validates).
     pub fn build(self) -> LynnClientConfig<'a> {
         self.lynn_config
+    }
+
+    /// Validates static configuration invariants and returns the built configuration.
+    pub fn try_build(self) -> Result<LynnClientConfig<'a>> {
+        self.lynn_config.validate()?;
+        Ok(self.lynn_config)
     }
 }
 
@@ -161,22 +218,61 @@ mod tests {
             .build();
 
         assert_eq!(cfg.server_addr.to_string(), "127.0.0.1:9999");
-        assert_eq!(cfg.client_single_channel_size, &CHANNEL);
-        assert_eq!(cfg.client_check_heart_interval, &HEART);
-        assert_eq!(cfg.message_header_mark, &HEADER);
-        assert_eq!(cfg.message_tail_mark, &TAIL);
-        assert_eq!(cfg.reconnect_max_attempts, &ATTEMPTS);
-        assert_eq!(cfg.reconnect_interval_secs, &INTERVAL);
-        assert_eq!(cfg.connect_timeout_secs, &CONNECT_TIMEOUT);
-        assert_eq!(cfg.max_receive_bytes_size, &MAX_RECEIVE);
+        assert_eq!(cfg.client_single_channel_size, CHANNEL);
+        assert_eq!(cfg.client_check_heart_interval, HEART);
+        assert_eq!(cfg.message_header_mark, HEADER);
+        assert_eq!(cfg.message_tail_mark, TAIL);
+        assert_eq!(cfg.reconnect_max_attempts, ATTEMPTS);
+        assert_eq!(cfg.reconnect_interval_secs, INTERVAL);
+        assert_eq!(cfg.connect_timeout_secs, CONNECT_TIMEOUT);
+        assert_eq!(cfg.max_receive_bytes_size, MAX_RECEIVE);
+    }
+
+    #[test]
+    fn builder_accepts_owned_values_without_lifetimes() {
+        let cfg: LynnClientConfig<'static> = LynnClientConfigBuilder::new()
+            .with_server_addr("127.0.0.1:9999")
+            .expect("valid addr")
+            .with_server_single_channel_size(64)
+            .with_server_check_heart_interval(2)
+            .with_reconnect_max_attempts(1)
+            .with_connect_timeout_secs(5)
+            .try_build()
+            .expect("valid config");
+        assert_eq!(cfg.client_single_channel_size, 64);
+        assert_eq!(cfg.client_check_heart_interval, 2);
+        assert_eq!(cfg.reconnect_max_attempts, 1);
+        assert_eq!(cfg.connect_timeout_secs, 5);
+    }
+
+    #[test]
+    fn try_build_rejects_zero_heartbeat_channel_and_receive_size() {
+        assert!(matches!(
+            LynnClientConfigBuilder::new()
+                .with_server_check_heart_interval(0)
+                .try_build(),
+            Err(LynnError::Config(msg)) if msg.contains("heart interval")
+        ));
+        assert!(matches!(
+            LynnClientConfigBuilder::new()
+                .with_server_single_channel_size(0)
+                .try_build(),
+            Err(LynnError::Config(_))
+        ));
+        assert!(matches!(
+            LynnClientConfigBuilder::new()
+                .with_max_receive_bytes_size(0)
+                .try_build(),
+            Err(LynnError::Config(_))
+        ));
     }
 
     #[test]
     fn defaults_enable_three_reconnect_attempts() {
         let cfg = LynnClientConfig::default();
-        assert_eq!(*cfg.reconnect_max_attempts, 3);
-        assert_eq!(*cfg.reconnect_interval_secs, 1);
-        assert_eq!(*cfg.connect_timeout_secs, 3);
+        assert_eq!(cfg.reconnect_max_attempts, 3);
+        assert_eq!(cfg.reconnect_interval_secs, 1);
+        assert_eq!(cfg.connect_timeout_secs, 3);
     }
 
     #[test]

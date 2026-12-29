@@ -18,21 +18,19 @@ use tokio::{
 
 use crate::{
     application::server::{
+        lynn_user::new_last_active,
         server_common::{add_client, read_connection},
         server_tasks::ServerTasks,
     },
-    domain::{
-        model::lynn_user::new_last_active, routing::router::LynnRouter,
-        state::state_registry::StateRegistry,
-    },
+    domain::{routing::router::LynnRouter, state::state_registry::StateRegistry},
     infrastructure::{
         connection::connection_limiter::ConnectionPermits,
-        tcp::stream::{BoxedReadHalf, LynnStream},
+        tcp::stream::{LynnStream, TransportReadHalf},
     },
 };
 
 struct GatedReadDrop {
-    inner: BoxedReadHalf,
+    inner: TransportReadHalf,
     entered: Option<oneshot::Sender<()>>,
     release: mpsc::Receiver<()>,
 }
@@ -184,12 +182,10 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         _ => None,
     };
     let clients = Arc::new(DashMap::new());
-    let identity = new_last_active();
-    let (read, self_tx, session) = add_client(
+    let (read, self_target, session) = add_client(
         clients.clone(),
         stream,
         addr,
-        identity.clone(),
         ConnectionPermits {
             global: None,
             per_ip: None,
@@ -199,7 +195,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         64,
         tasks.clone(),
         (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     )
     .await
     .unwrap();
@@ -207,26 +203,31 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
     let (entered, destroying) = oneshot::channel();
     let (release, gate) = mpsc::channel();
     tasks.begin_draining();
+    let ctx = Arc::new(
+        crate::application::server::server_common::ServerConnectionContext {
+            clients,
+            lynn_router: Arc::new(LynnRouter::new()),
+            states: Arc::new(StateRegistry::new()),
+            task_slots: Arc::new(Semaphore::new(1)),
+            tasks: tasks.clone(),
+            backpressure: crate::application::server::backpressure::test_backpressure(),
+            process_limit: 1,
+            read_timeout_secs: 0,
+            max_receive_bytes_size: 16384,
+            message_header_mark: 9177,
+            message_tail_mark: 7719,
+        },
+    );
     let reader = tasks.spawn(read_connection(
-        Box::new(GatedReadDrop {
+        TransportReadHalf::boxed(GatedReadDrop {
             inner: read,
             entered: Some(entered),
             release: gate,
         }),
+        self_target,
         Arc::new(Semaphore::new(1)),
-        addr,
-        clients,
-        9177,
-        7719,
-        Arc::new(LynnRouter::new()),
-        Arc::new(Semaphore::new(1)),
-        identity,
-        Arc::new(StateRegistry::new()),
+        ctx,
         session,
-        1,
-        0,
-        16384,
-        crate::application::server::backpressure::test_backpressure(),
     ));
     timeout(Duration::from_secs(3), destroying)
         .await

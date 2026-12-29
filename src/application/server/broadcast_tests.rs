@@ -4,11 +4,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt;
 
-use super::{broadcast::*, server_tasks::ServerTasks};
-use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
-    domain::model::lynn_user::{LynnUser, new_last_active},
-};
+use super::{broadcast::*, lynn_user::LynnUser, server_tasks::ServerTasks};
+use crate::const_config::DEFAULT_SYSTEM_CHANNEL_SIZE;
 
 #[tokio::test]
 async fn full_and_closed_targets_do_not_block_healthy_target() {
@@ -21,37 +18,34 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
         (0x1234, 0x5678),
     );
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
-    let (full, blocked_writer, _) = LynnUser::new(
-        Box::new(blocked),
-        new_last_active(),
+    let (full, blocked_writer) = LynnUser::new(
+        Box::new(blocked).into(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     full.send_response(&Bytes::from_static(b"blocked")).await;
     tokio::task::yield_now().await;
     for _ in 0..DEFAULT_SYSTEM_CHANNEL_SIZE {
         full.send_response(&Bytes::from_static(b"queued")).await;
     }
-    let (closed, closed_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
-        new_last_active(),
+    let (closed, closed_writer) = LynnUser::new(
+        Box::new(tokio::io::sink()).into(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     closed_writer.abort();
     assert!(closed_writer.await.unwrap_err().is_cancelled());
     let (healthy, mut peer) = tokio::io::duplex(128);
-    let (good, good_writer, _) = LynnUser::new(
-        Box::new(healthy),
-        new_last_active(),
+    let (good, good_writer) = LynnUser::new(
+        Box::new(healthy).into(),
         0,
         64,
         tasks,
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     clients.insert("127.0.0.1:1".parse().unwrap(), full);
     clients.insert("127.0.0.1:2".parse().unwrap(), closed);
@@ -89,23 +83,21 @@ async fn snapshot_sender_cannot_redirect_to_replacement_at_same_address() {
     let (_owner, tasks) = ServerTasks::new();
     let clients = Arc::new(DashMap::new());
     let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let (old, old_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
-        new_last_active(),
+    let (old, old_writer) = LynnUser::new(
+        Box::new(tokio::io::sink()).into(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     clients.insert(addr, old);
     let snapshot = clients.get(&addr).unwrap().response_sender();
-    let (new, new_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
-        new_last_active(),
+    let (new, new_writer) = LynnUser::new(
+        Box::new(tokio::io::sink()).into(),
         0,
         64,
         tasks,
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     clients.insert(addr, new);
     old_writer.abort();
@@ -127,37 +119,34 @@ async fn broadcast_wait_times_out_slow_targets_and_reports_closed() {
         (0x1234, 0x5678),
     );
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
-    let (full, blocked_writer, _) = LynnUser::new(
-        Box::new(blocked),
-        new_last_active(),
+    let (full, blocked_writer) = LynnUser::new(
+        Box::new(blocked).into(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     full.send_response(&Bytes::from_static(b"blocked")).await;
     tokio::task::yield_now().await;
     for _ in 0..DEFAULT_SYSTEM_CHANNEL_SIZE {
         full.send_response(&Bytes::from_static(b"queued")).await;
     }
-    let (closed, closed_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
-        new_last_active(),
+    let (closed, closed_writer) = LynnUser::new(
+        Box::new(tokio::io::sink()).into(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     closed_writer.abort();
     assert!(closed_writer.await.unwrap_err().is_cancelled());
     let (healthy, mut peer) = tokio::io::duplex(128);
-    let (good, good_writer, _) = LynnUser::new(
-        Box::new(healthy),
-        new_last_active(),
+    let (good, good_writer) = LynnUser::new(
+        Box::new(healthy).into(),
         0,
         64,
         tasks,
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
     clients.insert("127.0.0.1:1".parse().unwrap(), full);
     clients.insert("127.0.0.1:2".parse().unwrap(), closed);
