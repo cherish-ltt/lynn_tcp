@@ -748,6 +748,10 @@ impl AsyncRead for SpateTlsMuxStream {
         }
         if all_eof {
             this.half_close_deadline = None;
+            this.out.clear();
+            for peer in this.streams.values_mut() {
+                peer.buffer = BytesMut::new();
+            }
             return Poll::Ready(Ok(()));
         }
         if hit_raw_budget {

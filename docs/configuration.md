@@ -20,7 +20,7 @@
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 
-> **注意**: 选择 `server` 特性时 `metrics` 会自动启用。单独使用：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate`、`spate-tls` 与 `seaorm` 默认关闭，必须显式启用。
+> **注意**: 选择 `server` 特性时 `metrics` 会自动启用（同时引入 `crossbeam-deque`、`dashmap`、`socket2` 与 `prometheus`）。纯客户端最小构建（`default-features = false, features = ["client"]`）不引入 `dashmap`、`crossbeam-deque`、`socket2`、`prometheus` 或 `lazy_static`。单独使用指标：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate`、`spate-tls` 与 `seaorm` 默认关闭，必须显式启用。
 
 ### 传输选择
 

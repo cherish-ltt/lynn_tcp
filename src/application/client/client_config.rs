@@ -66,7 +66,7 @@ impl<'a> LynnClientConfig<'a> {
         }
         if self.client_check_heart_interval == 0 {
             return Err(LynnError::config(
-                "client check heart interval must be greater than zero",
+                "client check heart interval must be greater than zero (got 0; expected >= 1 second)",
             ));
         }
         #[cfg(feature = "spate")]

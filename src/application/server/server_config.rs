@@ -135,22 +135,22 @@ impl<'a> LynnServerConfig<'a> {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.server_max_reactor_taskpool_size == 0 {
             return Err(LynnError::config(
-                "server taskpool size must be greater than zero",
+                "server taskpool size must be greater than zero (got 0; expected >= 1)",
             ));
         }
         if self.max_receive_bytes_size == 0 {
             return Err(LynnError::config(
-                "server max_receive_bytes_size must be greater than zero",
+                "server max_receive_bytes_size must be greater than zero (got 0; expected >= 1)",
             ));
         }
         if self.server_system_channel_size == 0 {
             return Err(LynnError::config(
-                "server system channel size must be greater than zero",
+                "server system channel size must be greater than zero (got 0; expected >= 1)",
             ));
         }
         if self.server_check_heart_interval == 0 {
             return Err(LynnError::config(
-                "server check heart interval must be greater than zero",
+                "server check heart interval must be greater than zero (got 0; expected >= 1 second)",
             ));
         }
         let base_limit = self.server_single_response_base_bytes;
@@ -158,14 +158,14 @@ impl<'a> LynnServerConfig<'a> {
         let global_limit = self.server_global_response_bytes;
         let max_frame = MAX_MESSAGE_SIZE.saturating_add(10);
         if base_limit == 0 || hard_limit < base_limit || global_limit < hard_limit {
-            return Err(LynnError::config(
-                "response byte limits must satisfy 0 < base <= hard <= global",
-            ));
+            return Err(LynnError::config(format!(
+                "response byte limits must satisfy 0 < base <= hard <= global (got base={base_limit}, hard={hard_limit}, global={global_limit})"
+            )));
         }
         if global_limit < max_frame {
-            return Err(LynnError::config(
-                "global response byte budget must fit one maximum frame",
-            ));
+            return Err(LynnError::config(format!(
+                "global response byte budget must fit one maximum frame (got global={global_limit}; expected >= {max_frame})"
+            )));
         }
         #[cfg(feature = "spate")]
         if let Some(spate) = &self.spate {
