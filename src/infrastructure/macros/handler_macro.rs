@@ -48,6 +48,7 @@ macro_rules! impl_system_param {
             for ($($param,)*)
         {
             type State = ($($param::State,)*);
+            const NEEDS_CLIENTS: bool = false $(|| $param::NEEDS_CLIENTS)*;
         }
     };
 }

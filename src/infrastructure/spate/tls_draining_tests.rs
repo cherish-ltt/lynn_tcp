@@ -142,7 +142,7 @@ async fn mtls_drain_finishes_pushes_response_and_close_while_cancelling_half_han
             .await
             .unwrap();
     let pending_connection = pending_endpoint.connect(addr, 61).await.unwrap();
-    let mut pending = pending_connection.open_stream(1).await.unwrap();
+    let mut pending = pending_connection.open_stream(0).await.unwrap();
     let hello = Mode::Tls.hello();
     pending.write_all(hello).await.unwrap();
     pending_connection.flush().await.unwrap();
@@ -310,7 +310,7 @@ async fn draining_without_owner_cancellation_reclaims_unauthenticated_driver_and
         .await
         .unwrap();
     let connection = endpoint.connect(addr, 62).await.unwrap();
-    let mut stream = connection.open_stream(1).await.unwrap();
+    let mut stream = connection.open_stream(0).await.unwrap();
     let hello = Mode::Tls.hello();
     stream.write_all(hello).await.unwrap();
     connection.flush().await.unwrap();

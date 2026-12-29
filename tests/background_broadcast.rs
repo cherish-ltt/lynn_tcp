@@ -234,6 +234,7 @@ async fn background_push_uses_authenticated_tls_and_owner_cancellation() {
     .await;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

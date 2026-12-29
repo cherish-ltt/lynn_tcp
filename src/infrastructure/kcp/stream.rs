@@ -7,6 +7,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     net::UdpSocket,
@@ -34,13 +35,13 @@ impl KcpStream {
         clippy::too_many_arguments,
         reason = "transport construction requires peer, mode and bounded ingress"
     )]
-    pub(crate) fn start(
+    pub(crate) fn start_bytes(
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
         conv: u32,
         config: KcpConfig,
         mode: Mode,
-        incoming: Option<mpsc::Receiver<Vec<u8>>>,
+        incoming: Option<mpsc::Receiver<Bytes>>,
     ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
         config.validate().map_err(io::Error::other)?;
         let (io, transport) = tokio::io::duplex(config.buffer_size);
@@ -76,10 +77,37 @@ impl KcpStream {
         ))
     }
 
+    #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test adapter preserving Vec<u8> ingress signature"
+    )]
+    pub(crate) fn start(
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+        conv: u32,
+        config: KcpConfig,
+        mode: Mode,
+        incoming: Option<mpsc::Receiver<Vec<u8>>>,
+    ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
+        let incoming = incoming.map(|mut vec_rx| {
+            let (tx, rx) = mpsc::channel(config.packet_queue_size.max(1));
+            tokio::spawn(async move {
+                while let Some(pkt) = vec_rx.recv().await {
+                    if tx.send(Bytes::from(pkt)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
+        Self::start_bytes(socket, peer, conv, config, mode, incoming)
+    }
+
     #[cfg(feature = "server")]
     pub(crate) fn track_server_worker(
         &mut self,
-        tasks: &crate::application::server::server_tasks::ServerTasks,
+        tasks: &crate::infrastructure::connection::lifecycle::TaskLifecycle,
     ) {
         let Some(worker) = self.worker.take() else {
             return;
@@ -125,7 +153,7 @@ impl KcpStream {
         );
         socket.connect(peer).await?;
         let conv = (RandomState::new().hash_one(socket.local_addr()?) as u32).max(1);
-        let (stream, ready) = Self::start(socket, peer, conv, config, mode, None)?;
+        let (stream, ready) = Self::start_bytes(socket, peer, conv, config, mode, None)?;
         ready
             .await
             .map_err(|_| io::Error::other("KCP handshake worker stopped"))??;
@@ -185,7 +213,13 @@ impl AsyncWrite for KcpStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.flush.is_none() {
+            if let Some(error) = this.error.borrow().as_ref() {
+                return Poll::Ready(Err(io::Error::other(error.clone())));
+            }
             let expected = this.written;
+            if this.acknowledged.borrow().0 >= expected {
+                return Poll::Ready(Ok(()));
+            }
             let mut ack = this.acknowledged.clone();
             this.flush = Some(Box::pin(async move {
                 ack.wait_for(|count| count.0 >= expected)
@@ -211,6 +245,9 @@ impl AsyncWrite for KcpStream {
         let this = self.get_mut();
         std::task::ready!(Pin::new(&mut this.io).poll_shutdown(cx))?;
         if this.shutdown.is_none() {
+            if this.acknowledged.borrow().1 {
+                return Poll::Ready(Ok(()));
+            }
             let mut ack = this.acknowledged.clone();
             this.shutdown = Some(Box::pin(async move {
                 ack.wait_for(|progress| progress.1).await.map_err(|_| {
@@ -222,6 +259,10 @@ impl AsyncWrite for KcpStream {
                 Ok(())
             }));
         }
-        this.shutdown.as_mut().unwrap().as_mut().poll(cx)
+        let result = this.shutdown.as_mut().unwrap().as_mut().poll(cx);
+        if result.is_ready() {
+            this.shutdown = None;
+        }
+        result
     }
 }

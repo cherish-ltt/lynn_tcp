@@ -75,6 +75,7 @@ async fn tls_drain_sends_close_notify_and_cancels_pending_handshakes() {
         .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

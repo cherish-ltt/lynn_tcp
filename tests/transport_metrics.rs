@@ -270,6 +270,7 @@ async fn tls_counts_plaintext_frames_and_failed_handshakes_without_double_close(
     wait_for(|| METRICS.connections.active.get() == 0.0).await;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

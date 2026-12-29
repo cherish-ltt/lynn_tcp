@@ -350,6 +350,7 @@ async fn tls_targeted_push_and_final_shutdown_are_observed() {
     .await;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
