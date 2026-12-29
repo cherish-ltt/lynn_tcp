@@ -9,7 +9,7 @@ use tokio::{
     sync::watch,
 };
 
-use crate::application::server::server_shutdown::ActivityGuard;
+use crate::infrastructure::connection::lifecycle::ActivityGuard;
 
 /// The shared transport outlives both split halves. Field order ensures transport
 /// destruction happens before observers or the server's drain barrier are notified.

@@ -227,7 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_server() {
-        lazy_static::initialize(&crate::infrastructure::metrics::metrics::METRICS);
+        std::sync::LazyLock::force(&crate::infrastructure::metrics::metrics::METRICS);
         let config = MetricsServerConfig {
             bind_addr: "127.0.0.1:19991".to_string(),
             enabled: true,

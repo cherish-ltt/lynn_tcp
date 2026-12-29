@@ -4,6 +4,7 @@ use std::{
     task::{Context, Poll},
 };
 
+#[cfg(test)]
 use prometheus::Counter;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -28,22 +29,50 @@ impl Drop for ConnectionObservation {
             METRICS.connections.failed_total.inc();
         }
         METRICS.connections.active.dec();
+        #[cfg(feature = "server")]
+        super::metrics::flush_local_message_histograms();
     }
 }
 
 pub(crate) struct MeasuredIo<T> {
     inner: T,
-    received: Counter,
-    sent: Counter,
+    #[cfg(test)]
+    counters: Option<(Counter, Counter)>,
 }
 
 impl<T> MeasuredIo<T> {
     pub(crate) fn new(inner: T) -> Self {
         Self {
             inner,
-            received: METRICS.network.bytes_received_total.clone(),
-            sent: METRICS.network.bytes_sent_total.clone(),
+            #[cfg(test)]
+            counters: None,
         }
+    }
+
+    #[inline(always)]
+    fn record_received(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        #[cfg(test)]
+        if let Some((received, _)) = &self.counters {
+            received.inc_by(bytes as f64);
+            return;
+        }
+        METRICS.network.bytes_received_total.inc_by(bytes as f64);
+    }
+
+    #[inline(always)]
+    fn record_sent(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        #[cfg(test)]
+        if let Some((_, sent)) = &self.counters {
+            sent.inc_by(bytes as f64);
+            return;
+        }
+        METRICS.network.bytes_sent_total.inc_by(bytes as f64);
     }
 }
 
@@ -57,7 +86,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for MeasuredIo<T> {
         let before = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if matches!(result, Poll::Ready(Ok(()))) {
-            this.received.inc_by((buf.filled().len() - before) as f64);
+            this.record_received(buf.filled().len() - before);
         }
         result
     }
@@ -72,7 +101,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeasuredIo<T> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(written)) = &result {
-            this.sent.inc_by(*written as f64);
+            this.record_sent(*written);
         }
         result
     }
@@ -94,12 +123,12 @@ mod tests {
     #[tokio::test]
     async fn partial_io_pending_cancellation_and_eof_count_only_completed_bytes() {
         let (inner, mut peer) = tokio::io::duplex(3);
+        let received = Counter::new("test_received", "test").unwrap();
+        let sent = Counter::new("test_sent", "test").unwrap();
         let mut measured = MeasuredIo {
             inner,
-            received: Counter::new("test_received", "test").unwrap(),
-            sent: Counter::new("test_sent", "test").unwrap(),
+            counters: Some((received.clone(), sent.clone())),
         };
-        let sent = measured.sent.clone();
         assert_eq!(measured.write(b"abcdef").await.unwrap(), 3);
         assert_eq!(sent.get(), 3.0);
         assert!(
@@ -114,10 +143,10 @@ mod tests {
         peer.write_all(b"xy").await.unwrap();
         let mut bytes = [0; 8];
         assert_eq!(measured.read(&mut bytes).await.unwrap(), 2);
-        assert_eq!(measured.received.get(), 2.0);
+        assert_eq!(received.get(), 2.0);
         drop(peer);
         assert_eq!(measured.read(&mut bytes).await.unwrap(), 0);
-        assert_eq!(measured.received.get(), 2.0);
+        assert_eq!(received.get(), 2.0);
         assert!(measured.write(b"z").await.is_err());
         assert_eq!(sent.get(), 3.0);
     }
