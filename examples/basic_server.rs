@@ -13,7 +13,7 @@
 //! # Behavior
 //!
 //! - Route 1 (ping_handler): Logs a ping message, no response sent
-//! - Route 2 (echo_handler): Logs the client address and received message, no response sent
+//! - Route 2 (echo_handler): Logs the client address and echoes the payload back zero-copy
 //! - Route 3 (broadcast_handler): Logs all connected clients and broadcasts a message to all of them
 
 use lynn_tcp::{lynn_server::*, lynn_tcp_dependents::*};
@@ -46,20 +46,23 @@ pub async fn ping_handler() -> HandlerResult {
     HandlerResult::new_without_send()
 }
 
-/// A handler that receives the client's message buffer and logs it.
+/// A handler that receives the client's message buffer and replies zero-copy.
 ///
-/// This demonstrates the `(InputBufVO) -> HandlerResult` signature.
+/// This demonstrates the `(InputBufVO) -> HandlerResult` signature with
+/// `payload_slice()`, `payload_bytes()`, and `reply()`.
 pub async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
     let client_addr = input_buf_vo
         .get_input_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let data_len = input_buf_vo.get_all_bytes().len();
+    let data_len = input_buf_vo.payload_slice().len();
     println!(
         "📨 [echo_handler] Received {} bytes from client [{}]",
         data_len, client_addr
     );
-    HandlerResult::new_without_send()
+    input_buf_vo
+        .reply(2, input_buf_vo.payload_bytes())
+        .expect("payload fits the protocol limit")
 }
 
 /// A handler that uses ClientsContext to broadcast a message to all connected clients.

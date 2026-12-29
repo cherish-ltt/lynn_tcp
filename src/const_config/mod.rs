@@ -45,10 +45,10 @@ pub(crate) const DEFAULT_TCP_KEEPALIVE_TIME_SECS: u64 = 60;
 pub(crate) const DEFAULT_READ_TIMEOUT_SECS: u64 = 0;
 /// The default write timeout in seconds. 0 means no timeout.
 pub(crate) const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 0;
-/// The default receive buffer size in bytes.
-pub(crate) const DEFAULT_RECV_BUFFER_SIZE: usize = 8192;
-/// The default send buffer size in bytes.
-pub(crate) const DEFAULT_SEND_BUFFER_SIZE: usize = 8192;
+/// The default receive buffer size in bytes (0 lets the OS kernel autotune SO_RCVBUF).
+pub(crate) const DEFAULT_RECV_BUFFER_SIZE: usize = 0;
+/// The default send buffer size in bytes (0 lets the OS kernel autotune SO_SNDBUF).
+pub(crate) const DEFAULT_SEND_BUFFER_SIZE: usize = 0;
 /// The default maximum number of connection attempts per connection session
 /// (initial connect and each automatic reconnect), used by the client.
 pub(crate) const DEFAULT_RECONNECT_MAX_ATTEMPTS: usize = 3;

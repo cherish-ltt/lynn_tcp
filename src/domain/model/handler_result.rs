@@ -6,6 +6,31 @@ use crate::Result;
 use crate::const_config::{DEFAULT_MESSAGE_HEADER_MARK, DEFAULT_MESSAGE_TAIL_MARK};
 use crate::domain::model::message_validation::validate_message_length;
 
+/// Compact target-address storage avoiding a heap `Vec` allocation for single-target responses.
+#[cfg(any(feature = "server", feature = "client"))]
+#[derive(Clone)]
+enum TargetAddrs {
+    None,
+    #[cfg(feature = "server")]
+    One([SocketAddr; 1]),
+    #[cfg(feature = "server")]
+    Many(Vec<SocketAddr>),
+}
+
+#[cfg(any(feature = "server", feature = "client"))]
+impl TargetAddrs {
+    #[inline]
+    fn as_slice(&self) -> Option<&[SocketAddr]> {
+        match self {
+            Self::None => None,
+            #[cfg(feature = "server")]
+            Self::One(addr) => Some(addr.as_slice()),
+            #[cfg(feature = "server")]
+            Self::Many(addrs) => Some(addrs.as_slice()),
+        }
+    }
+}
+
 /// Result of a request handler (optional response payload + target addresses).
 #[cfg(any(feature = "server", feature = "client"))]
 #[derive(Clone)]
@@ -13,7 +38,7 @@ pub struct HandlerResult {
     is_send: bool,
     is_heart: bool,
     result_data: Option<(u16, Bytes)>,
-    addrs: Option<Vec<SocketAddr>>,
+    addrs: TargetAddrs,
     message_header_mark: Option<u16>,
     message_tail_mark: Option<u16>,
 }
@@ -49,7 +74,7 @@ impl HandlerResult {
         Some(ResponseView {
             method_id: *method_id,
             payload,
-            target_addrs: self.addrs.as_deref()?,
+            target_addrs: self.addrs.as_slice()?,
         })
     }
 
@@ -58,14 +83,39 @@ impl HandlerResult {
     pub fn new_with_send(
         method_id: u16,
         response_data: Bytes,
-        target_addrs: Vec<SocketAddr>,
+        mut target_addrs: Vec<SocketAddr>,
+    ) -> Result<Self> {
+        validate_message_length(response_data.len() as u64 + 5)?;
+        let addrs = if target_addrs.len() == 1 {
+            TargetAddrs::One([target_addrs.pop().unwrap()])
+        } else {
+            TargetAddrs::Many(target_addrs)
+        };
+        Ok(Self {
+            is_send: true,
+            is_heart: false,
+            result_data: Some((method_id, response_data)),
+            addrs,
+            message_header_mark: None,
+            message_tail_mark: None,
+        })
+    }
+
+    /// Creates a single-target response without heap-allocating a `Vec<SocketAddr>`.
+    ///
+    /// Returns a protocol error if payload + 5 bytes exceeds 10 MiB.
+    #[cfg(feature = "server")]
+    pub fn new_with_send_to_one(
+        method_id: u16,
+        response_data: Bytes,
+        target_addr: SocketAddr,
     ) -> Result<Self> {
         validate_message_length(response_data.len() as u64 + 5)?;
         Ok(Self {
             is_send: true,
             is_heart: false,
             result_data: Some((method_id, response_data)),
-            addrs: Some(target_addrs),
+            addrs: TargetAddrs::One([target_addr]),
             message_header_mark: None,
             message_tail_mark: None,
         })
@@ -79,7 +129,7 @@ impl HandlerResult {
             is_send: true,
             is_heart: false,
             result_data: Some((method_id, response_data)),
-            addrs: None,
+            addrs: TargetAddrs::None,
             message_header_mark: None,
             message_tail_mark: None,
         })
@@ -91,7 +141,7 @@ impl HandlerResult {
             is_send: true,
             is_heart: true,
             result_data: Some((0_u16, Bytes::new())),
-            addrs: None,
+            addrs: TargetAddrs::None,
             message_header_mark: None,
             message_tail_mark: None,
         }
@@ -104,7 +154,7 @@ impl HandlerResult {
             is_send: false,
             is_heart: false,
             result_data: None,
-            addrs: None,
+            addrs: TargetAddrs::None,
             message_header_mark: None,
             message_tail_mark: None,
         }
@@ -115,7 +165,7 @@ impl HandlerResult {
     }
 
     pub(crate) fn addrs_slice(&self) -> Option<&[SocketAddr]> {
-        self.addrs.as_deref()
+        self.addrs.as_slice()
     }
 
     pub(crate) fn is_with_mark(&self) -> bool {
@@ -125,6 +175,11 @@ impl HandlerResult {
     pub(crate) fn set_marks(&mut self, message_header_mark: u16, message_tail_mark: u16) {
         self.message_header_mark = Some(message_header_mark);
         self.message_tail_mark = Some(message_tail_mark);
+    }
+
+    /// Returns the total encoded wire length (`payload + 15` bytes) when a payload exists.
+    pub(crate) fn encoded_len(&self) -> Option<usize> {
+        self.result_data.as_ref().map(|(_, bytes)| bytes.len() + 15)
     }
 
     /// Encodes the response frame directly into `dst`, returning `true` if a payload existed.
@@ -295,5 +350,39 @@ mod tests {
         assert_eq!(frame[10], 2, "heartbeat frames use constructor id 2");
         assert_eq!(frame[11..13].to_vec(), le(0));
         assert!(frame[13..frame.len() - 2].is_empty());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn new_with_send_to_one_stores_target_inline_and_validates_size() {
+        use crate::domain::model::message_validation::MAX_MESSAGE_SIZE;
+
+        let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
+        let single =
+            HandlerResult::new_with_send_to_one(9, Bytes::from_static(b"pong"), addr).unwrap();
+        assert!(single.get_is_send());
+        assert!(matches!(single.addrs, TargetAddrs::One([a]) if a == addr));
+        assert_eq!(single.addrs_slice(), Some(&[addr][..]));
+        let view = single.response_view().unwrap();
+        assert_eq!(view.method_id(), 9);
+        assert_eq!(view.payload(), b"pong");
+        assert_eq!(view.target_addrs(), &[addr]);
+
+        let via_vec =
+            HandlerResult::new_with_send(9, Bytes::from_static(b"pong"), vec![addr]).unwrap();
+        assert!(matches!(via_vec.addrs, TargetAddrs::One([a]) if a == addr));
+        assert_eq!(single.get_response_data(), via_vec.get_response_data());
+
+        let addr2: SocketAddr = "127.0.0.1:9178".parse().unwrap();
+        let multi =
+            HandlerResult::new_with_send(9, Bytes::from_static(b"all"), vec![addr, addr2]).unwrap();
+        assert!(matches!(multi.addrs, TargetAddrs::Many(ref v) if v.len() == 2));
+        assert_eq!(multi.addrs_slice(), Some(&[addr, addr2][..]));
+
+        let oversized = Bytes::from(vec![0u8; MAX_MESSAGE_SIZE - 4]);
+        assert!(matches!(
+            HandlerResult::new_with_send_to_one(9, oversized, addr),
+            Err(crate::LynnError::Protocol(_))
+        ));
     }
 }

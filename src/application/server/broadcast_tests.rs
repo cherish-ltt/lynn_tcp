@@ -4,11 +4,12 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::io::AsyncReadExt;
 
-use super::{broadcast::*, server_tasks::ServerTasks};
-use crate::{
-    const_config::DEFAULT_SYSTEM_CHANNEL_SIZE,
-    domain::model::lynn_user::{LynnUser, new_last_active},
+use super::{
+    broadcast::*,
+    lynn_user::{LynnUser, new_last_active},
+    server_tasks::ServerTasks,
 };
+use crate::const_config::DEFAULT_SYSTEM_CHANNEL_SIZE;
 
 #[tokio::test]
 async fn full_and_closed_targets_do_not_block_healthy_target() {
@@ -22,7 +23,7 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
     );
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
     let (full, blocked_writer, _) = LynnUser::new(
-        Box::new(blocked),
+        Box::new(blocked).into(),
         new_last_active(),
         0,
         64,
@@ -35,7 +36,7 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
         full.send_response(&Bytes::from_static(b"queued")).await;
     }
     let (closed, closed_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::sink()).into(),
         new_last_active(),
         0,
         64,
@@ -46,7 +47,7 @@ async fn full_and_closed_targets_do_not_block_healthy_target() {
     assert!(closed_writer.await.unwrap_err().is_cancelled());
     let (healthy, mut peer) = tokio::io::duplex(128);
     let (good, good_writer, _) = LynnUser::new(
-        Box::new(healthy),
+        Box::new(healthy).into(),
         new_last_active(),
         0,
         64,
@@ -90,7 +91,7 @@ async fn snapshot_sender_cannot_redirect_to_replacement_at_same_address() {
     let clients = Arc::new(DashMap::new());
     let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let (old, old_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::sink()).into(),
         new_last_active(),
         0,
         64,
@@ -100,7 +101,7 @@ async fn snapshot_sender_cannot_redirect_to_replacement_at_same_address() {
     clients.insert(addr, old);
     let snapshot = clients.get(&addr).unwrap().response_sender();
     let (new, new_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::sink()).into(),
         new_last_active(),
         0,
         64,
@@ -128,7 +129,7 @@ async fn broadcast_wait_times_out_slow_targets_and_reports_closed() {
     );
     let (blocked, _blocked_peer) = tokio::io::duplex(1);
     let (full, blocked_writer, _) = LynnUser::new(
-        Box::new(blocked),
+        Box::new(blocked).into(),
         new_last_active(),
         0,
         64,
@@ -141,7 +142,7 @@ async fn broadcast_wait_times_out_slow_targets_and_reports_closed() {
         full.send_response(&Bytes::from_static(b"queued")).await;
     }
     let (closed, closed_writer, _) = LynnUser::new(
-        Box::new(tokio::io::sink()),
+        Box::new(tokio::io::sink()).into(),
         new_last_active(),
         0,
         64,
@@ -152,7 +153,7 @@ async fn broadcast_wait_times_out_slow_targets_and_reports_closed() {
     assert!(closed_writer.await.unwrap_err().is_cancelled());
     let (healthy, mut peer) = tokio::io::duplex(128);
     let (good, good_writer, _) = LynnUser::new(
-        Box::new(healthy),
+        Box::new(healthy).into(),
         new_last_active(),
         0,
         64,

@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging
     fmt::init();
 
-    // Build custom server configuration
+    // Build custom server configuration with owned values and eager validation
     let max_connections = 500_usize;
     let max_taskpool = 256_usize;
     let keepalive_time = 120_u64;
@@ -39,14 +39,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = LynnServerConfigBuilder::new()
         .with_addr("0.0.0.0:9876")?
-        .with_server_max_connections(Some(&max_connections))
-        .with_server_max_taskpool_size(&max_taskpool)
-        .with_tcp_keepalive_enabled(&tcp_keepalive_enabled)
-        .with_tcp_keepalive_time_secs(&keepalive_time)
-        .with_tcp_nodelay(&tcp_nodelay)
-        .with_server_check_heart_interval(&heart_interval)
-        .with_server_check_heart_timeout_time(&heart_timeout)
-        .build();
+        .with_server_max_connections(max_connections)
+        .with_server_max_taskpool_size(max_taskpool)
+        .with_tcp_keepalive_enabled(tcp_keepalive_enabled)
+        .with_tcp_keepalive_time_secs(keepalive_time)
+        .with_tcp_nodelay(tcp_nodelay)
+        .with_server_check_heart_interval(heart_interval)
+        .with_server_check_heart_timeout_time(heart_timeout)
+        .try_build()?;
 
     println!("🚀 Starting custom-configured Lynn TCP server...");
     println!("   Address:            0.0.0.0:9876");
@@ -78,21 +78,21 @@ pub async fn custom_ping_handler() -> HandlerResult {
     HandlerResult::new_without_send()
 }
 
-/// An echo handler that receives the client's message buffer.
+/// An echo handler that receives the client's message buffer and replies zero-copy.
 pub async fn custom_echo_handler(mut input_buf_vo: InputBufVO) -> HandlerResult {
     let client_addr = input_buf_vo
         .get_input_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let all_bytes = input_buf_vo.get_all_bytes();
-    let method_id = input_buf_vo.get_method_id();
+    let data_len = input_buf_vo.payload_slice().len();
+    let method_id = input_buf_vo.get_method_id().unwrap_or(2);
     println!(
-        "📨 [custom_echo_handler] From [{}], method_id={:?}, data_len={}",
-        client_addr,
-        method_id,
-        all_bytes.len()
+        "📨 [custom_echo_handler] From [{}], method_id={}, data_len={}",
+        client_addr, method_id, data_len
     );
-    HandlerResult::new_without_send()
+    input_buf_vo
+        .reply(method_id, input_buf_vo.payload_bytes())
+        .expect("payload fits the protocol limit")
 }
 
 /// A broadcast handler that sends a message to all connected clients.
