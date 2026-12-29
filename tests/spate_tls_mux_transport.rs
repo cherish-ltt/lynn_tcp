@@ -657,8 +657,15 @@ async fn client_state_generations_reconnect_and_server_drain_cancels_half_handsh
         ConnectionState::Connected { generation: 1 }
     );
 
-    // Start an incomplete half-handshake peer (opens only stream 0 and stalls).
-    let stall_ep = spate_udp::Endpoint::bind_with_config("127.0.0.1:0", spate.endpoint.clone())
+    // Start an incomplete half-handshake peer (completes QUIC TLS with the test CA,
+    // opens only stream 0, and stalls before sending HELLO).
+    let stall_ep_cfg = spate
+        .endpoint
+        .clone()
+        .with_server_name("127.0.0.1")
+        .with_client_root_certs_der(&[spate_udp::CertificateDer::from(certs.ca_der.clone())])
+        .unwrap();
+    let stall_ep = spate_udp::Endpoint::bind_with_config("127.0.0.1:0", stall_ep_cfg)
         .await
         .unwrap();
     let stall_conn = stall_ep.connect(addr, 12345).await.unwrap();

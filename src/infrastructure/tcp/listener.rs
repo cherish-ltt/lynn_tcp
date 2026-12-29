@@ -10,7 +10,7 @@ pub(crate) struct ListenerBindConfig<'a> {
     #[cfg(any(feature = "kcp", feature = "spate"))]
     pub(crate) has_tls: bool,
     #[cfg(feature = "spate-tls")]
-    pub(crate) tls_handshake_timeout_secs: Option<u64>,
+    pub(crate) tls: Option<&'a crate::infrastructure::tls::tls_config::TlsServerConfig>,
     #[cfg(feature = "kcp")]
     pub(crate) kcp: Option<&'a crate::infrastructure::kcp::KcpConfig>,
     #[cfg(feature = "spate")]
@@ -72,11 +72,29 @@ impl TransportListener {
                         | crate::infrastructure::spate::Mode::TlsMux
                 ) {
                     spate.validate_tls()?;
-                    if let Some(tls_timeout) = config.tls_handshake_timeout_secs {
-                        spate.handshake_timeout_secs =
-                            spate.handshake_timeout_secs.min(tls_timeout);
-                    }
+                    let tls = config.tls.ok_or_else(|| {
+                        crate::LynnError::config("missing TLS configuration for Spate")
+                    })?;
+                    let server_tls = crate::infrastructure::spate::tls::build_spate_server_tls(
+                        tls,
+                        &spate.endpoint.alpn_protocols,
+                    )?;
+                    spate.handshake_timeout_secs =
+                        spate.handshake_timeout_secs.min(tls.handshake_timeout_secs);
+                    spate.endpoint.handshake_timeout =
+                        std::time::Duration::from_secs(spate.handshake_timeout_secs);
+                    spate.endpoint.server_tls = Some(server_tls);
+                } else {
+                    spate.endpoint.handshake_timeout =
+                        std::time::Duration::from_secs(spate.handshake_timeout_secs);
                 }
+                spate
+            };
+            #[cfg(not(feature = "spate-tls"))]
+            let spate = {
+                let mut spate = spate;
+                spate.endpoint.handshake_timeout =
+                    std::time::Duration::from_secs(spate.handshake_timeout_secs);
                 spate
             };
             return Ok(Self::Spate(

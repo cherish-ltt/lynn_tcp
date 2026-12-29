@@ -14,11 +14,10 @@ use tokio::{
     sync::watch,
     time::{Instant, Sleep},
 };
-use tokio_rustls::TlsStream;
 
 use crate::{
     domain::model::message_validation::{MAX_MESSAGE_SIZE, validate_message_length},
-    infrastructure::tcp::stream::{FlushToTransport, TransportFlush},
+    infrastructure::tcp::stream::FlushToTransport,
 };
 
 use super::{
@@ -32,7 +31,7 @@ use super::{
 #[cfg(any(feature = "client", feature = "server"))]
 use super::{Mode, TLS_READY, config::MAX_TLS_MUX_STREAMS};
 
-type TlsSubStream = TlsStream<TransportFlush<Stream>>;
+type TlsSubStream = Stream;
 type Flush = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 type AcceptFuture = Pin<Box<dyn Future<Output = Option<Stream>> + Send>>;
 
@@ -302,7 +301,6 @@ impl SpateTlsMuxStream {
     pub(crate) async fn connect(
         peer: std::net::SocketAddr,
         config: &SpateConfig,
-        tls: &crate::infrastructure::tls::tls_provider::ClientTls,
         marks: (u16, u16),
     ) -> io::Result<Self> {
         use std::{
@@ -317,7 +315,7 @@ impl SpateTlsMuxStream {
             "[::]:0"
         };
         let endpoint =
-            Endpoint::bind_with_config(bind, config.effective_endpoint_config(Mode::TlsMux))
+            Endpoint::bind_with_config(bind, config.effective_client_endpoint_config(Mode::TlsMux))
                 .await?;
         let cid = {
             let mut hasher = RandomState::new().build_hasher();
@@ -332,34 +330,23 @@ impl SpateTlsMuxStream {
         let mut tasks = tokio::task::JoinSet::new();
         for &id in expected_arc.iter() {
             let connection = connection.clone();
-            let connector = tls.connector.clone();
-            let server_name = tls.server_name.clone();
             let expected = std::sync::Arc::clone(&expected_arc);
             let ready = std::sync::Arc::clone(&ready_payload);
             tasks.spawn(async move {
-                let mut raw = connection.open_stream(id).await?;
+                let mut stream = connection.open_stream(id).await?;
                 let hello = Mode::TlsMux.hello();
-                raw.write_all(hello).await?;
-                raw.flush().await?;
+                stream.write_all(hello).await?;
+                stream.flush().await?;
                 let mut echo = vec![0; hello.len()];
-                raw.read_exact(&mut echo).await?;
+                stream.read_exact(&mut echo).await?;
                 if echo.as_slice() != hello {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid Spate TLS-mux HELLO echo on stream {id}"),
                     ));
                 }
-                let mut tls_stream = connector
-                    .connect(server_name, TransportFlush(raw))
-                    .await
-                    .map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("Spate TLS-mux handshake failed on stream {id}: {error}"),
-                        )
-                    })?;
-                exchange_tls_mux_ready(&mut tls_stream, &expected, &ready).await?;
-                Ok::<_, io::Error>((id, TlsStream::from(tls_stream)))
+                exchange_tls_mux_ready(&mut stream, &expected, &ready).await?;
+                Ok::<_, io::Error>((id, stream))
             });
         }
 
@@ -384,7 +371,6 @@ impl SpateTlsMuxStream {
     pub(crate) async fn accept(
         connection: Connection,
         config: &SpateConfig,
-        acceptor: &std::sync::Arc<tokio_rustls::TlsAcceptor>,
         marks: (u16, u16),
     ) -> io::Result<Self> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -399,7 +385,7 @@ impl SpateTlsMuxStream {
         while streams.len() < expected_arc.len() {
             tokio::select! {
                 maybe_raw = connection.accept_stream() => {
-                    let Some(mut raw) = maybe_raw else {
+                    let Some(mut stream) = maybe_raw else {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             format!(
@@ -408,7 +394,7 @@ impl SpateTlsMuxStream {
                             ),
                         ));
                     };
-                    let id = raw.stream_id();
+                    let id = stream.stream_id();
                     if !expected_arc.contains(&id) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -427,32 +413,22 @@ impl SpateTlsMuxStream {
                             ),
                         ));
                     }
-                    let acceptor = std::sync::Arc::clone(acceptor);
                     let expected = std::sync::Arc::clone(&expected_arc);
                     let ready = std::sync::Arc::clone(&ready_payload);
                     tasks.spawn(async move {
                         let expected_hello = Mode::TlsMux.hello();
                         let mut hello = vec![0; expected_hello.len()];
-                        raw.read_exact(&mut hello).await?;
+                        stream.read_exact(&mut hello).await?;
                         if hello.as_slice() != expected_hello {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!("invalid Spate TLS-mux HELLO on stream {id}"),
                             ));
                         }
-                        raw.write_all(expected_hello).await?;
-                        raw.flush().await?;
-                        let mut tls_stream = acceptor
-                            .accept(TransportFlush(raw))
-                            .await
-                            .map_err(|error| {
-                                io::Error::new(
-                                    error.kind(),
-                                    format!("Spate TLS-mux handshake failed on stream {id}: {error}"),
-                                )
-                            })?;
-                        exchange_tls_mux_ready(&mut tls_stream, &expected, &ready).await?;
-                        Ok::<_, io::Error>((id, TlsStream::from(tls_stream)))
+                        stream.write_all(expected_hello).await?;
+                        stream.flush().await?;
+                        exchange_tls_mux_ready(&mut stream, &expected, &ready).await?;
+                        Ok::<_, io::Error>((id, stream))
                     });
                 },
                 Some(joined) = tasks.join_next(), if !tasks.is_empty() => {

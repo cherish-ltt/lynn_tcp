@@ -10,6 +10,8 @@ use std::{
 pub struct Certificates {
     directory: PathBuf,
     pub ca: String,
+    #[allow(dead_code)]
+    pub ca_der: Vec<u8>,
     pub server_cert: String,
     pub server_leaf: String,
     pub server_key: String,
@@ -82,6 +84,7 @@ impl Certificates {
         };
         Self {
             ca: write("ca.pem", certificate.pem()),
+            ca_der: certificate.der().to_vec(),
             server_cert: write("server.pem", format!("{}{intermediate}", valid.pem())),
             server_leaf: write("server-leaf.pem", valid.pem()),
             expired_cert: write("expired.pem", format!("{}{intermediate}", expired.pem())),

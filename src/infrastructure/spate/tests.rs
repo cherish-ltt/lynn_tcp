@@ -370,14 +370,10 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
     let queue = crate::application::server::lynn_server::ReactorEventSender::new();
     let limiter = Arc::new(ConnectionLimiter::new(0, 1));
     let (_owner, tasks) = ServerTasks::new();
-    #[cfg(feature = "spate-tls")]
-    let acceptor = Arc::new(crate::infrastructure::tcp::stream::StreamAcceptor::Plain);
     let task = tokio::spawn(listener.run(
         Some(1),
         Some(limiter.clone()),
         queue.clone(),
-        #[cfg(feature = "spate-tls")]
-        acceptor,
         tasks.clone(),
         1,
     ));

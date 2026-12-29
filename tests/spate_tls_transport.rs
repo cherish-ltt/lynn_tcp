@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::UdpSocket,
     task::JoinHandle,
     time::{sleep, timeout},
@@ -511,7 +511,14 @@ async fn mode_mismatch_fails_without_fallback_and_owner_cancels_half_handshakes(
             assert!(established.is_connected());
             let mut pending = Vec::new();
             for cid in 1..=6u64 {
-                let config = spate_config(Duration::from_secs(2), Duration::from_secs(2));
+                let mut config = spate_config(Duration::from_secs(2), Duration::from_secs(2));
+                config.endpoint = config
+                    .endpoint
+                    .with_server_name("127.0.0.1")
+                    .with_client_root_certs_der(&[spate_udp::CertificateDer::from(
+                        certs.ca_der.clone(),
+                    )])
+                    .unwrap();
                 pending.push(tokio::spawn(async move {
                     let endpoint =
                         spate_udp::Endpoint::bind_with_config("127.0.0.1:0", config.endpoint)
@@ -519,11 +526,10 @@ async fn mode_mismatch_fails_without_fallback_and_owner_cancels_half_handshakes(
                             .unwrap();
                     let connection = endpoint.connect(addr, cid).await.unwrap();
                     let mut stream = connection.open_stream(0).await.unwrap();
-                    let hello = b"\0lynn-spate/2";
-                    stream.write_all(hello).await.unwrap();
+                    // Send a partial HELLO and stall so the server stays in its bounded
+                    // handshake stage without completing admission into the reactor.
+                    stream.write_all(b"\0lyn").await.unwrap();
                     let _ = connection.flush().await;
-                    let mut echo = [0; 13];
-                    let _ = stream.read_exact(&mut echo).await;
                     std::future::pending::<()>().await;
                 }));
             }

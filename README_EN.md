@@ -26,7 +26,7 @@ English | [简体中文](https://github.com/cherish-ltt/lynn_tcp/blob/main/READM
 
 It adopts a **DDD (Domain-Driven Design) + Onion Architecture**, separating core domain logic from infrastructure concerns for better maintainability and extensibility.
 
-v2.17.0 delivers zero-debt DDD/Onion architecture enforcement (`0/0`), Wave 1–6 hot-path throughput and per-connection memory optimizations, value-based config builders with zero-copy `InputBufVO::reply`, feature-gated minimal client dependencies, and upgrades of optional `kcp-ovo` to `=0.16.0` and `spate-udp` to `=0.5.2026122910` (standard QUIC v1 + TLS 1.3). See the [v2.17.0 changelog](docs/update_logs/v2.17.0.md) and [version history](docs/version.md).
+v2.17.1 fixes cross-process Spate / Spate-TLS `BadSignature` handshake failures on `spate-udp 0.5`, wires `spate-tls` directly into native QUIC TLS 1.3 (eliminating redundant double-TLS wrapping), enables zero-config cross-process plain Spate connectivity, and adds true cross-process regression tests. See the [v2.17.1 changelog](docs/update_logs/v2.17.1.md) and [version history](docs/version.md).
 
 ---
 
@@ -59,7 +59,7 @@ Add to your `Cargo.toml` (optional features remain disabled by default):
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.17.0"
+lynn_tcp = "=2.17.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

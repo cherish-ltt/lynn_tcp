@@ -3,6 +3,8 @@ mod config;
 pub(crate) mod listener;
 #[cfg(any(feature = "client", feature = "server"))]
 pub(crate) mod stream;
+#[cfg(any(feature = "client", feature = "server"))]
+pub(crate) mod tls;
 #[cfg(all(feature = "spate-tls", any(feature = "client", feature = "server")))]
 pub(crate) mod tls_mux;
 

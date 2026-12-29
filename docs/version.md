@@ -1,5 +1,26 @@
 # Version Note
 
+### v2.17.1
+
+#### v2.17.1
+
+Release notes dated 2026-12-29. This patch release fixes the cross-process `IO error: invalid peer certificate: BadSignature` handshake failure introduced in `v2.17.0` on `spate-udp =0.5.2026122910`, eliminates redundant outer `tokio-rustls` double-TLS wrapping in `spate-tls` by wiring `TlsServerConfig` / `TlsClientConfig` directly into native QUIC TLS 1.3, enables zero-config cross-process connectivity for plain `spate`, and adds true cross-process regression tests. MSRV (`1.101.0`) and all pinned dependency versions remain unchanged. See the [full changelog](update_logs/v2.17.1.md).
+
+1.fix & perf — native QUIC TLS 1.3 wiring for `spate-tls` and cross-process plain `spate`
+
+- **Direct `spate-tls` QUIC TLS 1.3 wiring (single-layer encryption)**: adds `src/infrastructure/spate/tls.rs` to compile `TlsServerConfig` / `TlsClientConfig` (certificates, keys, CA roots, mTLS `client_ca_path`, IP SAN / custom DNS `server_name`, ALPN, `max_fragment_size`, `enable_sni`, handshake timeout, and strict TLS 1.3 no-0-RTT/no-tickets constraints) directly into `spate_udp::EndpointConfig` (`aws-lc-rs`). Removes outer `tokio-rustls` wrapping (`LynnStream::SpateTls`, `StreamAcceptor::SpateTls`, and per-stream `TlsStream` in `SpateTlsMuxStream`), so both single-stream (`/2`) and multi-stream (`/3`) perform a single native QUIC TLS 1.3 handshake and single-layer AEAD encryption, with `/2` reusing the lock-free `into_split` full-duplex fast path.
+- **Cross-process plain `spate` usability**: when plain `spate` (`\0lynn-spate/1`) has no explicit `endpoint.client_tls`, attaches a cached unauthenticated QUIC TLS 1.3 client config matching `endpoint.alpn_protocols` so independent processes connect out of the box (strictly preserving certificate verification whenever `endpoint.client_tls` is explicitly configured).
+
+2.test & docs — cross-process regression coverage & documentation sync
+
+- Removes the shared DER env-var workaround from `tests/spate_process.rs` and adds real cross-process end-to-end tests for zero-config plain `spate`, explicit-trust plain `spate` (positive + negative), `spate-tls` one-way TLS (IP SAN, custom DNS SNI, wrong SNI / untrusted CA rejection), `spate-tls` mTLS (valid, missing, and untrusted client cert), and `spate-tls` multi-stream `stream_routes` (`/3`).
+- Adds independent certificate-context & CA-isolation blackbox tests in `tests/cross_transport_diagnostics_blackbox.rs` and syncs `docs/spate.md`, `docs/spate-tls.md`, `docs/configuration.md`, `docs/quickstart.md`, `docs/kcp.md`, `docs/tls.md`, and bilingual READMEs.
+
+3.compatibility
+
+- **Source-compatible** with `v2.17.0` across all public builders and configs.
+- **`spate-tls` wire change**: removes the redundant outer `tokio-rustls` layer; upgrade both `spate-tls` peers to `v2.17.1`. Plain `spate`, TCP, TLS, KCP, and KCP+TLS remain wire-compatible.
+
 ### v2.17.0
 
 #### v2.17.0
