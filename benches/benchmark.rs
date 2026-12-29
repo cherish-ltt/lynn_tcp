@@ -299,15 +299,77 @@ async fn wait_server(addr: SocketAddr) {
     panic!("echo server never became reachable at {addr}");
 }
 
+#[cfg(feature = "spate")]
+struct BenchSpateCert {
+    dir: std::path::PathBuf,
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+    cert_der: Vec<u8>,
+}
+
+#[cfg(feature = "spate")]
+impl Drop for BenchSpateCert {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(feature = "spate")]
+static BENCH_SPATE_CERT: std::sync::OnceLock<BenchSpateCert> = std::sync::OnceLock::new();
+
+#[cfg(feature = "spate")]
+fn bench_spate_cert() -> &'static BenchSpateCert {
+    BENCH_SPATE_CERT.get_or_init(|| {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ])
+        .expect("generate benchmark Spate cert");
+        let cert_der = certified.cert.der().to_vec();
+        let key_der = certified.signing_key.serialize_der();
+        let dir = std::env::temp_dir().join(format!(
+            "lynn-bench-spate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create benchmark Spate cert dir");
+        let cert_path = dir.join("spate-cert.der");
+        let key_path = dir.join("spate-key.der");
+        std::fs::write(&cert_path, &cert_der).expect("write benchmark Spate cert");
+        std::fs::write(&key_path, &key_der).expect("write benchmark Spate key");
+        BenchSpateCert {
+            dir,
+            cert_path,
+            key_path,
+            cert_der,
+        }
+    })
+}
+
 /// Spawns the echo server (`bench_echo_server` binary) as an independent
 /// process and waits for its `READY <port>` announcement.
 fn spawn_echo_server(max_connections: usize) -> Result<BenchServer, String> {
     let _ = max_connections; // the server binary owns its capacity settings
     let exe = std::env::var_os("LYNN_BENCH_SERVER")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_bench_echo_server").into());
-    let mut child = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .stdout(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::piped());
+    #[cfg(feature = "spate")]
+    if std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("spate")
+        && std::env::var_os("LYNN_BENCH_SPATE_CERT_DER").is_none()
+    {
+        let cert = bench_spate_cert();
+        command
+            .env("LYNN_BENCH_SPATE_CERT_DER", &cert.cert_path)
+            .env("LYNN_BENCH_SPATE_KEY_DER", &cert.key_path);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| format!("spawn bench_echo_server failed: {error}"))?;
     let Some(stdout) = child.stdout.take() else {
@@ -353,7 +415,17 @@ async fn connect_client(addr: SocketAddr) -> LynnClient<'static> {
         };
         #[cfg(feature = "spate")]
         let config = if std::env::var("LYNN_BENCH_TRANSPORT").as_deref() == Ok("spate") {
-            config.with_spate(lynn_tcp::lynn_spate::SpateConfig::default())
+            let mut spate = lynn_tcp::lynn_spate::SpateConfig::default();
+            let cert_der = if let Ok(path) = std::env::var("LYNN_BENCH_SPATE_CERT_DER") {
+                std::fs::read(&path).expect("read LYNN_BENCH_SPATE_CERT_DER")
+            } else {
+                bench_spate_cert().cert_der.clone()
+            };
+            spate.endpoint = spate
+                .endpoint
+                .with_client_root_certs_der(&[spate_udp::CertificateDer::from(cert_der)])
+                .expect("valid Spate client root cert");
+            config.with_spate(spate)
         } else {
             config
         };

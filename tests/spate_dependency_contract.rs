@@ -38,6 +38,14 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.fec_mode, FecMode::Off);
     assert!(!config.log_migrations);
     assert!(config.outbound_filter.is_none());
+    assert!(config.server_tls.is_none());
+    assert!(config.client_tls.is_none());
+    assert_eq!(
+        config.alpn_protocols,
+        vec![b"spate".to_vec(), b"h3".to_vec()]
+    );
+    assert_eq!(config.server_name, "localhost");
+    assert_eq!(config.handshake_timeout, Duration::from_secs(10));
     config.validate().unwrap();
 
     let invalid_cases = [
@@ -156,6 +164,13 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         (
             EndpointConfig {
                 idle_timeout: Some(Duration::ZERO),
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                handshake_timeout: Duration::ZERO,
                 ..EndpointConfig::default()
             },
             "invalid endpoint configuration limit",

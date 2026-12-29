@@ -335,7 +335,7 @@ async fn kcp_concurrent_clients_large_and_small_frames_and_clean_close() {
 async fn spate_multistream_concurrent_clients_roundtrip_and_shutdown() {
     use lynn_tcp::lynn_spate::SpateConfig;
 
-    let mut spate = SpateConfig::default().with_stream_route(2, 2);
+    let mut spate = SpateConfig::default().with_stream_route(2, 4);
     spate.endpoint.max_concurrent_streams = 2;
     spate.endpoint.ack_delay = Duration::from_millis(1);
     spate.endpoint.idle_timeout = Some(Duration::from_secs(5));
@@ -409,7 +409,7 @@ async fn spate_tls_mux_concurrent_clients_roundtrip() {
     };
 
     let certs = certificates::Certificates::new();
-    let mut spate = SpateConfig::default().with_stream_route(2, 2);
+    let mut spate = SpateConfig::default().with_stream_route(2, 4);
     spate.endpoint.max_concurrent_streams = 2;
     spate.endpoint.ack_delay = Duration::from_millis(1);
     spate.endpoint.idle_timeout = Some(Duration::from_secs(5));

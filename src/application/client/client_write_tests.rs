@@ -94,6 +94,7 @@ async fn flush_error_ends_writer_and_pending_flush_is_cancellable() {
 async fn tls_single_frame_flushes_after_backpressure_without_another_write() {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])

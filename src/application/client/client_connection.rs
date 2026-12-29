@@ -383,7 +383,7 @@ mod spate_config_tests {
         let mut too_many = SpateConfig::default();
         too_many.endpoint.max_concurrent_streams = 32;
         for method in 1..=16u16 {
-            too_many = too_many.with_stream_route(method, u64::from(method) + 1);
+            too_many = too_many.with_stream_route(method, u64::from(method) * 4);
         }
         let config = LynnClientConfigBuilder::new()
             .with_server_addr("127.0.0.1:9177")
@@ -398,7 +398,7 @@ mod spate_config_tests {
         ));
 
         // More distinct streams than max_concurrent_streams fails base validation.
-        let mut under_cap = SpateConfig::default().with_stream_route(2, 2);
+        let mut under_cap = SpateConfig::default().with_stream_route(2, 4);
         under_cap.endpoint.max_concurrent_streams = 1;
         let config = LynnClientConfigBuilder::new()
             .with_server_addr("127.0.0.1:9177")
@@ -416,7 +416,7 @@ mod spate_config_tests {
         let mut exact_cap = SpateConfig::default();
         exact_cap.endpoint.max_concurrent_streams = 16;
         for method in 1..=15u16 {
-            exact_cap = exact_cap.with_stream_route(method, u64::from(method) + 1);
+            exact_cap = exact_cap.with_stream_route(method, u64::from(method) * 4);
         }
         let config = LynnClientConfigBuilder::new()
             .with_server_addr("127.0.0.1:9177")

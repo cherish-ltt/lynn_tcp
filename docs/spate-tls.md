@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate-tls` 在 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。`lynn_tcp` v2.16.1 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp 0.4.2026122716`、`tokio-rustls 0.26.5` 和 `rustls 0.23.45`，不引入新的密码库。明文 Spate 适配、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
+`spate-tls` 在 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。`lynn_tcp` v2.16.1 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp 0.5.2026122910`、`tokio-rustls 0.26.5` 和 `rustls 0.23.49`（其中 `spate-udp 0.5.x` 底层已采用 QUIC v1 + TLS 1.3 / `aws-lc-rs`，而 `spate-tls` 在 Lynn 帧层叠加 `rustls` + `ring` 的证书校验与 mTLS）。纯 Spate 适配、QUIC v1 跨进程证书配置、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
 
 该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，接收窗口流控按字节工作，且 Spate 上游没有连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
 
@@ -64,7 +64,7 @@ let client = LynnClientConfigBuilder::new()
 
 - **`distinct_stream_ids.len() == 1`（单流 `Mode::Tls`，HELLO `\0lynn-spate/2`）**：无论 `endpoint.max_concurrent_streams` 是否大于 `1`，只要未配置多流路由均保持单流 `/2`，确保与既有单流对端完全兼容；同时底层传给 `spate-udp` 的 `endpoint.max_concurrent_streams` 会被双端钳制为 `1`，防止未认证对端空开多余僵尸流占用接收窗口。
 - **`distinct_stream_ids.len() in 2..=16`（多流 `Mode::TlsMux`，HELLO `\0lynn-spate/3`）**：每条 Spate stream 承载独立完整的 TLS 1.3 会话（100% 复用 `rustls` / `tokio-rustls` 安全基线，不跨流复用认证结论）。
-- **流数硬上限**：`distinct_stream_ids.len() > 16` 在启动或连接前返回 `LynnError::Config`（`TLS over Spate supports at most 16 distinct stream ids, got N`），防止禁用会话恢复下的单连接握手 CPU/内存放大；同时继续要求 `distinct_stream_ids.len() <= endpoint.max_concurrent_streams`。明文 Spate 的多流配置见 [Spate 指南](spate.md#多-stream-与按方法路由)。
+- **流数硬上限与 RFC 9000 流 ID 约束**：所有去重流 ID 必须为客户端发起的双向 QUIC 流 ID（`4` 的倍数，默认 `stream_id = 0`，例如 `0, 4, 8, ...`），非法流 ID 返回 `LynnError::Config`；`distinct_stream_ids.len() > 16` 在启动或连接前返回 `LynnError::Config`（`TLS over Spate supports at most 16 distinct stream ids, got N`），防止禁用会话恢复下的单连接握手 CPU/内存放大；同时继续要求 `distinct_stream_ids.len() <= endpoint.max_concurrent_streams`。纯 Spate 的多流配置见 [Spate 指南](spate.md#多-stream-与按方法路由)。
 
 密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
 
@@ -118,7 +118,7 @@ TLS 记录位于 Spate 字节流之上，可跨多个 Spate 数据块和 UDP 数
 
 TLS 校验业务记录完整性、身份和连接内记录序列；篡改密文或把旧连接的应用记录重放到新连接不能生成已认证业务内容。抓包搜索不含明文只能辅助检查，不能替代 TLS 协议、证书和负面测试。
 
-IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.4.2026122716` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
+IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测仍可见，主动攻击者仍能干扰它们、制造丢弃或占用握手资源。固定 HELLO 标记、`TLS_READY` 与由本地端口哈希得到的 CID 不承担认证。`spate-udp 0.5.2026122910` 的原生边界在安全模式下依然存在，必须与 TLS 保护范围一并评估：
 
 - **连接迁移无路径校验**：携带已存在 CID 的合法数据报只要源地址变化，上游立即更新 `peer_addr`；Lynn 在线表/广播/`InputBufVO` 地址仍以握手初始 `SocketAddr` 为键。TLS 会话不因地址变化重新认证，业务若按地址授权必须自行评估。
 - **接收窗口按字节流控**：每连接窗口受 `max_conn_recv_bytes` 与全局预算约束，慢读端通过窗口背压；但窗口不限制已缓存消息/分块数量，应用仍应使用有界下游队列并在满时停止读取。

@@ -310,6 +310,7 @@ async fn tls_read_timeout_closes_idle_authenticated_connection() {
     for cert in rustls_pemfile::certs(&mut cert_pem.as_slice()) {
         roots.add(cert.unwrap()).unwrap();
     }
+    #[allow(deprecated)]
     let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

@@ -47,12 +47,12 @@ fn mux_spate_config() -> SpateConfig {
     config.endpoint.ack_delay = Duration::from_millis(1);
     config.endpoint.idle_timeout = Some(Duration::from_secs(2));
     config.flush_timeout = Some(Duration::from_secs(2));
-    // Route method 0 to stream 9 to prove heartbeat (constructor_id=2, method_id=0)
-    // still stays on default stream 1.
+    // Route method 0 to stream 12 to prove heartbeat (constructor_id=2, method_id=0)
+    // still stays on default stream 0.
     config
-        .with_stream_route(0, 9)
-        .with_stream_route(2, 2)
-        .with_stream_route(3, 3)
+        .with_stream_route(0, 12)
+        .with_stream_route(2, 4)
+        .with_stream_route(3, 8)
 }
 
 #[derive(Clone)]
@@ -657,12 +657,12 @@ async fn client_state_generations_reconnect_and_server_drain_cancels_half_handsh
         ConnectionState::Connected { generation: 1 }
     );
 
-    // Start an incomplete half-handshake peer (opens only stream 1 and stalls).
+    // Start an incomplete half-handshake peer (opens only stream 0 and stalls).
     let stall_ep = spate_udp::Endpoint::bind_with_config("127.0.0.1:0", spate.endpoint.clone())
         .await
         .unwrap();
     let stall_conn = stall_ep.connect(addr, 12345).await.unwrap();
-    let _stall_s1 = stall_conn.open_stream(1).await.unwrap();
+    let _stall_s1 = stall_conn.open_stream(0).await.unwrap();
     sleep(Duration::from_millis(50)).await;
 
     // Server drain must cancel the pending half-handshake and cleanly close the live mux session.
