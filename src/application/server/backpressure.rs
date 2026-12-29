@@ -8,14 +8,14 @@ use std::{
 
 use bytes::Bytes;
 use tokio::{
-    sync::{Notify, mpsc::error::TrySendError, watch},
+    sync::{Notify, mpsc::error::TrySendError},
     time::Instant,
 };
 use tracing::{error, warn};
 
 use crate::{
     application::server::{
-        lynn_user::{LastActive, LynnUserSignal, ResponseFrame, now_millis},
+        lynn_user::{LynnUserSignal, ResponseFrame, now_millis},
         server_tasks::ServerTasks,
     },
     infrastructure::metrics::metrics::{
@@ -91,12 +91,14 @@ struct AlignedAtomic(AtomicUsize);
 /// Waiter-tracked `Notify` with a monotonic release epoch for bounded
 /// one-by-one relay wakeups (eliminates thundering herd while preventing
 /// head-of-line starvation when a large waiter cannot fit a small release).
-#[repr(align(64))]
 struct FairNotify {
     waiters: AtomicUsize,
     epoch: AtomicU64,
     notify: Notify,
 }
+
+#[repr(align(64))]
+struct AlignedFairNotify(FairNotify);
 
 impl FairNotify {
     fn new() -> Self {
@@ -145,7 +147,7 @@ pub(crate) struct ResponseQuota {
     global_limit: usize,
     threshold: usize,
     global_used: AlignedAtomic,
-    global_notify: FairNotify,
+    global_notify: AlignedFairNotify,
     borrow_waiters: AlignedAtomic,
     borrow_notify: Notify,
 }
@@ -175,17 +177,20 @@ impl ResponseQuota {
             global_limit,
             threshold: global_limit / 4 * 3,
             global_used: AlignedAtomic(AtomicUsize::new(0)),
-            global_notify: FairNotify::new(),
+            global_notify: AlignedFairNotify(FairNotify::new()),
             borrow_waiters: AlignedAtomic(AtomicUsize::new(0)),
             borrow_notify: Notify::new(),
         })
     }
 
-    pub(crate) fn connection_state(self: &Arc<Self>) -> Arc<ConnectionQuota> {
+    pub(crate) fn connection_state(self: &Arc<Self>, last_active: u64) -> Arc<ConnectionQuota> {
         Arc::new(ConnectionQuota {
             quota: self.clone(),
             used: AtomicUsize::new(0),
             frames: AtomicUsize::new(0),
+            last_active: AtomicU64::new(last_active),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            closed_notify: Notify::new(),
             notify: FairNotify::new(),
             #[cfg(test)]
             wake_count: AtomicUsize::new(0),
@@ -228,7 +233,7 @@ impl ResponseQuota {
         {
             self.borrow_notify.notify_waiters();
         }
-        self.global_notify.notify_release();
+        self.global_notify.0.notify_release();
     }
 
     #[inline(always)]
@@ -357,7 +362,7 @@ impl ResponseQuota {
     #[inline(always)]
     fn relay_global_if_capacity(&self) {
         if self.global_used.0.load(Ordering::Relaxed) < self.global_limit {
-            self.global_notify.relay_one();
+            self.global_notify.0.relay_one();
         }
     }
 
@@ -368,8 +373,8 @@ impl ResponseQuota {
         epoch_seen: &mut u64,
         last_error: &mut QuotaError,
     ) -> Result<ResponseByteGuard, ReserveFailure> {
-        let _w = WaiterGuard::enter(&self.global_notify.waiters);
-        let notified = self.global_notify.notify.notified();
+        let _w = WaiterGuard::enter(&self.global_notify.0.waiters);
+        let notified = self.global_notify.0.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         // Establish Dekker ordering with `release_batch` / `rollback_global`:
@@ -390,7 +395,7 @@ impl ResponseQuota {
         notified.await;
         #[cfg(test)]
         conn.wake_count.fetch_add(1, Ordering::Relaxed);
-        let cur_epoch = self.global_notify.epoch();
+        let cur_epoch = self.global_notify.0.epoch();
         match self.try_reserve_inner(conn, bytes, false) {
             Ok(guard) => {
                 self.relay_global_if_capacity();
@@ -526,7 +531,7 @@ impl ResponseQuota {
         conn: &Arc<ConnectionQuota>,
         bytes: usize,
         timeout: Option<Duration>,
-        last_active: &LastActive,
+        last_active: &AtomicU64,
     ) -> Result<ResponseByteGuard, QuotaError> {
         let initial = match self.try_reserve_inner(conn, bytes, false) {
             Ok(guard) => return Ok(guard),
@@ -588,9 +593,51 @@ pub(crate) struct ConnectionQuota {
     quota: Arc<ResponseQuota>,
     used: AtomicUsize,
     frames: AtomicUsize,
+    last_active: AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+    closed_notify: Notify,
     notify: FairNotify,
     #[cfg(test)]
     wake_count: AtomicUsize,
+}
+
+impl ConnectionQuota {
+    #[inline(always)]
+    pub(crate) fn quota(&self) -> &Arc<ResponseQuota> {
+        &self.quota
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_active(&self) -> &AtomicU64 {
+        &self.last_active
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_closed(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.closed_notify.notify_waiters();
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn closed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.closed_notify.notified()
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        loop {
+            let notified = self.closed_notify.notified();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -630,9 +677,6 @@ impl Drop for ResponseByteGuard {
 pub(crate) struct ResponseTarget {
     pub(crate) sender: tokio::sync::mpsc::Sender<LynnUserSignal>,
     pub(crate) conn: Arc<ConnectionQuota>,
-    pub(crate) quota: Arc<ResponseQuota>,
-    pub(crate) close: watch::Sender<bool>,
-    pub(crate) last_active: LastActive,
     pub(crate) tasks: ServerTasks,
 }
 
@@ -642,7 +686,7 @@ pub(crate) struct ResponseTarget {
 pub(crate) async fn wait_with_heartbeat<F, T>(
     future: F,
     deadline: Option<Instant>,
-    last_active: &LastActive,
+    last_active: &AtomicU64,
 ) -> Option<T>
 where
     F: std::future::Future<Output = T>,
@@ -682,7 +726,7 @@ impl ResponseTarget {
 
     pub(crate) fn try_enqueue_batched(&self, bytes: Bytes) -> Result<(), TryEnqueueOwnedError> {
         let len = bytes.len();
-        let guard = match self.quota.try_reserve_batched(&self.conn, len) {
+        let guard = match self.conn.quota.try_reserve_batched(&self.conn, len) {
             Ok(guard) => guard,
             Err(_) => return Err(TryEnqueueOwnedError::Full(bytes)),
         };
@@ -722,9 +766,9 @@ impl ResponseTarget {
         F: FnOnce() -> Bytes,
     {
         let guard = if batched {
-            self.quota.try_reserve_batched(&self.conn, encoded_len)
+            self.conn.quota.try_reserve_batched(&self.conn, encoded_len)
         } else {
-            self.quota.try_reserve(&self.conn, encoded_len)
+            self.conn.quota.try_reserve(&self.conn, encoded_len)
         }
         .map_err(|_| TryEnqueueError::Full)?;
         match self.sender.try_reserve() {
@@ -762,7 +806,7 @@ impl ResponseTarget {
             TimeoutAction::Disconnect => {
                 METRICS.messages.backpressure_timeout_disconnect_total.inc();
                 warn!("{msg}; disconnecting slow connection");
-                self.close.send_replace(true);
+                self.conn.mark_closed();
                 self.tasks.record_failure();
                 EnqueueOutcome::TimedOutDisconnect
             },
@@ -800,8 +844,9 @@ impl ResponseTarget {
         let deadline = timeout.map(|duration| Instant::now() + duration);
         let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let guard = match self
+            .conn
             .quota
-            .acquire(&self.conn, encoded_len, rem, &self.last_active)
+            .acquire(&self.conn, encoded_len, rem, self.conn.last_active())
             .await
         {
             Ok(guard) => guard,
@@ -836,7 +881,7 @@ impl ResponseTarget {
         METRICS.messages.backpressure_wait_total.inc();
         let wait_started = Instant::now();
         let reserved =
-            wait_with_heartbeat(self.sender.reserve(), deadline, &self.last_active).await;
+            wait_with_heartbeat(self.sender.reserve(), deadline, self.conn.last_active()).await;
         METRICS
             .messages
             .backpressure_wait_seconds
@@ -862,7 +907,7 @@ impl ResponseTarget {
     }
 
     pub(crate) async fn enqueue_legacy(&self, bytes: Bytes) -> EnqueueOutcome {
-        let guard = match self.quota.try_reserve(&self.conn, bytes.len()) {
+        let guard = match self.conn.quota.try_reserve(&self.conn, bytes.len()) {
             Ok(guard) => guard,
             Err(_) => {
                 METRICS.messages.dropped_total.inc();
@@ -939,29 +984,26 @@ mod tests {
     ) -> (
         ResponseTarget,
         tokio::sync::mpsc::Receiver<LynnUserSignal>,
-        watch::Receiver<bool>,
+        Arc<ConnectionQuota>,
     ) {
         let (sender, receiver) = channel(channel_size);
-        let (close, closed) = watch::channel(false);
+        let conn = quota.connection_state(now_millis());
         let (_owner, tasks) = crate::application::server::server_tasks::ServerTasks::new();
         (
             ResponseTarget {
                 sender,
-                conn: quota.connection_state(),
-                quota: quota.clone(),
-                close,
-                last_active: new_last_active(),
+                conn: conn.clone(),
                 tasks,
             },
             receiver,
-            closed,
+            conn,
         )
     }
 
     #[tokio::test]
     async fn quota_enforces_base_hard_borrow_and_single_frame_exception() {
         let quota = ResponseQuota::new(100, 200, 1000);
-        let first = quota.connection_state();
+        let first = quota.connection_state(now_millis());
         let guard = quota.try_reserve(&first, 150).expect("within hard limit");
         assert_eq!(
             quota.try_reserve(&first, 100).err().unwrap(),
@@ -972,14 +1014,14 @@ mod tests {
         // Borrowing stops once global usage reaches 75% (750 bytes).
         let holders: Vec<_> = (0..3)
             .map(|_| {
-                let conn = quota.connection_state();
+                let conn = quota.connection_state(now_millis());
                 (conn.clone(), quota.try_reserve(&conn, 200).expect("borrow"))
             })
             .collect();
         assert!(holders.iter().map(|(_, guard)| guard.bytes).sum::<usize>() == 600);
-        let fourth = quota.connection_state();
+        let fourth = quota.connection_state(now_millis());
         let guard = quota.try_reserve(&fourth, 200).expect("below threshold");
-        let fifth = quota.connection_state();
+        let fifth = quota.connection_state(now_millis());
         let small = quota.try_reserve(&fifth, 1).expect("base limit fits");
         assert_eq!(
             quota.try_reserve(&fifth, 100).err().unwrap(),
@@ -991,7 +1033,7 @@ mod tests {
         drop(holders);
 
         // An empty connection may admit one valid frame larger than the current limit.
-        let large = quota.connection_state();
+        let large = quota.connection_state(now_millis());
         let guard = quota
             .try_reserve(&large, 900)
             .expect("single frame exception");
@@ -1005,7 +1047,7 @@ mod tests {
     #[tokio::test]
     async fn global_full_times_out_dropping_response_without_closing_connection() {
         let quota = ResponseQuota::new(100, 200, 250);
-        let holder = quota.connection_state();
+        let holder = quota.connection_state(now_millis());
         let guard = quota
             .try_reserve(&holder, 250)
             .expect("fills global budget");
@@ -1019,7 +1061,7 @@ mod tests {
             )
             .await;
         assert_eq!(outcome, EnqueueOutcome::TimedOutDrop);
-        assert!(!*closed.borrow());
+        assert!(!closed.is_closed());
         assert!(METRICS.messages.backpressure_timeout_drop_total.get() > before);
         drop(guard);
         let outcome = target
@@ -1052,7 +1094,7 @@ mod tests {
             )
             .await;
         assert_eq!(outcome, EnqueueOutcome::TimedOutDisconnect);
-        assert!(*closed.borrow());
+        assert!(closed.is_closed());
         drop(held);
 
         let (target, _receiver, closed) = make_target(&quota, 4);
@@ -1067,7 +1109,7 @@ mod tests {
             )
             .await;
         assert_eq!(outcome, EnqueueOutcome::TimedOutDrop);
-        assert!(!*closed.borrow());
+        assert!(!closed.is_closed());
         drop(held);
     }
 
@@ -1159,7 +1201,7 @@ mod tests {
     #[tokio::test]
     async fn unrelated_connection_release_does_not_spuriously_wake_connection_full_waiter() {
         let quota = ResponseQuota::new(100, 200, 1000);
-        let conn_a = quota.connection_state();
+        let conn_a = quota.connection_state(now_millis());
         let (target_b, mut rx_b, _closed_b) = make_target(&quota, 4);
         let held_b = quota
             .try_reserve(&target_b.conn, 200)
@@ -1222,8 +1264,8 @@ mod tests {
         // base = 1 MiB, hard = 4 MiB, global = 12 MiB (75% threshold = 9 MiB).
         let quota = ResponseQuota::new(MIB, 4 * MIB, 12 * MIB);
         let (target_a, mut rx_a, _closed_a) = make_target(&quota, 4);
-        let conn_b = quota.connection_state();
-        let conn_c = quota.connection_state();
+        let conn_b = quota.connection_state(now_millis());
+        let conn_c = quota.connection_state(now_millis());
 
         // A occupies 1 MiB (base), B occupies 4 MiB, C occupies 4 MiB -> global = 9 MiB (>= 75%).
         let held_a = quota.try_reserve(&target_a.conn, MIB).expect("A base");
@@ -1273,7 +1315,7 @@ mod tests {
     async fn large_release_cascades_to_small_waiters_without_hol_starvation() {
         // Part 1: One large release wakes multiple smaller global waiters via relay.
         let quota = ResponseQuota::new(1000, 1000, 1000);
-        let holder = quota.connection_state();
+        let holder = quota.connection_state(now_millis());
         let held = quota.try_reserve(&holder, 900).expect("hold 900");
 
         let mut handles = Vec::new();
@@ -1308,8 +1350,8 @@ mod tests {
         assert_eq!(quota.global_used(), 0);
 
         // Part 2: A large head-of-line waiter must not starve a smaller waiter behind it.
-        let h1 = quota.connection_state();
-        let h2 = quota.connection_state();
+        let h1 = quota.connection_state(now_millis());
+        let h2 = quota.connection_state(now_millis());
         let g1 = quota.try_reserve(&h1, 800).expect("hold 800");
         let g2 = quota.try_reserve(&h2, 100).expect("hold 100");
 
@@ -1365,7 +1407,7 @@ mod tests {
     #[tokio::test]
     async fn enqueue_wait_with_defers_encoding_and_restores_quota_on_cancel_or_timeout() {
         let quota = ResponseQuota::new(100, 200, 200);
-        let holder = quota.connection_state();
+        let holder = quota.connection_state(now_millis());
         let held = quota.try_reserve(&holder, 200).expect("fill global");
 
         let encode_calls = Arc::new(AtomicUsize::new(0));
@@ -1422,7 +1464,7 @@ mod tests {
         );
         drop(held);
         assert_eq!(quota.global_used(), 0);
-        assert_eq!(quota.global_notify.waiters.load(Ordering::SeqCst), 0);
+        assert_eq!(quota.global_notify.0.waiters.load(Ordering::SeqCst), 0);
         assert_eq!(quota.borrow_waiters.0.load(Ordering::SeqCst), 0);
 
         // Also verify cancellation while waiting for a full channel slot releases byte quota.
@@ -1493,7 +1535,9 @@ mod tests {
         // Stress all three wait partitions: GlobalFull, ConnectionFull, and ConnectionBorrowBlocked.
         // base = 100, hard = 200, global = 400 (75% borrow threshold = 300).
         let quota = ResponseQuota::new(100, 200, 400);
-        let conns: Vec<_> = (0..6).map(|_| quota.connection_state()).collect();
+        let conns: Vec<_> = (0..6)
+            .map(|_| quota.connection_state(now_millis()))
+            .collect();
         let last_active = new_last_active();
 
         let mut handles = Vec::new();
@@ -1527,7 +1571,7 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(quota.global_used(), 0);
-        assert_eq!(quota.global_notify.waiters.load(Ordering::SeqCst), 0);
+        assert_eq!(quota.global_notify.0.waiters.load(Ordering::SeqCst), 0);
         assert_eq!(quota.borrow_waiters.0.load(Ordering::SeqCst), 0);
         for conn in &conns {
             assert_eq!(conn.used.load(Ordering::SeqCst), 0);

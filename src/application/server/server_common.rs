@@ -18,7 +18,7 @@ use crate::application::server::{
         wait_with_heartbeat,
     },
     connection_session::ConnectionSession,
-    lynn_user::{ClientsStructType, LastActive, LynnUser, now_millis},
+    lynn_user::{ClientsStructType, LynnUser, now_millis},
     server_tasks::{RequestWork, ServerTasks},
     session_port::new_session_handle,
 };
@@ -119,17 +119,16 @@ pub(super) async fn spawn_check_heart(
         let now = now_millis();
 
         for entry in clients.iter() {
-            let last_communicate_time = entry.value().get_last_communicate_time();
-            let last = last_communicate_time.load(Ordering::Relaxed);
+            let last = entry.value().last_active_ms();
             if now.saturating_sub(last) > timeout_ms {
-                remove_list.push((*entry.key(), last_communicate_time));
+                remove_list.push((*entry.key(), entry.value().connection_quota()));
             }
         }
 
         for (addr, identity) in remove_list {
             if clients
                 .remove_if(&addr, |_, user| {
-                    Arc::ptr_eq(&user.get_last_communicate_time(), &identity)
+                    Arc::ptr_eq(&user.connection_quota(), &identity)
                 })
                 .is_some()
             {
@@ -199,12 +198,12 @@ const ACTIVITY_REFRESH_INTERVAL_MS: u64 = 1_000;
 
 #[inline]
 fn maybe_refresh_business_activity(
-    last_communicate_time: &LastActive,
+    last_active: &std::sync::atomic::AtomicU64,
     last_activity_refresh_ms: &mut u64,
 ) {
     let now = now_millis();
     if now.saturating_sub(*last_activity_refresh_ms) >= ACTIVITY_REFRESH_INTERVAL_MS {
-        last_communicate_time.store(now, Ordering::Relaxed);
+        last_active.store(now, Ordering::Relaxed);
         *last_activity_refresh_ms = now;
     }
 }
@@ -267,6 +266,25 @@ enum InlineEnqueue {
     },
 }
 
+/// Immutable server-wide configuration and shared handles passed to every connection.
+///
+/// Bundling these into a single `Arc<ServerConnectionContext>` replaces ~10 per-connection
+/// parameters on `read_connection`, drastically shrinking each connection's resident Future
+/// state machine without changing runtime behavior.
+pub(crate) struct ServerConnectionContext {
+    pub(crate) clients: ClientsStructType,
+    pub(crate) lynn_router: Arc<LynnRouter>,
+    pub(crate) states: Arc<StateRegistry>,
+    pub(crate) task_slots: Arc<Semaphore>,
+    pub(crate) tasks: ServerTasks,
+    pub(crate) backpressure: Backpressure,
+    pub(crate) process_limit: usize,
+    pub(crate) read_timeout_secs: u64,
+    pub(crate) max_receive_bytes_size: usize,
+    pub(crate) message_header_mark: u16,
+    pub(crate) message_tail_mark: u16,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal pipeline helpers mirror the dispatch context"
@@ -275,17 +293,15 @@ fn try_finish_inline_sync(
     result: HandlerResult,
     self_addr: SocketAddr,
     self_target: &ResponseTarget,
-    message_header_mark: u16,
-    message_tail_mark: u16,
-    tasks: &ServerTasks,
+    ctx: &ServerConnectionContext,
     encode_buf: &mut BytesMut,
     expect_more_frames: bool,
     admission: std::sync::RwLockReadGuard<'_, bool>,
 ) -> InlineEnqueue {
     let Some((response, result)) = encode_into_response(
         result,
-        message_header_mark,
-        message_tail_mark,
+        ctx.message_header_mark,
+        ctx.message_tail_mark,
         encode_buf,
         expect_more_frames,
     ) else {
@@ -304,12 +320,12 @@ fn try_finish_inline_sync(
             },
             Err(TryEnqueueOwnedError::Closed) => {
                 METRICS.messages.dropped_total.inc();
-                tasks.record_failure();
+                ctx.tasks.record_failure();
                 drop(admission);
                 return InlineEnqueue::Done;
             },
             Err(TryEnqueueOwnedError::Full(response)) => {
-                let work = tasks.request();
+                let work = ctx.tasks.request();
                 drop(admission);
                 return InlineEnqueue::PendingSelf {
                     frame: response,
@@ -318,7 +334,7 @@ fn try_finish_inline_sync(
             },
         }
     }
-    let work = tasks.request();
+    let work = ctx.tasks.request();
     drop(admission);
     InlineEnqueue::PendingMulti {
         frame: response,
@@ -327,24 +343,18 @@ fn try_finish_inline_sync(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal pipeline helpers mirror the dispatch context"
-)]
 async fn complete_pending_inline(
     pending: InlineEnqueue,
     self_addr: SocketAddr,
     self_target: &ResponseTarget,
-    clients: &ClientsStructType,
-    tasks: &ServerTasks,
+    ctx: &ServerConnectionContext,
     process_permit: OwnedSemaphorePermit,
-    backpressure: &Backpressure,
 ) {
     match pending {
         InlineEnqueue::Done => drop(process_permit),
-        InlineEnqueue::PendingSelf { frame, work } => match backpressure.policy {
+        InlineEnqueue::PendingSelf { frame, work } => match ctx.backpressure.policy {
             BackpressurePolicy::Wait => {
-                let _ = self_target.enqueue(frame, backpressure).await;
+                let _ = self_target.enqueue(frame, &ctx.backpressure).await;
                 drop(process_permit);
                 work.complete();
             },
@@ -352,10 +362,10 @@ async fn complete_pending_inline(
                 spawn_pending_send(
                     vec![self_target.clone()],
                     frame,
-                    tasks,
+                    &ctx.tasks,
                     process_permit,
                     work,
-                    backpressure.clone(),
+                    ctx.backpressure.clone(),
                 );
             },
         },
@@ -365,11 +375,13 @@ async fn complete_pending_inline(
                 let target = if target_addr == self_addr {
                     Some(self_target.clone())
                 } else {
-                    clients.get(&target_addr).map(|user| user.response_target())
+                    ctx.clients
+                        .get(&target_addr)
+                        .map(|user| user.response_target())
                 };
                 let Some(target) = target else {
                     METRICS.messages.dropped_total.inc();
-                    tasks.record_failure();
+                    ctx.tasks.record_failure();
                     warn!(
                         "Failed to find the client correctly, message sending is invalid , target-addr:{target_addr}"
                     );
@@ -377,15 +389,15 @@ async fn complete_pending_inline(
                 };
                 match target.try_enqueue(frame.clone()) {
                     Ok(()) => {},
-                    Err(TryEnqueueError::Full) => match backpressure.policy {
+                    Err(TryEnqueueError::Full) => match ctx.backpressure.policy {
                         BackpressurePolicy::Wait => {
-                            let _ = target.enqueue(frame.clone(), backpressure).await;
+                            let _ = target.enqueue(frame.clone(), &ctx.backpressure).await;
                         },
                         BackpressurePolicy::Drop => blocked.push(target),
                     },
                     Err(TryEnqueueError::Closed) => {
                         METRICS.messages.dropped_total.inc();
-                        tasks.record_failure();
+                        ctx.tasks.record_failure();
                     },
                 }
             }
@@ -396,10 +408,10 @@ async fn complete_pending_inline(
                 spawn_pending_send(
                     blocked,
                     frame,
-                    tasks,
+                    &ctx.tasks,
                     process_permit,
                     work,
-                    backpressure.clone(),
+                    ctx.backpressure.clone(),
                 );
             }
         },
@@ -414,7 +426,6 @@ fn spawn_pending_send(
     work: RequestWork,
     backpressure: Backpressure,
 ) {
-    let request_tasks = tasks.clone();
     tasks.spawn(async move {
         for target in senders {
             let _ = target.enqueue(frame.clone(), &backpressure).await;
@@ -424,43 +435,36 @@ fn spawn_pending_send(
     });
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal pipeline helpers mirror the dispatch context"
-)]
 fn spawn_deferred_result<F>(
     fut: F,
-    task_slots: &Arc<Semaphore>,
-    clients: &ClientsStructType,
-    marks: (u16, u16),
-    tasks: &ServerTasks,
+    ctx: &Arc<ServerConnectionContext>,
     owned_proc: OwnedSemaphorePermit,
     work: RequestWork,
-    backpressure: Backpressure,
 ) where
     F: std::future::Future<Output = crate::Result<HandlerResult>> + Send + 'static,
 {
-    let (task_slots, clients, request_tasks) = (task_slots.clone(), clients.clone(), tasks.clone());
+    let ctx = Arc::clone(ctx);
+    let tasks = ctx.tasks.clone();
     tasks.spawn(async move {
-        let Ok(_task_permit) = task_slots.acquire_owned().await else {
+        let Ok(_task_permit) = Arc::clone(&ctx.task_slots).acquire_owned().await else {
             return;
         };
         match fut.await {
             Ok(result) => {
                 check_handler_result(
                     result,
-                    clients,
-                    marks.0,
-                    marks.1,
-                    &request_tasks,
-                    &backpressure,
+                    ctx.clients.clone(),
+                    ctx.message_header_mark,
+                    ctx.message_tail_mark,
+                    &ctx.tasks,
+                    &ctx.backpressure,
                 )
                 .await;
             },
             Err(error) => {
                 METRICS.messages.dropped_total.inc();
                 error!("Request middleware failed: {error}");
-                request_tasks.record_failure();
+                ctx.tasks.record_failure();
             },
         }
         drop(owned_proc);
@@ -477,7 +481,7 @@ enum PermitAcquisition {
 async fn wait_for_process_permit(
     process_permit: &Arc<Semaphore>,
     backpressure: &Backpressure,
-    last_active: &LastActive,
+    last_active: &std::sync::atomic::AtomicU64,
     addr: SocketAddr,
 ) -> PermitAcquisition {
     METRICS.messages.backpressure_wait_total.inc();
@@ -629,28 +633,22 @@ fn dispatch_with_permit_sync<'a>(
     method_id: u16,
     input_buf_vo: InputBufVO,
     proc_permit: SyncProcessPermit<'a>,
-    task_slots: &Arc<Semaphore>,
     self_target: &ResponseTarget,
-    clients: &ClientsStructType,
     handler_method: RouteRef<'_>,
-    states: &Arc<StateRegistry>,
-    tasks: &ServerTasks,
+    ctx: &Arc<ServerConnectionContext>,
     session: &SessionHandle,
-    message_header_mark: u16,
-    message_tail_mark: u16,
     encode_buf: &mut BytesMut,
     expect_more_frames: bool,
-    backpressure: &Backpressure,
 ) -> SyncDispatchOutcome<'a> {
-    let Some(admission) = tasks.try_admit() else {
+    let Some(admission) = ctx.tasks.try_admit() else {
         return SyncDispatchOutcome::Done(None);
     };
 
     if !handler_method.as_route().has_middleware() {
         let param_ctx = ParamContext {
             input_buf_vo: &input_buf_vo,
-            clients: Some(clients as &dyn ClientsDirectorySource),
-            states,
+            clients: Some(&ctx.clients as &dyn ClientsDirectorySource),
+            states: &ctx.states,
             method_id,
             peer_addr: addr,
             session,
@@ -674,9 +672,7 @@ fn dispatch_with_permit_sync<'a>(
                     result,
                     addr,
                     self_target,
-                    message_header_mark,
-                    message_tail_mark,
-                    tasks,
+                    ctx,
                     encode_buf,
                     expect_more_frames,
                     admission,
@@ -691,7 +687,7 @@ fn dispatch_with_permit_sync<'a>(
                 }
             },
             Ok(Err((guard, fut))) => {
-                let work = tasks.request();
+                let work = ctx.tasks.request();
                 drop(admission);
                 spawn_deferred_result(
                     async move {
@@ -699,19 +695,15 @@ fn dispatch_with_permit_sync<'a>(
                         drop(guard);
                         Ok(res)
                     },
-                    task_slots,
-                    clients,
-                    (message_header_mark, message_tail_mark),
-                    tasks,
+                    ctx,
                     proc_permit.into_owned(),
                     work,
-                    backpressure.clone(),
                 );
                 SyncDispatchOutcome::Spawned
             },
             Err(_) => {
                 error!("Handler task panicked on initial poll");
-                tasks.record_failure();
+                ctx.tasks.record_failure();
                 SyncDispatchOutcome::Done(None)
             },
         };
@@ -719,14 +711,14 @@ fn dispatch_with_permit_sync<'a>(
 
     let route_arc = handler_method.as_arc();
     let clients_context = if route_arc.needs_clients() {
-        ClientsContext::new(Arc::clone(clients) as ClientsDirectoryRef)
+        ClientsContext::new(Arc::clone(&ctx.clients) as ClientsDirectoryRef)
     } else {
         ClientsContext::new_none()
     };
     let request = MiddlewareRequest::from_parts(
         input_buf_vo,
         clients_context,
-        states.clone(),
+        ctx.states.clone(),
         method_id,
         addr,
         session.clone(),
@@ -742,9 +734,7 @@ fn dispatch_with_permit_sync<'a>(
                 result,
                 addr,
                 self_target,
-                message_header_mark,
-                message_tail_mark,
-                tasks,
+                ctx,
                 encode_buf,
                 expect_more_frames,
                 admission,
@@ -761,27 +751,18 @@ fn dispatch_with_permit_sync<'a>(
         Ok(Poll::Ready(Err(error))) => {
             METRICS.messages.dropped_total.inc();
             error!("Request middleware failed: {error}");
-            tasks.record_failure();
+            ctx.tasks.record_failure();
             SyncDispatchOutcome::Done(proc_permit.into_reusable())
         },
         Err(_) => {
             error!("Handler task panicked on initial poll");
-            tasks.record_failure();
+            ctx.tasks.record_failure();
             SyncDispatchOutcome::Done(None)
         },
         Ok(Poll::Pending) => {
-            let work = tasks.request();
+            let work = ctx.tasks.request();
             drop(admission);
-            spawn_deferred_result(
-                fut,
-                task_slots,
-                clients,
-                (message_header_mark, message_tail_mark),
-                tasks,
-                proc_permit.into_owned(),
-                work,
-                backpressure.clone(),
-            );
+            spawn_deferred_result(fut, ctx, proc_permit.into_owned(), work);
             SyncDispatchOutcome::Spawned
         },
     }
@@ -796,18 +777,11 @@ fn drain_ready_frames(
     received_in_chunk: &mut u64,
     addr: SocketAddr,
     process_permit: &Arc<Semaphore>,
-    task_slots: &Arc<Semaphore>,
     self_target: &ResponseTarget,
-    clients: &ClientsStructType,
-    lynn_router: &LynnRouter,
-    states: &Arc<StateRegistry>,
-    tasks: &ServerTasks,
+    ctx: &Arc<ServerConnectionContext>,
     session: &SessionHandle,
-    message_header_mark: u16,
-    message_tail_mark: u16,
     encode_buf: &mut BytesMut,
-    backpressure: &Backpressure,
-    last_communicate_time: &LastActive,
+    last_communicate_time: &std::sync::atomic::AtomicU64,
     last_activity_refresh_ms: &mut u64,
 ) -> FrameStep {
     let _metrics_guard = BatchMetricsGuard::new();
@@ -822,7 +796,7 @@ fn drain_ready_frames(
             Err(error) => {
                 METRICS.messages.invalid_total.inc();
                 warn!("Invalid frame from {addr}: {error}");
-                tasks.record_failure();
+                ctx.tasks.record_failure();
                 break FrameStep::InvalidFrame;
             },
         };
@@ -839,12 +813,12 @@ fn drain_ready_frames(
                 1 => {
                     if let Some(method_id) = input_buf_vo.get_method_id() {
                         saw_business_frame = true;
-                        let route = if lynn_router.is_frozen() {
-                            lynn_router
+                        let route = if ctx.lynn_router.is_frozen() {
+                            ctx.lynn_router
                                 .get_frozen_ref(method_id)
                                 .map(RouteRef::Borrowed)
                         } else {
-                            lynn_router
+                            ctx.lynn_router
                                 .get_handler_by_method_id(&method_id)
                                 .map(RouteRef::Owned)
                         };
@@ -853,7 +827,7 @@ fn drain_ready_frames(
                                 Some(permit) => permit,
                                 None => match process_permit.try_acquire() {
                                     Ok(permit) => permit,
-                                    Err(_) => match backpressure.policy {
+                                    Err(_) => match ctx.backpressure.policy {
                                         BackpressurePolicy::Drop => {
                                             METRICS.messages.dropped_total.inc();
                                             warn!("addr:{} PROCESS_PERMIT_SIZE is full", addr);
@@ -880,18 +854,12 @@ fn drain_ready_frames(
                                 method_id,
                                 input_buf_vo,
                                 proc_permit,
-                                task_slots,
                                 self_target,
-                                clients,
                                 handler_method,
-                                states,
-                                tasks,
+                                ctx,
                                 session,
-                                message_header_mark,
-                                message_tail_mark,
                                 encode_buf,
                                 big_buf.has_buffered_data(),
-                                backpressure,
                             ) {
                                 SyncDispatchOutcome::Done(reusable) => {
                                     cached_permit = reusable;
@@ -935,36 +903,28 @@ pub(crate) async fn add_client(
     clients: ClientsStructType,
     stream: LynnStream,
     addr: SocketAddr,
-    last_communicate_time: LastActive,
     mut permit: ConnectionPermits,
     write_timeout_secs: u64,
     system_channel_size: usize,
     tasks: ServerTasks,
     marks: (u16, u16),
-    backpressure: Backpressure,
+    backpressure: &Backpressure,
 ) -> Option<(TransportReadHalf, ResponseTarget, ConnectionSession)> {
     let admission = tasks.try_admit()?;
     if let Some(observation) = &mut permit.observation {
         observation.established = true;
     }
     let (read_half, write_half, observer) = split_transport(stream, tasks.connection());
-    let (lynn_user, writer, closed) = LynnUser::new(
+    let (lynn_user, writer) = LynnUser::new(
         write_half,
-        last_communicate_time.clone(),
         write_timeout_secs,
         system_channel_size,
         tasks.clone(),
-        backpressure.clone(),
-    );
-    let self_target = lynn_user.response_target();
-    let handle = new_session_handle(
-        &lynn_user,
-        observer,
-        closed.clone(),
-        tasks.clone(),
-        marks,
         backpressure,
     );
+    let self_target = lynn_user.response_target();
+    let conn = lynn_user.connection_quota();
+    let handle = new_session_handle(&lynn_user, observer, tasks.clone(), marks);
     clients.insert(addr, lynn_user);
     drop(admission);
     Some((
@@ -973,10 +933,9 @@ pub(crate) async fn add_client(
         ConnectionSession {
             handle,
             writer,
-            closed,
             clients,
             addr,
-            last_communicate_time,
+            conn,
             permit,
             tasks,
         },
@@ -993,29 +952,27 @@ async fn handle_wait_process_permit(
     input_buf_vo: InputBufVO,
     handler_method: Arc<Route>,
     process_permit: &Arc<Semaphore>,
-    task_slots: &Arc<Semaphore>,
     self_target: &ResponseTarget,
-    clients: &ClientsStructType,
-    states: &Arc<StateRegistry>,
-    tasks: &ServerTasks,
+    ctx: &Arc<ServerConnectionContext>,
     session_handle: &SessionHandle,
-    message_header_mark: u16,
-    message_tail_mark: u16,
     encode_buf: &mut BytesMut,
-    backpressure: &Backpressure,
-    last_communicate_time: &LastActive,
+    last_communicate_time: &std::sync::atomic::AtomicU64,
 ) -> bool {
-    let owned_proc =
-        match wait_for_process_permit(process_permit, backpressure, last_communicate_time, addr)
-            .await
-        {
-            PermitAcquisition::Acquired(permit) => permit,
-            PermitAcquisition::Dropped => return true,
-            PermitAcquisition::TimedOut => {
-                tasks.record_failure();
-                return false;
-            },
-        };
+    let owned_proc = match wait_for_process_permit(
+        process_permit,
+        &ctx.backpressure,
+        last_communicate_time,
+        addr,
+    )
+    .await
+    {
+        PermitAcquisition::Acquired(permit) => permit,
+        PermitAcquisition::Dropped => return true,
+        PermitAcquisition::TimedOut => {
+            ctx.tasks.record_failure();
+            return false;
+        },
+    };
     let pending = {
         let _metrics_guard = BatchMetricsGuard::new();
         match dispatch_with_permit_sync(
@@ -1023,18 +980,12 @@ async fn handle_wait_process_permit(
             method_id,
             input_buf_vo,
             SyncProcessPermit::Owned(owned_proc),
-            task_slots,
             self_target,
-            clients,
             RouteRef::Owned(handler_method),
-            states,
-            tasks,
+            ctx,
             session_handle,
-            message_header_mark,
-            message_tail_mark,
             encode_buf,
             false,
-            backpressure,
         ) {
             SyncDispatchOutcome::CompleteInline {
                 pending,
@@ -1044,16 +995,7 @@ async fn handle_wait_process_permit(
         }
     };
     if let Some((pending, owned_proc)) = pending {
-        complete_pending_inline(
-            pending,
-            addr,
-            self_target,
-            clients,
-            tasks,
-            owned_proc,
-            backpressure,
-        )
-        .await;
+        complete_pending_inline(pending, addr, self_target, ctx, owned_proc).await;
     }
     true
 }
@@ -1065,124 +1007,139 @@ async fn finish_and_close_connection(
     process_limit: usize,
 ) {
     let drain = ConnectionSession::finish_requests(process_permit, process_limit);
+    let conn = session.conn.clone();
     let drained = tokio::select! {
         biased;
         _ = tasks.draining() => true,
         _ = drain => true,
         _ = &mut session.writer => { tasks.record_failure(); false },
-        _ = session.closed.changed() => { tasks.record_failure(); false },
+        _ = conn.wait_closed() => { tasks.record_failure(); false },
     };
     if drained {
         session.close_writer().await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drain_and_maybe_handle(
+    big_buf: &mut BigBufReader,
+    received_in_chunk: &mut u64,
+    session: &ConnectionSession,
+    process_permit: &Arc<Semaphore>,
+    self_target: &ResponseTarget,
+    ctx: &Arc<ServerConnectionContext>,
+    encode_buf: &mut BytesMut,
+    last_activity_refresh_ms: &mut u64,
+) -> FrameStep {
+    drain_ready_frames(
+        big_buf,
+        received_in_chunk,
+        session.addr,
+        process_permit,
+        self_target,
+        ctx,
+        &session.handle,
+        encode_buf,
+        session.conn.last_active(),
+        last_activity_refresh_ms,
+    )
+}
+
 pub(crate) async fn read_connection(
     mut read_half: TransportReadHalf,
     self_target: ResponseTarget,
     process_permit: Arc<Semaphore>,
-    message_header_mark: u16,
-    message_tail_mark: u16,
-    lynn_router: Arc<LynnRouter>,
-    task_slots: Arc<Semaphore>,
-    states: Arc<StateRegistry>,
+    ctx: Arc<ServerConnectionContext>,
     mut session: ConnectionSession,
-    process_limit: usize,
-    read_timeout_secs: u64,
-    max_receive_bytes_size: usize,
-    backpressure: Backpressure,
 ) {
-    let read = async {
-        let mut big_buf = BigBufReader::with_max_receive_bytes_size(
-            message_header_mark,
-            message_tail_mark,
-            max_receive_bytes_size,
-        );
-        let mut encode_buf = BytesMut::new();
-        let mut last_activity_refresh_ms = session.last_communicate_time.load(Ordering::Relaxed);
+    let mut big_buf = BigBufReader::with_max_receive_bytes_size(
+        ctx.message_header_mark,
+        ctx.message_tail_mark,
+        ctx.max_receive_bytes_size,
+    );
+    let mut encode_buf = BytesMut::new();
+    let mut last_activity_refresh_ms = session.conn.last_active().load(Ordering::Relaxed);
 
-        'read_loop: loop {
-            let result = with_io_timeout(
-                read_timeout_secs,
+    let graceful = 'read_loop: loop {
+        let result = {
+            let mut read_io = std::pin::pin!(with_io_timeout(
+                ctx.read_timeout_secs,
                 big_buf.read_from_with_on_idle(&mut read_half, || {
                     encode_buf = BytesMut::new();
                 }),
-            )
+            ));
+            let mut draining_notified = std::pin::pin!(ctx.tasks.draining_notified());
+            let mut closed_notified = std::pin::pin!(session.conn.closed_notified());
+            let mut writer_done = false;
+            let race = std::future::poll_fn(|cx| {
+                // Register notify waiters before checking the flags so no wake can be lost.
+                let draining_ready = draining_notified.as_mut().poll(cx).is_ready();
+                if draining_ready || ctx.tasks.is_draining() {
+                    return Poll::Ready(None);
+                }
+                if let Poll::Ready(res) = read_io.as_mut().poll(cx) {
+                    return Poll::Ready(Some(res));
+                }
+                if std::pin::Pin::new(&mut session.writer).poll(cx).is_ready() {
+                    writer_done = true;
+                    return Poll::Ready(None);
+                }
+                let closed_ready = closed_notified.as_mut().poll(cx).is_ready();
+                if closed_ready || session.conn.is_closed() {
+                    writer_done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
             .await;
-            match result {
-                Ok(0) => break true,
-                Ok(_) => {
-                    let mut received_in_chunk = 0u64;
-                    loop {
-                        match drain_ready_frames(
-                            &mut big_buf,
-                            &mut received_in_chunk,
-                            session.addr,
-                            &process_permit,
-                            &task_slots,
-                            &self_target,
-                            &session.clients,
-                            &lynn_router,
-                            &states,
-                            &session.tasks,
-                            &session.handle,
-                            message_header_mark,
-                            message_tail_mark,
-                            &mut encode_buf,
-                            &backpressure,
-                            &session.last_communicate_time,
-                            &mut last_activity_refresh_ms,
-                        ) {
-                            FrameStep::Drained => break,
-                            FrameStep::InvalidFrame => {
-                                if received_in_chunk > 0 {
-                                    METRICS
-                                        .messages
-                                        .received_total
-                                        .inc_by(received_in_chunk as f64);
-                                }
-                                break 'read_loop false;
-                            },
-                            FrameStep::NeedsAsync(PendingFrameAction::CompleteInline {
-                                pending,
-                                owned_proc,
-                            }) => {
-                                Box::pin(complete_pending_inline(
-                                    pending,
-                                    session.addr,
-                                    &self_target,
-                                    &session.clients,
-                                    &session.tasks,
-                                    owned_proc,
-                                    &backpressure,
-                                ))
-                                .await;
-                            },
-                            FrameStep::NeedsAsync(PendingFrameAction::WaitProcessPermit {
-                                method_id,
-                                input_buf_vo,
-                                handler_method,
-                            }) => {
-                                let keep_reading = Box::pin(handle_wait_process_permit(
-                                    session.addr,
-                                    method_id,
-                                    input_buf_vo,
-                                    handler_method,
-                                    &process_permit,
-                                    &task_slots,
-                                    &self_target,
-                                    &session.clients,
-                                    &states,
-                                    &session.tasks,
-                                    &session.handle,
-                                    message_header_mark,
-                                    message_tail_mark,
-                                    &mut encode_buf,
-                                    &backpressure,
-                                    &session.last_communicate_time,
-                                ))
-                                .await;
-                                if !keep_reading {
+            match race {
+                Some(res) => res,
+                None if writer_done => {
+                    ctx.tasks.record_failure();
+                    break 'read_loop false;
+                },
+                None => break 'read_loop true,
+            }
+        };
+        match result {
+            Ok(0) => break true,
+            Ok(_) => {
+                let mut received_in_chunk = 0u64;
+                loop {
+                    match drain_and_maybe_handle(
+                        &mut big_buf,
+                        &mut received_in_chunk,
+                        &session,
+                        &process_permit,
+                        &self_target,
+                        &ctx,
+                        &mut encode_buf,
+                        &mut last_activity_refresh_ms,
+                    ) {
+                        FrameStep::Drained => break,
+                        FrameStep::InvalidFrame => {
+                            if received_in_chunk > 0 {
+                                METRICS
+                                    .messages
+                                    .received_total
+                                    .inc_by(received_in_chunk as f64);
+                            }
+                            break 'read_loop false;
+                        },
+                        FrameStep::NeedsAsync(action) => {
+                            let keep_reading = Box::pin(handle_pending_frame_action(
+                                action,
+                                &mut session,
+                                &self_target,
+                                &process_permit,
+                                &ctx,
+                                &mut encode_buf,
+                            ))
+                            .await;
+                            match keep_reading {
+                                PendingActionResult::Continue => {},
+                                PendingActionResult::Draining => break 'read_loop true,
+                                PendingActionResult::Stop => {
                                     if received_in_chunk > 0 {
                                         METRICS
                                             .messages
@@ -1190,43 +1147,93 @@ pub(crate) async fn read_connection(
                                             .inc_by(received_in_chunk as f64);
                                     }
                                     break 'read_loop false;
-                                }
-                            },
-                        }
+                                },
+                            }
+                        },
                     }
-                    if received_in_chunk > 0 {
-                        METRICS
-                            .messages
-                            .received_total
-                            .inc_by(received_in_chunk as f64);
-                    }
-                },
-                Err(e) => {
-                    error!("Failed to read from socket: {}", e.to_string());
-                    session.tasks.record_failure();
-                    break false;
-                },
-            }
+                }
+                if received_in_chunk > 0 {
+                    METRICS
+                        .messages
+                        .received_total
+                        .inc_by(received_in_chunk as f64);
+                }
+            },
+            Err(e) => {
+                error!("Failed to read from socket: {}", e.to_string());
+                ctx.tasks.record_failure();
+                break false;
+            },
         }
-    };
-    let graceful = tokio::select! {
-        biased;
-        _ = session.tasks.draining() => true,
-        graceful = read => graceful,
-        _ = &mut session.writer => { session.tasks.record_failure(); false },
-        _ = session.closed.changed() => { session.tasks.record_failure(); false },
     };
     if !graceful {
         return;
     }
-    let tasks = session.tasks.clone();
     Box::pin(finish_and_close_connection(
         &mut session,
-        &tasks,
+        &ctx.tasks,
         process_permit,
-        process_limit,
+        ctx.process_limit,
     ))
     .await;
+}
+
+enum PendingActionResult {
+    Continue,
+    Draining,
+    Stop,
+}
+
+async fn handle_pending_frame_action(
+    action: PendingFrameAction,
+    session: &mut ConnectionSession,
+    self_target: &ResponseTarget,
+    process_permit: &Arc<Semaphore>,
+    ctx: &Arc<ServerConnectionContext>,
+    encode_buf: &mut BytesMut,
+) -> PendingActionResult {
+    match action {
+        PendingFrameAction::CompleteInline {
+            pending,
+            owned_proc,
+        } => {
+            let step = complete_pending_inline(pending, session.addr, self_target, ctx, owned_proc);
+            let conn = session.conn.clone();
+            tokio::select! {
+                biased;
+                _ = ctx.tasks.draining() => PendingActionResult::Draining,
+                () = step => PendingActionResult::Continue,
+                _ = &mut session.writer => { ctx.tasks.record_failure(); PendingActionResult::Stop },
+                _ = conn.wait_closed() => { ctx.tasks.record_failure(); PendingActionResult::Stop },
+            }
+        },
+        PendingFrameAction::WaitProcessPermit {
+            method_id,
+            input_buf_vo,
+            handler_method,
+        } => {
+            let step = handle_wait_process_permit(
+                session.addr,
+                method_id,
+                input_buf_vo,
+                handler_method,
+                process_permit,
+                self_target,
+                ctx,
+                &session.handle,
+                encode_buf,
+                session.conn.last_active(),
+            );
+            let conn = session.conn.clone();
+            tokio::select! {
+                biased;
+                _ = ctx.tasks.draining() => PendingActionResult::Draining,
+                keep = step => if keep { PendingActionResult::Continue } else { PendingActionResult::Stop },
+                _ = &mut session.writer => { ctx.tasks.record_failure(); PendingActionResult::Stop },
+                _ = conn.wait_closed() => { ctx.tasks.record_failure(); PendingActionResult::Stop },
+            }
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1241,26 +1248,24 @@ mod tests {
         let (_owner, tasks) = ServerTasks::new();
         let addr: SocketAddr = "127.0.0.1:9177".parse().unwrap();
         let clients = Arc::new(DashMap::new());
-        let time = new_last_active();
         let limiter = Arc::new(ConnectionLimiter::new(0, 1));
         let permit = limiter.acquire(addr.ip()).await;
-        let (user, writer, closed) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             Box::new(tokio::io::sink()).into(),
-            time.clone(),
             0,
             64,
             tasks.clone(),
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         let self_target = user.response_target();
+        let conn = user.connection_quota();
         clients.insert(addr, user);
         let session = ConnectionSession {
             handle: SessionHandle::closed_for_test(),
             writer,
-            closed,
             clients: clients.clone(),
             addr,
-            last_communicate_time: time.clone(),
+            conn,
             permit: ConnectionPermits {
                 per_ip: permit,
                 global: None,
@@ -1269,25 +1274,31 @@ mod tests {
             tasks: tasks.clone(),
         };
         let (read, _peer) = tokio::io::duplex(64);
+        let ctx = Arc::new(ServerConnectionContext {
+            clients: clients.clone(),
+            lynn_router: Arc::new(LynnRouter::new()),
+            states: Arc::new(StateRegistry::new()),
+            task_slots: Arc::new(Semaphore::new(1)),
+            tasks: tasks.clone(),
+            backpressure: crate::application::server::backpressure::test_backpressure(),
+            process_limit: 1,
+            read_timeout_secs: 0,
+            max_receive_bytes_size: 16384,
+            message_header_mark: 9177,
+            message_tail_mark: 7719,
+        });
         let fut = read_connection(
             Box::new(read).into(),
             self_target,
             Arc::new(Semaphore::new(1)),
-            9177,
-            7719,
-            Arc::new(LynnRouter::new()),
-            Arc::new(Semaphore::new(1)),
-            Arc::new(StateRegistry::new()),
+            ctx,
             session,
-            1,
-            0,
-            16384,
-            crate::application::server::backpressure::test_backpressure(),
         );
         let fut_size = std::mem::size_of_val(&fut);
+        eprintln!("[GUARD] read_connection_fut={fut_size} B");
         assert!(
-            fut_size <= 1408,
-            "read_connection future size must stay <= 1408 B, got {fut_size} B"
+            fut_size <= 800,
+            "read_connection future size must stay <= 800 B, got {fut_size} B"
         );
         drop(fut);
     }
@@ -1359,13 +1370,12 @@ mod tests {
             .await;
         }
         let backpressure = crate::application::server::backpressure::test_backpressure();
-        let (user, _writer, _closed) = LynnUser::new(
+        let (user, _writer) = LynnUser::new(
             Box::new(tokio::io::sink()).into(),
-            last_active.clone(),
             0,
             64,
             tasks.clone(),
-            backpressure.clone(),
+            &backpressure,
         );
         let self_target = user.response_target();
         clients.insert(addr, user);
@@ -1377,6 +1387,19 @@ mod tests {
             .unwrap();
         big_buf.extend_from_slice(&frame).unwrap();
 
+        let ctx = Arc::new(ServerConnectionContext {
+            clients: clients.clone(),
+            lynn_router: Arc::new(LynnRouter::new()),
+            states: Arc::new(StateRegistry::new()),
+            task_slots: Arc::new(Semaphore::new(4)),
+            tasks: tasks.clone(),
+            backpressure: backpressure.clone(),
+            process_limit: 4,
+            read_timeout_secs: 0,
+            max_receive_bytes_size: 16384,
+            message_header_mark: 9177,
+            message_tail_mark: 7719,
+        });
         let mut received = 0u64;
         let mut encode_buf = BytesMut::new();
         let step = drain_ready_frames(
@@ -1384,17 +1407,10 @@ mod tests {
             &mut received,
             addr,
             &Arc::new(Semaphore::new(4)),
-            &Arc::new(Semaphore::new(4)),
             &self_target,
-            &clients,
-            &LynnRouter::new(),
-            &Arc::new(StateRegistry::new()),
-            &tasks,
+            &ctx,
             &SessionHandle::closed_for_test(),
-            9177,
-            7719,
             &mut encode_buf,
-            &backpressure,
             &last_active,
             &mut last_refresh_ms,
         );
@@ -1415,17 +1431,10 @@ mod tests {
             &mut received,
             addr,
             &Arc::new(Semaphore::new(4)),
-            &Arc::new(Semaphore::new(4)),
             &self_target,
-            &clients,
-            &LynnRouter::new(),
-            &Arc::new(StateRegistry::new()),
-            &tasks,
+            &ctx,
             &SessionHandle::closed_for_test(),
-            9177,
-            7719,
             &mut encode_buf,
-            &backpressure,
             &last_active,
             &mut last_refresh_ms,
         );
@@ -1442,17 +1451,17 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9199".parse().unwrap();
         let (_owner, tasks) = ServerTasks::new();
         let clients = Arc::new(DashMap::new());
-        let last_active = new_last_active();
         let backpressure = crate::application::server::backpressure::test_backpressure();
-        let (user, _writer, _closed) = LynnUser::new(
+        let (user, _writer) = LynnUser::new(
             Box::new(tokio::io::sink()).into(),
-            last_active.clone(),
             0,
             64,
             tasks.clone(),
-            backpressure.clone(),
+            &backpressure,
         );
         let self_target = user.response_target();
+        let conn = user.connection_quota();
+        let last_active = conn.last_active();
         clients.insert(addr, user);
 
         // Heartbeat sweep checks every 1s with a 2s timeout.
@@ -1466,10 +1475,23 @@ mod tests {
         let mut last_refresh_ms = last_active.load(Ordering::Relaxed);
         let process_permit = Arc::new(Semaphore::new(4));
         let task_slots = Arc::new(Semaphore::new(4));
-        let router = LynnRouter::new();
+        let router = Arc::new(LynnRouter::new());
         let states = Arc::new(StateRegistry::new());
         let session = SessionHandle::closed_for_test();
         let mut encode_buf = BytesMut::new();
+        let ctx = Arc::new(ServerConnectionContext {
+            clients: clients.clone(),
+            lynn_router: router,
+            states,
+            task_slots,
+            tasks: tasks.clone(),
+            backpressure: backpressure.clone(),
+            process_limit: 4,
+            read_timeout_secs: 0,
+            max_receive_bytes_size: 16384,
+            message_header_mark: 9177,
+            message_tail_mark: 7719,
+        });
 
         // Send only business frames (constructor_id == 1), never heartbeat frames, for 3.2s (> 2s timeout).
         for _ in 0..8 {
@@ -1481,18 +1503,11 @@ mod tests {
                 &mut received,
                 addr,
                 &process_permit,
-                &task_slots,
                 &self_target,
-                &clients,
-                &router,
-                &states,
-                &tasks,
+                &ctx,
                 &session,
-                9177,
-                7719,
                 &mut encode_buf,
-                &backpressure,
-                &last_active,
+                last_active,
                 &mut last_refresh_ms,
             );
             assert!(matches!(step, FrameStep::Drained));
@@ -1510,17 +1525,17 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:9201".parse().unwrap();
         let (_owner, tasks) = ServerTasks::new();
         let clients = Arc::new(DashMap::new());
-        let last_active = new_last_active();
         let backpressure = crate::application::server::backpressure::test_backpressure();
-        let (user, _writer, _closed) = LynnUser::new(
+        let (user, _writer) = LynnUser::new(
             Box::new(tokio::io::sink()).into(),
-            last_active.clone(),
             0,
             1, // channel capacity = 1 so the 2nd response triggers InlineEnqueue::PendingSelf
             tasks.clone(),
-            backpressure.clone(),
+            &backpressure,
         );
         let self_target = user.response_target();
+        let conn = user.connection_quota();
+        let last_active = conn.last_active();
         clients.insert(addr, user);
 
         let router = LynnRouter::new();
@@ -1538,6 +1553,19 @@ mod tests {
         let session = SessionHandle::closed_for_test();
         let mut encode_buf = BytesMut::new();
         let mut last_refresh_ms = last_active.load(Ordering::Relaxed);
+        let ctx = Arc::new(ServerConnectionContext {
+            clients: clients.clone(),
+            lynn_router: Arc::new(router),
+            states,
+            task_slots,
+            tasks: tasks.clone(),
+            backpressure: backpressure.clone(),
+            process_limit: 1,
+            read_timeout_secs: 0,
+            max_receive_bytes_size: 16384,
+            message_header_mark: 9177,
+            message_tail_mark: 7719,
+        });
 
         let mk_req = |method: u16| {
             HandlerResult::new_with_send(method, Bytes::from_static(b"x"), vec![addr])
@@ -1556,18 +1584,11 @@ mod tests {
             &mut received,
             addr,
             &process_permit,
-            &task_slots,
             &self_target,
-            &clients,
-            &router,
-            &states,
-            &tasks,
+            &ctx,
             &session,
-            9177,
-            7719,
             &mut encode_buf,
-            &backpressure,
-            &last_active,
+            last_active,
             &mut last_refresh_ms,
         );
         assert!(matches!(step, FrameStep::Drained));
@@ -1587,18 +1608,11 @@ mod tests {
             &mut received,
             addr,
             &process_permit,
-            &task_slots,
             &self_target,
-            &clients,
-            &router,
-            &states,
-            &tasks,
+            &ctx,
             &session,
-            9177,
-            7719,
             &mut encode_buf,
-            &backpressure,
-            &last_active,
+            last_active,
             &mut last_refresh_ms,
         );
         match step {

@@ -182,12 +182,10 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         _ => None,
     };
     let clients = Arc::new(DashMap::new());
-    let identity = new_last_active();
     let (read, self_target, session) = add_client(
         clients.clone(),
         stream,
         addr,
-        identity.clone(),
         ConnectionPermits {
             global: None,
             per_ip: None,
@@ -197,7 +195,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         64,
         tasks.clone(),
         (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     )
     .await
     .unwrap();
@@ -205,6 +203,21 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
     let (entered, destroying) = oneshot::channel();
     let (release, gate) = mpsc::channel();
     tasks.begin_draining();
+    let ctx = Arc::new(
+        crate::application::server::server_common::ServerConnectionContext {
+            clients,
+            lynn_router: Arc::new(LynnRouter::new()),
+            states: Arc::new(StateRegistry::new()),
+            task_slots: Arc::new(Semaphore::new(1)),
+            tasks: tasks.clone(),
+            backpressure: crate::application::server::backpressure::test_backpressure(),
+            process_limit: 1,
+            read_timeout_secs: 0,
+            max_receive_bytes_size: 16384,
+            message_header_mark: 9177,
+            message_tail_mark: 7719,
+        },
+    );
     let reader = tasks.spawn(read_connection(
         TransportReadHalf::boxed(GatedReadDrop {
             inner: read,
@@ -213,16 +226,8 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
         }),
         self_target,
         Arc::new(Semaphore::new(1)),
-        9177,
-        7719,
-        Arc::new(LynnRouter::new()),
-        Arc::new(Semaphore::new(1)),
-        Arc::new(StateRegistry::new()),
+        ctx,
         session,
-        1,
-        0,
-        16384,
-        crate::application::server::backpressure::test_backpressure(),
     ));
     timeout(Duration::from_secs(3), destroying)
         .await

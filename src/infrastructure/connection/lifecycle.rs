@@ -74,7 +74,8 @@ pub(crate) struct TaskLifecycle(Arc<TaskState>);
 struct TaskState {
     cancelled: watch::Receiver<()>,
     accepting: [AdmissionShard; ADMISSION_SHARDS],
-    draining: watch::Sender<bool>,
+    draining: AtomicBool,
+    draining_notify: Notify,
     requests: Activity,
     waiters: Activity,
     connections: Activity,
@@ -110,7 +111,8 @@ impl TaskLifecycle {
             Self(Arc::new(TaskState {
                 cancelled,
                 accepting: std::array::from_fn(|_| AdmissionShard(RwLock::new(true))),
-                draining: watch::channel(false).0,
+                draining: AtomicBool::new(false),
+                draining_notify: Notify::new(),
                 requests: Activity::new(),
                 waiters: Activity::new(),
                 connections: Activity::new(),
@@ -139,7 +141,8 @@ impl TaskLifecycle {
             let mut accepting = shard.0.write().expect("admission lock poisoned");
             *accepting = false;
         }
-        self.0.draining.send_replace(true);
+        self.0.draining.store(true, Ordering::Release);
+        self.0.draining_notify.notify_waiters();
     }
 
     pub(crate) fn admit_wait(&self) -> Option<ActivityGuard> {
@@ -149,13 +152,23 @@ impl TaskLifecycle {
         Some(guard)
     }
 
+    #[inline(always)]
     pub(crate) fn is_draining(&self) -> bool {
-        *self.0.draining.borrow()
+        self.0.draining.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn draining_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.draining_notify.notified()
     }
 
     pub(crate) async fn draining(&self) {
-        let mut draining = self.0.draining.subscribe();
-        let _ = draining.wait_for(|draining| *draining).await;
+        loop {
+            let notified = self.0.draining_notify.notified();
+            if self.is_draining() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn request(&self) -> RequestWork {
