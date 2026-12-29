@@ -129,6 +129,7 @@ async fn client_invalid_frame_cancels_backpressured_write() {
 fn tls_configs() -> (rustls::ServerConfig, rustls::ClientConfig, String, String) {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])

@@ -2,23 +2,28 @@
 
 ## 概述
 
-Lynn_tcp v2.0 遵循洋葱架构，分为三个清晰层次：
+Lynn_tcp v2.x 遵循 **DDD + 四层洋葱架构**，坚持**由外向内单向依赖**原则（外层 Interface / Infrastructure → Application → 最内层 Domain）：
 
 ```
 ┌─────────────────────────────────────┐
-│          接口层 (Interface)          │  ← 公开 API
+│          接口层 (Interface)          │  ← 公开 API 门面重导出 (src/lib.rs)
 │   (lynn_server / lynn_client / ...) │
 ├─────────────────────────────────────┤
-│          应用层 (Application)        │  ← 编排层：服务器/客户端启动流程
+│        基础设施层 (Infrastructure)    │  ← 传输/协议/TLS/KCP/Spate/监控适配器
+│   (TCP / KCP / Spate / TLS / Metrics)│
+├─────────────────────────────────────┤
+│          应用层 (Application)        │  ← 编排层：服务端/客户端生命周期与背压
 │   (LynnServer / LynnClient)         │
 ├─────────────────────────────────────┤
-│          领域层 (Domain)             │  ← 纯业务逻辑
-│   (Router / Handler / Model)        │
-├─────────────────────────────────────┤
-│        基础设施层 (Infrastructure)    │  ← 具体实现
-│   (TCP / Metrics / Limiter)         │
+│          领域层 (Domain)             │  ← 纯业务逻辑与领域端口（零反向依赖）
+│   (Router / Handler / Model / State)│
 └─────────────────────────────────────┘
 ```
+
+- **全仓库 0/0 静态架构边界守门**：集成测试 `tests/architecture_boundaries.rs` 在 CI 中对 `src/domain/` 与 `src/infrastructure/` 生产代码执行词法/语法级依赖扫描（跳过注释、字符串与 `#[cfg(test)]`），验证：
+  - `src/domain/` 生产代码对 `crate::application`、`crate::infrastructure` 及 `crate::lynn_*` 门面的反向依赖为 **0 条**（`DOMAIN_LEGACY_ALLOWLIST = &[]`）；
+  - `src/infrastructure/` 生产代码对 `crate::application` 与 `crate::lynn_server` / `crate::lynn_client` 的反向依赖为 **0 条**（`INFRASTRUCTURE_LEGACY_ALLOWLIST = &[]`）；
+  - 任何新增跨层反向依赖都会在 `cargo test` 中立即失败。
 
 **v2.x — DDD + 洋葱架构**
 
@@ -97,6 +102,16 @@ KCP+TLS 先发送 `close_notify` 再等待 KCP EOF 确认；Spate+TLS 先发送 
 
 释放服务端或取消 `LynnServer::start()` / `start_with_shutdown()` 会取消其 worker、handler、心跳、待决握手及活跃连接。取消为异步过程，不保证请求/响应队列排空或 TLS 优雅关闭；需要确认交付的交互应在取消前完成。
 
+### 特性门控与依赖边界
+
+- `server` 特性按需启用 `metrics`（`prometheus`）、`crossbeam-deque`、`dashmap` 与 `socket2`；
+- 纯客户端（`--no-default-features --features client`）仅保留最小异步运行时与帧编解码依赖，不引入 `dashmap`、`crossbeam-deque`、`socket2`、`prometheus` 等服务端依赖；
+- `kcp` / `kcp-tls` / `spate` / `spate-tls` / `tls` / `seaorm` 全部为可选特性，默认关闭且互不隐式回退；全局初始化统一使用标准库 `std::sync::LazyLock` / `OnceLock`（无 `lazy_static` 依赖）。
+
+### 空闲缓冲回收与业务帧保活
+
+连接在无待解析残帧挂起读取或写队列排空空闲时，会自动将每连接堆上接收缓冲（`BigBufReader`）、响应编码暂存缓冲与客户端写暂存缓冲缩容归零，避免短时大包或突发流量后长期常驻冗余堆内存；服务端处理入站业务帧时同步节流刷新连接活跃时间，持续业务流量跨越多个心跳超时周期也不会被心跳扫描误断。
+
 ### TLS 握手隔离
 
 TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配置的 worker 数。超出握手并发限制时立即拒绝；每个握手仍持有全局/每 IP 连接许可，握手总期限默认 10 秒，由 `TlsServerConfig.handshake_timeout_secs` 配置（Spate+TLS 取与 `SpateConfig.handshake_timeout_secs` 的较小值）。明文 TCP 初始化路径不变。
@@ -106,7 +121,8 @@ TLS 连接初始化不占用业务 worker，同时进行的初始化最多为配
 ```sh
 cargo run --example middleware_example
 cargo run --example graceful_shutdown --no-default-features --features server
-cargo test --locked --test server_readiness
+cargo test --locked --test architecture_boundaries --test server_readiness \
+  --test usability_and_resilience_blackbox
 ```
 
 ## 相关文档

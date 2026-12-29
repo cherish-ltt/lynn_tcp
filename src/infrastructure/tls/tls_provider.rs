@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Loads PEM encoded certificates from `path`.
-fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     let file = std::fs::File::open(path)
         .map_err(|e| LynnError::tls(format!("failed to open certificate file {path}: {e}")))?;
     rustls_pemfile::certs(&mut BufReader::new(file))
@@ -25,7 +25,7 @@ fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 /// Loads the first PEM encoded private key from `path`.
-fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
     let file = std::fs::File::open(path)
         .map_err(|e| LynnError::tls(format!("failed to open key file {path}: {e}")))?;
     rustls_pemfile::private_key(&mut BufReader::new(file))?
@@ -33,7 +33,7 @@ fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
 }
 
 /// Loads a root store populated from a PEM CA bundle file.
-fn load_root_store(path: &str) -> Result<RootCertStore> {
+pub(crate) fn load_root_store(path: &str) -> Result<RootCertStore> {
     let certs = load_certs(path)?;
     let mut roots = RootCertStore::empty();
     for cert in certs {
@@ -45,6 +45,7 @@ fn load_root_store(path: &str) -> Result<RootCertStore> {
 }
 
 /// The process-wide crypto provider (ring), installed once.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring_provider::default_provider())
 }
@@ -53,7 +54,7 @@ const MIN_FRAGMENT_SIZE: usize = 32;
 const MAX_FRAGMENT_SIZE: usize = 16389;
 
 /// Validates the optional TLS record fragment size against rustls' bounds.
-fn validate_max_fragment_size(size: Option<usize>) -> Result<()> {
+pub(crate) fn validate_max_fragment_size(size: Option<usize>) -> Result<()> {
     if let Some(size) = size
         && !(MIN_FRAGMENT_SIZE..=MAX_FRAGMENT_SIZE).contains(&size)
     {
@@ -113,9 +114,12 @@ pub(crate) fn build_server_acceptor_mode(
     let builder = match &config.client_ca_path {
         Some(ca_path) => {
             let roots = load_root_store(ca_path)?;
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .map_err(|e| LynnError::tls(format!("failed to build client verifier: {e}")))?;
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider(),
+            )
+            .build()
+            .map_err(|e| LynnError::tls(format!("failed to build client verifier: {e}")))?;
             builder.with_client_cert_verifier(verifier)
         },
         None => builder.with_no_client_auth(),
@@ -241,7 +245,7 @@ pub(crate) fn build_client_tls_mode(
 }
 
 /// Resolves the server name used for SNI and certificate verification.
-fn resolve_server_name(
+pub(crate) fn resolve_server_name(
     config: &TlsClientConfig,
     fallback_addr: &str,
 ) -> Result<ServerName<'static>> {
@@ -269,6 +273,7 @@ struct NoServerCertVerifier {
 }
 
 impl NoServerCertVerifier {
+    #[allow(deprecated)]
     fn new() -> Self {
         Self {
             supported_schemes: ring_provider::default_provider()

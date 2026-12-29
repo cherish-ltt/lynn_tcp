@@ -16,42 +16,45 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
         application::server::server_tasks::ServerTasks,
         infrastructure::{
             connection::connection_limiter::ConnectionLimiter,
-            spate::listener::SpateListener,
-            tcp::stream::StreamAcceptor,
-            tls::{tls_config::TlsServerConfig, tls_provider::build_server_acceptor_mode},
+            spate::{listener::SpateListener, tls::build_spate_server_tls},
+            tls::tls_config::TlsServerConfig,
         },
     };
 
-    async fn raw_hello(
+    async fn raw_partial_hello(
         addr: std::net::SocketAddr,
         cid: u64,
         config: &SpateConfig,
+        ca_der: &[u8],
     ) -> (Endpoint, spate_udp::Connection, spate_udp::Stream) {
-        let endpoint = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+        let ep_cfg = config
+            .endpoint
+            .clone()
+            .with_server_name("127.0.0.1")
+            .with_client_root_certs_der(&[spate_udp::CertificateDer::from(ca_der.to_vec())])
+            .unwrap();
+        let endpoint = Endpoint::bind_with_config("127.0.0.1:0", ep_cfg)
             .await
             .unwrap();
         let connection = endpoint.connect(addr, cid).await.unwrap();
-        let mut stream = connection.open_stream(1).await.unwrap();
-        let hello = Mode::Tls.hello();
-        stream.write_all(hello).await.unwrap();
+        let mut stream = connection.open_stream(0).await.unwrap();
+        stream.write_all(b"\0lyn").await.unwrap();
         connection.flush().await.unwrap();
-        let mut echo = vec![0; hello.len()];
-        stream.read_exact(&mut echo).await.unwrap();
-        assert_eq!(echo, hello);
         (endpoint, connection, stream)
     }
 
     let certs = Certificates::new();
-    let config = test_config();
+    let mut config = test_config();
+    let server_tls = build_spate_server_tls(
+        &TlsServerConfig::new(&certs.server_cert, &certs.server_key),
+        &config.endpoint.alpn_protocols,
+    )
+    .unwrap();
+    config.endpoint.server_tls = Some(server_tls);
     let listener = SpateListener::bind("127.0.0.1:0", config.clone(), Some(1), Mode::Tls)
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = build_server_acceptor_mode(
-        &TlsServerConfig::new(&certs.server_cert, &certs.server_key),
-        true,
-    )
-    .unwrap();
     let (owner, tasks) = ServerTasks::new();
     let queue = crate::application::server::lynn_server::ReactorEventSender::new();
     let limiter = Arc::new(ConnectionLimiter::new(0, 1));
@@ -59,14 +62,23 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
         Some(1),
         Some(limiter.clone()),
         queue.clone(),
-        Arc::new(StreamAcceptor::SpateTls(Arc::new(acceptor))),
         tasks.clone(),
         1,
     ));
-    let first = timeout(Duration::from_secs(2), raw_hello(addr, 1, &config))
-        .await
-        .unwrap();
-    assert!(limiter.acquire(addr.ip()).await.is_none());
+    let first = timeout(
+        Duration::from_secs(2),
+        raw_partial_hello(addr, 1, &config, &certs.ca_der),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(permit) = limiter.acquire(addr.ip()).await {
+            drop(permit);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let started = tokio::time::Instant::now();
     timeout(Duration::from_secs(12), async {
         loop {
@@ -86,10 +98,20 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
     );
     drop(first);
 
-    let replacement = timeout(Duration::from_secs(2), raw_hello(addr, 2, &config))
-        .await
-        .unwrap();
-    assert!(limiter.acquire(addr.ip()).await.is_none());
+    let replacement = timeout(
+        Duration::from_secs(2),
+        raw_partial_hello(addr, 2, &config, &certs.ca_der),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(permit) = limiter.acquire(addr.ip()).await {
+            drop(permit);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     drop(owner);
     listener_task.await.unwrap();
     drop(replacement);
@@ -112,21 +134,25 @@ async fn assert_client_socket_released(peer: std::net::SocketAddr) {
 async fn cancelling_client_start_in_spate_or_tls_handshake_releases_udp_socket() {
     use crate::{
         application::client::{client_config::LynnClientConfigBuilder, lynn_client::LynnClient},
-        infrastructure::{spate::stream::SpateStream, tls::tls_config::TlsClientConfig},
+        infrastructure::tls::tls_config::TlsClientConfig,
     };
 
     let certs = Certificates::new();
-    for complete_spate in [false, true] {
-        if complete_spate {
-            let config = test_config();
-            let server = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
-                .await
-                .unwrap();
+    let (_, server_tls) = super::tls_configs(&certs);
+    for complete_quic in [false, true] {
+        if complete_quic {
+            let server_cfg = super::server_config_with_tls(Arc::clone(&server_tls));
+            let server = Endpoint::bind_with_config(
+                "127.0.0.1:0",
+                server_cfg.effective_endpoint_config(Mode::Tls),
+            )
+            .await
+            .unwrap();
             let addr = server.local_addr().unwrap();
             let client_config = LynnClientConfigBuilder::new()
                 .with_server_addr(addr)
                 .unwrap()
-                .with_spate(config.clone())
+                .with_spate(test_config())
                 .with_tls(TlsClientConfig {
                     ca_cert_path: Some(certs.ca.clone()),
                     ..Default::default()
@@ -140,19 +166,22 @@ async fn cancelling_client_start_in_spate_or_tls_handshake_releases_udp_socket()
                 .unwrap()
                 .unwrap();
             let peer = connection.peer_addr();
-            let mut stream = SpateStream::accept(connection, &config, Mode::Tls)
+            let mut stream = timeout(Duration::from_secs(2), connection.accept_stream())
                 .await
+                .unwrap()
                 .unwrap();
-            timeout(Duration::from_secs(2), stream.read_exact(&mut [0; 5]))
+            let expected = Mode::Tls.hello();
+            let mut hello = vec![0; expected.len()];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut hello))
                 .await
-                .expect("client must reach the pending TLS handshake")
+                .expect("client must reach HELLO exchange after QUIC TLS handshake")
                 .unwrap();
+            assert_eq!(hello, expected);
             assert!(!start.is_finished());
             start.abort();
             assert!(matches!(start.await, Err(error) if error.is_cancelled()));
             assert_client_socket_released(peer).await;
-            drop(stream);
-            drop(server);
+            drop((stream, connection, server));
         } else {
             let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let addr = socket.local_addr().unwrap();
@@ -191,15 +220,16 @@ async fn client_state_waits_for_encrypted_confirmation_and_ends_on_owner_drop() 
     };
 
     let certs = Certificates::new();
-    let (_, acceptor) = super::tls_configs(&certs);
-    let config = test_config();
-    let server = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
-        .await
-        .unwrap();
+    let (_, server_tls) = super::tls_configs(&certs);
+    let server_cfg = super::server_config_with_tls(server_tls);
+    let server = Endpoint::bind_with_config(
+        "127.0.0.1:0",
+        server_cfg.effective_endpoint_config(Mode::Tls),
+    )
+    .await
+    .unwrap();
     let addr = server.local_addr().unwrap();
-    let mut client_spate = config.clone();
-    // The virtual clock jumps 4s between handshake stages; keep the per-flush
-    // timeout above the connect deadline so only the shared attempt timeout fires.
+    let mut client_spate = test_config();
     client_spate.flush_timeout = Some(Duration::from_secs(30));
     let client_config = LynnClientConfigBuilder::new()
         .with_server_addr(addr)
@@ -219,22 +249,28 @@ async fn client_state_waits_for_encrypted_confirmation_and_ends_on_owner_drop() 
         .unwrap()
         .unwrap();
     let peer = connection.peer_addr();
-    let stream = super::SpateStream::accept(connection, &config, Mode::Tls)
-        .await
-        .unwrap();
-    let mut stream = timeout(Duration::from_secs(2), acceptor.accept(stream))
+    let mut stream = timeout(Duration::from_secs(2), connection.accept_stream())
         .await
         .unwrap()
         .unwrap();
+    let expected = Mode::Tls.hello();
+    let mut hello = vec![0; expected.len()];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hello, expected);
+    stream.write_all(expected).await.unwrap();
+    connection.flush().await.unwrap();
     assert!(
         timeout(Duration::from_millis(25), &mut start)
             .await
             .is_err(),
-        "TLS completion alone must not expose a Connected client"
+        "QUIC TLS + HELLO alone must not expose a Connected client before TLS_READY"
     );
     timeout(Duration::from_secs(2), async {
         stream.write_all(TLS_READY).await.unwrap();
-        stream.flush().await.unwrap();
+        connection.flush().await.unwrap();
     })
     .await
     .unwrap();
@@ -260,8 +296,7 @@ async fn client_state_waits_for_encrypted_confirmation_and_ends_on_owner_drop() 
         .await
         .unwrap();
     assert_client_socket_released(peer).await;
-    drop(stream);
-    drop(server);
+    drop((stream, connection, server));
 }
 
 #[cfg(feature = "client")]
@@ -269,21 +304,21 @@ async fn client_state_waits_for_encrypted_confirmation_and_ends_on_owner_drop() 
 async fn client_connect_deadline_is_shared_by_spate_tls_and_confirmation() {
     use crate::{
         application::client::{client_config::LynnClientConfigBuilder, lynn_client::LynnClient},
-        infrastructure::{spate::stream::SpateStream, tls::tls_config::TlsClientConfig},
+        infrastructure::tls::tls_config::TlsClientConfig,
     };
-    use tokio::{
-        io::{AsyncBufReadExt, BufReader},
-        time::{Instant, advance, pause, resume},
-    };
+    use tokio::time::{Instant, advance, pause, resume};
 
     let certs = Certificates::new();
-    let (_, acceptor) = super::tls_configs(&certs);
-    let config = test_config();
-    let server = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
-        .await
-        .unwrap();
+    let (_, server_tls) = super::tls_configs(&certs);
+    let server_cfg = super::server_config_with_tls(server_tls);
+    let server = Endpoint::bind_with_config(
+        "127.0.0.1:0",
+        server_cfg.effective_endpoint_config(Mode::Tls),
+    )
+    .await
+    .unwrap();
     let addr = server.local_addr().unwrap();
-    let mut client_spate = config.clone();
+    let mut client_spate = test_config();
     // The virtual clock jumps 4s between handshake stages; keep the per-flush
     // timeout above the connect deadline so only the shared attempt timeout fires.
     client_spate.flush_timeout = Some(Duration::from_secs(30));
@@ -311,29 +346,27 @@ async fn client_connect_deadline_is_shared_by_spate_tls_and_confirmation() {
     resume();
     assert!(!start.is_finished());
 
-    let stream = SpateStream::accept(connection, &config, Mode::Tls)
-        .await
-        .unwrap();
-    let mut stream = BufReader::new(stream);
-    let client_hello = timeout(Duration::from_secs(2), stream.fill_buf())
+    let mut stream = timeout(Duration::from_secs(2), connection.accept_stream())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(client_hello.first(), Some(&22));
+    let expected = Mode::Tls.hello();
+    let mut hello = vec![0; expected.len()];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hello, expected);
+    stream.write_all(expected).await.unwrap();
+    connection.flush().await.unwrap();
     pause();
     advance(Duration::from_secs(4)).await;
     resume();
-    assert!(!start.is_finished());
-
-    let stream = timeout(Duration::from_secs(2), acceptor.accept(stream))
-        .await
-        .unwrap()
-        .unwrap();
     assert!(
         !start.is_finished(),
-        "TLS completion still requires encrypted server confirmation"
+        "QUIC TLS + HELLO still requires encrypted server TLS_READY confirmation"
     );
-    // Spate HELLO and TLS have consumed eight seconds of the same ten-second attempt.
+    // QUIC TLS and HELLO have consumed eight seconds of the same ten-second attempt.
     pause();
     advance(Duration::from_secs(3)).await;
     resume();
@@ -346,6 +379,5 @@ async fn client_connect_deadline_is_shared_by_spate_tls_and_confirmation() {
     assert!(client.subscribe_connection_state().is_none());
     assert!(client.get_sender().await.is_none());
     assert_client_socket_released(peer).await;
-    drop(stream);
-    drop(server);
+    drop((stream, connection, server));
 }

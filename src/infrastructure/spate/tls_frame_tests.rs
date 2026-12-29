@@ -1,7 +1,7 @@
-use super::{Certificates, Mode, SpateStream, tls_configs};
+use super::{Certificates, Mode, SpateStream, client_config_with_tls, tls_configs};
 use crate::{
     domain::model::message_validation::MAX_MESSAGE_SIZE,
-    infrastructure::{spate::TLS_READY, tls::tls_provider::ClientTls},
+    infrastructure::spate::tls::SpateClientTls,
     lynn_server::{LynnServer, LynnServerConfigBuilder},
     lynn_state::AppState,
     lynn_tcp_dependents::{HandlerResult, InputBufVO, InputBufVOTrait},
@@ -20,23 +20,11 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) async fn connect(
-    addr: SocketAddr,
-    client: &ClientTls,
-) -> tokio_rustls::client::TlsStream<SpateStream> {
+pub(super) async fn connect(addr: SocketAddr, client: &SpateClientTls) -> SpateStream {
     timeout(Duration::from_secs(3), async {
-        let stream = SpateStream::connect(addr, &super::test_config(), Mode::Tls)
+        SpateStream::connect(addr, &client_config_with_tls(client), Mode::Tls)
             .await
-            .unwrap();
-        let mut stream = client
-            .connector
-            .connect(client.server_name.clone(), stream)
-            .await
-            .unwrap();
-        let mut ready = [0; TLS_READY.len()];
-        stream.read_exact(&mut ready).await.unwrap();
-        assert_eq!(ready, TLS_READY);
-        stream
+            .unwrap()
     })
     .await
     .expect("authenticated replacement must fit the server's single connection slot")
@@ -65,11 +53,16 @@ async fn split_coalesced_and_invalid_tls_frames_use_the_server_parser() {
     let certs = Certificates::new();
     let (client, _) = tls_configs(&certs);
     let calls = Arc::new(AtomicUsize::new(0));
+    let mut server_spate = super::test_config();
+    // Acknowledge each inbound packet immediately so dropping the connection on
+    // an invalid frame does not leave the rejected frame unacked and trigger a
+    // client PTO retransmit that reopens the server's sole connection slot.
+    server_spate.endpoint.ack_batch_threshold = 1;
     let server = LynnServer::new_with_config(
         LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")
             .unwrap()
-            .with_spate(super::test_config())
+            .with_spate(server_spate)
             .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
             .with_server_max_connections(Some(&1))
             .with_max_connections_per_ip(&1)

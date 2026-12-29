@@ -14,15 +14,15 @@ use tokio::{
 use crate::{
     application::server::server_tasks::ServerTasks,
     infrastructure::{
-        connection::connection_limiter::ConnectionLimiter, spate::listener::SpateListener,
-        tcp::stream::StreamAcceptor, tls::tls_provider::build_server_acceptor_mode,
+        connection::connection_limiter::ConnectionLimiter,
+        spate::{listener::SpateListener, tls::build_spate_server_tls},
     },
 };
 #[cfg(feature = "client")]
 use crate::{
-    infrastructure::tls::{
-        tls_config::TlsClientConfig,
-        tls_provider::{ClientTls, build_client_tls_mode},
+    infrastructure::{
+        spate::tls::{SpateClientTls, build_spate_client_tls},
+        tls::tls_config::TlsClientConfig,
     },
     lynn_middleware::RequestContext,
     lynn_server::{
@@ -61,8 +61,9 @@ struct Gate {
 }
 
 #[cfg(feature = "client")]
-fn connector(certs: &Certificates) -> ClientTls {
-    build_client_tls_mode(
+fn connector(certs: &Certificates) -> SpateClientTls {
+    let default_alpn = test_config().endpoint.alpn_protocols;
+    build_spate_client_tls(
         &TlsClientConfig {
             ca_cert_path: Some(certs.ca.clone()),
             client_cert_path: Some(certs.client_cert.clone()),
@@ -70,7 +71,7 @@ fn connector(certs: &Certificates) -> ClientTls {
             ..Default::default()
         },
         "127.0.0.1:1",
-        true,
+        &default_alpn,
     )
     .unwrap()
 }
@@ -136,22 +137,18 @@ async fn mtls_drain_finishes_pushes_response_and_close_while_cancelling_half_han
     .unwrap();
     let session = timeout(LIMIT, registrations.recv()).await.unwrap().unwrap();
 
-    let pending_config = test_config();
+    let mut pending_config = test_config();
+    let pending_tls = connector(&certs);
+    pending_config.endpoint.client_tls = Some(pending_tls.client_config);
+    pending_config.endpoint.server_name = pending_tls.server_name;
     let pending_endpoint =
         Endpoint::bind_with_config("127.0.0.1:0", pending_config.endpoint.clone())
             .await
             .unwrap();
     let pending_connection = pending_endpoint.connect(addr, 61).await.unwrap();
-    let mut pending = pending_connection.open_stream(1).await.unwrap();
-    let hello = Mode::Tls.hello();
-    pending.write_all(hello).await.unwrap();
+    let mut pending = pending_connection.open_stream(0).await.unwrap();
+    pending.write_all(b"\0lyn").await.unwrap();
     pending_connection.flush().await.unwrap();
-    let mut echo = vec![0; hello.len()];
-    timeout(LIMIT, pending.read_exact(&mut echo))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(echo, hello);
 
     assert_eq!(
         session.try_send(1, "private before".into()).unwrap(),
@@ -285,16 +282,17 @@ async fn mtls_missing_response_ack_times_out_and_releases_session_before_returni
 #[tokio::test]
 async fn draining_without_owner_cancellation_reclaims_unauthenticated_driver_and_permits() {
     let certs = Certificates::new();
-    let config = test_config();
+    let mut config = test_config();
+    let server_tls = build_spate_server_tls(
+        &TlsServerConfig::new(&certs.server_cert, &certs.server_key),
+        &config.endpoint.alpn_protocols,
+    )
+    .unwrap();
+    config.endpoint.server_tls = Some(server_tls);
     let listener = SpateListener::bind("127.0.0.1:0", config.clone(), Some(1), Mode::Tls)
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = build_server_acceptor_mode(
-        &TlsServerConfig::new(&certs.server_cert, &certs.server_key).with_client_ca(&certs.ca),
-        true,
-    )
-    .unwrap();
     let (_owner, tasks) = ServerTasks::new();
     let queue = crate::application::server::lynn_server::ReactorEventSender::new();
     let limiter = Arc::new(ConnectionLimiter::new(0, 1));
@@ -302,25 +300,29 @@ async fn draining_without_owner_cancellation_reclaims_unauthenticated_driver_and
         Some(1),
         Some(limiter.clone()),
         queue.clone(),
-        Arc::new(StreamAcceptor::SpateTls(Arc::new(acceptor))),
         tasks.clone(),
         1,
     ));
-    let endpoint = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
+    let client_ep_cfg = test_config()
+        .endpoint
+        .with_server_name("127.0.0.1")
+        .with_client_root_certs_der(&[spate_udp::CertificateDer::from(certs.ca_der.clone())])
+        .unwrap();
+    let endpoint = Endpoint::bind_with_config("127.0.0.1:0", client_ep_cfg)
         .await
         .unwrap();
     let connection = endpoint.connect(addr, 62).await.unwrap();
-    let mut stream = connection.open_stream(1).await.unwrap();
-    let hello = Mode::Tls.hello();
-    stream.write_all(hello).await.unwrap();
+    let mut stream = connection.open_stream(0).await.unwrap();
+    stream.write_all(b"\0lyn").await.unwrap();
     connection.flush().await.unwrap();
-    let mut echo = vec![0; hello.len()];
-    timeout(LIMIT, stream.read_exact(&mut echo))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(echo, hello);
-    assert!(limiter.acquire(addr.ip()).await.is_none());
+    timeout(LIMIT, async {
+        while let Some(permit) = limiter.acquire(addr.ip()).await {
+            drop(permit);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(queue.is_empty());
     tasks.begin_draining();
     timeout(LIMIT, tasks.drained()).await.unwrap();

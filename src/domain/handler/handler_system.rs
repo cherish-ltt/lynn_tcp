@@ -3,13 +3,31 @@ use std::{future::Future, marker::PhantomData, net::SocketAddr, pin::Pin, sync::
 use super::request_context::RequestContext;
 use crate::domain::model::handler_result::HandlerResult;
 use crate::domain::model::input_buf_vo::InputBufVO;
-use crate::domain::model::lynn_user::{ClientsStruct, ClientsStructType};
 use crate::domain::model::session::SessionHandle;
 use crate::domain::state::state_registry::StateRegistry;
 
+/// Domain port implemented by the server online-client directory.
+pub(crate) trait ClientsDirectory: Send + Sync {
+    fn all_client_addrs(&self) -> Vec<SocketAddr>;
+}
+
+pub(crate) type ClientsDirectoryRef = Arc<dyn ClientsDirectory>;
+
+/// Borrowable source that materializes a [`ClientsDirectoryRef`] only when a handler extracts
+/// [`ClientsContext`], keeping the hot path free of extra clones or casts.
+pub(crate) trait ClientsDirectorySource: Send + Sync {
+    fn to_directory(&self) -> ClientsDirectoryRef;
+}
+
+impl ClientsDirectorySource for ClientsDirectoryRef {
+    fn to_directory(&self) -> ClientsDirectoryRef {
+        Arc::clone(self)
+    }
+}
+
 pub(crate) struct ParamContext<'a> {
     pub(crate) input_buf_vo: &'a InputBufVO,
-    pub(crate) clients: Option<&'a ClientsStructType>,
+    pub(crate) clients: Option<&'a dyn ClientsDirectorySource>,
     pub(crate) states: &'a Arc<StateRegistry>,
     pub(crate) method_id: u16,
     pub(crate) peer_addr: SocketAddr,
@@ -43,7 +61,11 @@ impl HandlerContext {
     pub(crate) fn as_param_context(&self) -> ParamContext<'_> {
         ParamContext {
             input_buf_vo: &self.input_buf_vo,
-            clients: self.clients_context.clients.as_ref().map(|c| &c.0),
+            clients: self
+                .clients_context
+                .clients
+                .as_ref()
+                .map(|c| c as &dyn ClientsDirectorySource),
             states: &self.states,
             method_id: self.request_context.method_id(),
             peer_addr: self.request_context.peer_addr(),
@@ -56,11 +78,11 @@ impl HandlerContext {
 #[derive(Clone)]
 #[cfg(feature = "server")]
 pub struct ClientsContext {
-    clients: Option<ClientsStruct>,
+    clients: Option<ClientsDirectoryRef>,
 }
 
 impl ClientsContext {
-    pub(crate) fn new(clients: ClientsStruct) -> Self {
+    pub(crate) fn new(clients: ClientsDirectoryRef) -> Self {
         Self {
             clients: Some(clients),
         }
@@ -72,14 +94,10 @@ impl ClientsContext {
 
     #[cfg(feature = "server")]
     pub async fn get_all_clients_addrs(&self) -> Vec<SocketAddr> {
-        let mut result = Vec::new();
-        if let Some(clients) = &self.clients {
-            let clients = &clients.0;
-            for client in clients.iter() {
-                result.push(*client.key());
-            }
+        match &self.clients {
+            Some(clients) => clients.all_client_addrs(),
+            None => Vec::new(),
         }
-        result
     }
 }
 
@@ -88,6 +106,15 @@ pub(crate) trait IHandler: Send + Sync + 'static {
         &self,
         context: &ParamContext<'_>,
     ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>;
+
+    /// Reports whether this handler's parameters include [`ClientsContext`].
+    ///
+    /// Routes whose terminal handler never extracts `ClientsContext` skip cloning
+    /// and trait-object coercing `ClientsDirectoryRef` on every middleware request.
+    #[inline(always)]
+    fn needs_clients(&self) -> bool {
+        true
+    }
 }
 
 impl<Param: SystemParam, F: SystemParamFunction<Param>> IHandler for FunctionSystem<F, Param> {
@@ -98,10 +125,18 @@ impl<Param: SystemParam, F: SystemParamFunction<Param>> IHandler for FunctionSys
         let param = Param::State::get_param(&self.1, context);
         self.0.run(param)
     }
+
+    #[inline(always)]
+    fn needs_clients(&self) -> bool {
+        Param::NEEDS_CLIENTS
+    }
 }
 
 pub(crate) trait SystemParam: Send + Sync + 'static {
     type State: SystemParamState<Item = Self>;
+
+    /// Whether extracting this parameter requires `ParamContext::clients`.
+    const NEEDS_CLIENTS: bool = false;
 }
 
 pub(crate) trait SystemParamState: Send + Sync + 'static {

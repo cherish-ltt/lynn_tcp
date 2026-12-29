@@ -15,7 +15,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license: MIT OR Apache-2.0"/>
   </a>
   <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/rust-1.100.1+-orange.svg" alt="rust version"/>
+    <img src="https://img.shields.io/badge/rust-1.101.0+-orange.svg" alt="rust version"/>
   </a>
 </p>
 </div>
@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-最新版本：v2.14.0 — 升级可选依赖 `spate-udp` 至 `0.3.2026122406`（字节级拥塞窗口、单连接缓冲池占比与动态自动调谐收发预算），保持 `EndpointConfig` 全量透传，详见 [v2.14.0 变更日志](docs/update_logs/v2.14.0.md) 与 [版本历史](docs/version.md)。
+v2.17.1：修复 `spate-udp 0.5` 跨进程 Spate / Spate-TLS 握手 `BadSignature` 缺陷，将 `spate-tls` 直接透传至原生 QUIC TLS 1.3 并移除冗余双重 TLS 包装，支持纯 Spate 零配置跨进程互通并补齐跨进程回归测试。详见 [v2.17.1 变更日志](docs/update_logs/v2.17.1.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -59,7 +59,7 @@
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.14.0"
+lynn_tcp = "=2.17.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```
@@ -92,9 +92,14 @@ pub async fn ping_handler() -> HandlerResult {
 }
 
 pub async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
-    let addr = input_buf_vo.get_input_addr().unwrap();
-    println!("📨 来自: {}", addr);
-    HandlerResult::new_without_send()
+    println!(
+        "📨 来自 {}: {} 字节",
+        input_buf_vo.get_input_addr().unwrap(),
+        input_buf_vo.payload_slice().len()
+    );
+    input_buf_vo
+        .reply(2, input_buf_vo.payload_bytes())
+        .expect("payload fits the protocol limit")
 }
 
 pub async fn broadcast_handler(clients_context: ClientsContext) -> HandlerResult {
@@ -116,18 +121,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let mut client = LynnClient::new_with_addr("127.0.0.1:9177")
-            .await
-            .start()
-            .await;
+        .await
+        .try_start()
+        .await?;
 
-    // 发送消息
-    client.send_data(
-        HandlerResult::new_with_send_to_server(1, "你好".into())?
-    ).await?;
+    // 发送消息（也可通过 `client.sender()` 获取可克隆的发送句柄）
+    client
+        .send_data(HandlerResult::new_with_send_to_server(2, "你好".into())?)
+        .await?;
 
     // 接收响应
     if let Some(response) = client.get_receive_data().await {
-        println!("收到响应: {:?}", response.get_all_bytes());
+        println!("收到响应: {:?}", response.payload_slice());
     }
 
     Ok(())

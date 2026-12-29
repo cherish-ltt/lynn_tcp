@@ -8,30 +8,32 @@ use std::{
     time::Duration,
 };
 
-use crossbeam_deque::{Injector, Steal};
 use dashmap::DashMap;
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::Semaphore;
 use tracing::{Level, info, warn};
 use tracing_subscriber::fmt;
 
-use crate::application::server::backpressure::{Backpressure, BackpressurePolicy};
+use crate::application::server::backpressure::Backpressure;
 use crate::application::server::broadcast::BroadcastHandle;
-use crate::application::server::server_common::spawn_check_heart;
+use crate::application::server::lynn_user::ClientsStruct;
+use crate::application::server::server_common::{
+    ServerConnectionContext, add_client, observe_processing_duration_route, read_connection,
+    spawn_check_heart,
+};
 use crate::application::server::server_config::{LynnServerConfig, resolve_socket_addr};
 use crate::application::server::server_ready::{ServerReady, ServerStartupError, StartupResult};
 use crate::application::server::server_shutdown::ShutdownOutcome;
-use crate::application::server::server_tasks::{RequestWork, ServerTasks};
-use crate::domain::handler::handler_system::{HandlerContext, IntoSystem};
+use crate::application::server::server_tasks::ServerTasks;
+use crate::domain::handler::handler_system::IntoSystem;
 use crate::domain::handler::middleware::{MiddlewareChain, Next};
 use crate::domain::handler::request_context::MiddlewareRequest;
 use crate::domain::model::handler_result::HandlerResult;
-use crate::domain::model::lynn_user::{ClientsStruct, ClientsStructType, LynnUser};
-use crate::domain::model::message_validation::MAX_MESSAGE_SIZE;
-use crate::domain::routing::router::{LynnRouter, Route};
+use crate::domain::routing::router::LynnRouter;
 use crate::domain::state::state_registry::StateRegistry;
-use crate::infrastructure::connection::connection_limiter::ConnectionLimiter;
-use crate::infrastructure::tcp::reactor::{ReactorEvent, ReactorParams, TcpReactor};
-use crate::infrastructure::tcp::stream::StreamAcceptor;
+use crate::infrastructure::connection::connection_limiter::{ConnectionLimiter, ConnectionPermits};
+use crate::infrastructure::tcp::listener::{ListenerBindConfig, TransportListener};
+use crate::infrastructure::tcp::reactor::TcpReactor;
+use crate::infrastructure::tcp::stream::{LynnStream, StreamAcceptor};
 use crate::infrastructure::tcp::tcp_socket_config::TcpSocketConfig;
 
 #[cfg(all(test, feature = "kcp"))]
@@ -44,68 +46,8 @@ mod shutdown_spate_tests;
 #[path = "server_shutdown_tests.rs"]
 mod shutdown_tests;
 
-/// Queued handler, context, clients, processing permit and drain accounting.
-pub(crate) type TaskBodyOutChannel = (
-    Arc<Route>,
-    HandlerContext,
-    ClientsStructType,
-    OwnedSemaphorePermit,
-    RequestWork,
-);
-
-/// Event-driven queue for reactor dispatch, backed by a crossbeam injector and Tokio notify.
-#[derive(Clone)]
-pub(crate) struct ReactorEventSender(Arc<(Injector<ReactorEvent>, Notify)>);
-
-impl ReactorEventSender {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new((Injector::new(), Notify::new())))
-    }
-
-    #[inline(always)]
-    pub(crate) fn push(&self, event: ReactorEvent) {
-        self.0.0.push(event);
-        self.0.1.notify_one();
-    }
-
-    fn try_pop(&self) -> Option<ReactorEvent> {
-        loop {
-            match self.0.0.steal() {
-                Steal::Success(event) => return Some(event),
-                Steal::Empty => return None,
-                Steal::Retry => continue,
-            }
-        }
-    }
-
-    pub(crate) async fn pop(&self) -> ReactorEvent {
-        loop {
-            if let Some(event) = self.try_pop() {
-                return event;
-            }
-            let notified = self.0.1.notified();
-            if let Some(event) = self.try_pop() {
-                return event;
-            }
-            notified.await;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn steal(&self) -> Steal<ReactorEvent> {
-        self.0.0.steal()
-    }
-
-    #[cfg(all(test, any(feature = "kcp", feature = "spate")))]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.0.is_empty()
-    }
-
-    #[cfg(all(test, any(feature = "kcp", feature = "spate")))]
-    pub(crate) fn len(&self) -> usize {
-        self.0.0.len()
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::infrastructure::tcp::reactor::ReactorEventSender;
 
 /// Represents a server for the Lynn application.
 ///
@@ -232,10 +174,12 @@ impl<'a> LynnServer<'a> {
         let (task_owner, tasks) = ServerTasks::new();
         Self {
             clients: ClientsStruct(Arc::new(DashMap::new())),
-            lynn_router: Arc::new(LynnRouter::new()),
+            lynn_router: Arc::new(LynnRouter::with_duration_observer(
+                observe_processing_duration_route,
+            )),
             middleware: MiddlewareChain::new(),
             lynn_config,
-            reactor: TcpReactor::new(state_registry.clone(), tasks.clone()),
+            reactor: TcpReactor::new(tasks.clone()),
             state_registry,
             _task_owner: task_owner,
             tasks,
@@ -258,8 +202,8 @@ impl<'a> LynnServer<'a> {
             self.started.clone(),
             self.tasks.clone(),
             (
-                *self.lynn_config.message_header_mark,
-                *self.lynn_config.message_tail_mark,
+                self.lynn_config.message_header_mark,
+                self.lynn_config.message_tail_mark,
             ),
         )
     }
@@ -311,8 +255,8 @@ impl<'a> LynnServer<'a> {
 
     async fn check_heart(&self) {
         self.tasks.spawn(spawn_check_heart(
-            *self.lynn_config.server_check_heart_interval,
-            *self.lynn_config.server_check_heart_timeout_time,
+            self.lynn_config.server_check_heart_interval,
+            self.lynn_config.server_check_heart_timeout_time,
             self.clients.0.clone(),
         ));
     }
@@ -400,44 +344,39 @@ impl<'a> LynnServer<'a> {
     ///
     /// Returns `Ok(())` if the server starts successfully, otherwise returns an error.
     async fn run(&self) -> crate::Result<()> {
-        if *self.lynn_config.server_max_reactor_taskpool_size == 0 {
-            return Err(crate::LynnError::config(
-                "server taskpool size must be greater than zero",
-            ));
-        }
-        if *self.lynn_config.max_receive_bytes_size == 0 {
-            return Err(crate::LynnError::config(
-                "server max_receive_bytes_size must be greater than zero",
-            ));
-        }
-        if *self.lynn_config.server_system_channel_size == 0 {
-            return Err(crate::LynnError::config(
-                "server system channel size must be greater than zero",
-            ));
-        }
-        let base_limit = *self.lynn_config.server_single_response_base_bytes;
-        let hard_limit = *self.lynn_config.server_single_response_max_bytes;
-        let global_limit = *self.lynn_config.server_global_response_bytes;
-        let max_frame = MAX_MESSAGE_SIZE.saturating_add(10);
-        if base_limit == 0 || hard_limit < base_limit || global_limit < hard_limit {
-            return Err(crate::LynnError::config(
-                "response byte limits must satisfy 0 < base <= hard <= global",
-            ));
-        }
-        if global_limit < max_frame {
-            return Err(crate::LynnError::config(
-                "global response byte budget must fit one maximum frame",
-            ));
-        }
+        self.lynn_config.validate()?;
+        let base_limit = self.lynn_config.server_single_response_base_bytes;
+        let hard_limit = self.lynn_config.server_single_response_max_bytes;
+        let global_limit = self.lynn_config.server_global_response_bytes;
         // Binds the selected transport to the local address.
-        let listener =
-            crate::infrastructure::tcp::listener::TransportListener::bind(&self.lynn_config)
-                .await?;
+        let bind_config = ListenerBindConfig {
+            addr: self.lynn_config.server_addr,
+            #[cfg(feature = "spate")]
+            max_connections: self.lynn_config.server_max_connections,
+            #[cfg(feature = "spate")]
+            marks: (
+                self.lynn_config.message_header_mark,
+                self.lynn_config.message_tail_mark,
+            ),
+            #[cfg(all(feature = "tls", any(feature = "kcp", feature = "spate")))]
+            has_tls: self.lynn_config.tls.is_some(),
+            #[cfg(all(not(feature = "tls"), any(feature = "kcp", feature = "spate")))]
+            has_tls: false,
+            #[cfg(feature = "spate-tls")]
+            tls: self.lynn_config.tls.as_ref(),
+            #[cfg(feature = "kcp")]
+            kcp: self.lynn_config.kcp.as_ref(),
+            #[cfg(feature = "spate")]
+            spate: self.lynn_config.spate.as_ref(),
+            #[cfg(not(any(feature = "kcp", feature = "spate")))]
+            _marker: std::marker::PhantomData,
+        };
+        let listener = TransportListener::bind(&bind_config).await?;
         let local_addr = listener.local_addr()?;
 
         // Create connection limiter if rate limiting or per-IP limiting is enabled
-        let rate_limit = *self.lynn_config.server_connection_rate_limit;
-        let max_connections_per_ip = *self.lynn_config.server_max_connections_per_ip;
+        let rate_limit = self.lynn_config.server_connection_rate_limit;
+        let max_connections_per_ip = self.lynn_config.server_max_connections_per_ip;
         let connection_limiter = if rate_limit > 0 || max_connections_per_ip > 0 {
             Some(Arc::new(ConnectionLimiter::new(
                 rate_limit,
@@ -449,13 +388,13 @@ impl<'a> LynnServer<'a> {
 
         // Create TCP socket configuration
         let tcp_config = TcpSocketConfig {
-            nodelay: *self.lynn_config.tcp_nodelay,
-            keepalive_enabled: *self.lynn_config.tcp_keepalive_enabled,
-            keepalive_time_secs: *self.lynn_config.tcp_keepalive_time_secs,
-            recv_buffer_size: *self.lynn_config.recv_buffer_size,
-            send_buffer_size: *self.lynn_config.send_buffer_size,
-            read_timeout_secs: *self.lynn_config.read_timeout_secs,
-            write_timeout_secs: *self.lynn_config.write_timeout_secs,
+            nodelay: self.lynn_config.tcp_nodelay,
+            keepalive_enabled: self.lynn_config.tcp_keepalive_enabled,
+            keepalive_time_secs: self.lynn_config.tcp_keepalive_time_secs,
+            recv_buffer_size: self.lynn_config.recv_buffer_size,
+            send_buffer_size: self.lynn_config.send_buffer_size,
+            read_timeout_secs: self.lynn_config.read_timeout_secs,
+            write_timeout_secs: self.lynn_config.write_timeout_secs,
         };
 
         // Build the transport acceptor: plain TCP, or TLS 1.3 when configured
@@ -463,28 +402,34 @@ impl<'a> LynnServer<'a> {
         #[cfg(feature = "tls")]
         let stream_acceptor = match self.lynn_config.tls.as_ref() {
             Some(tls_config) => {
-                #[cfg(not(feature = "kcp-tls"))]
-                let secure_kcp = false;
-                #[cfg(feature = "kcp-tls")]
-                let secure_kcp = self.lynn_config.kcp.is_some();
-                #[cfg(not(feature = "spate-tls"))]
-                let secure_spate = false;
                 #[cfg(feature = "spate-tls")]
-                let secure_spate = self.lynn_config.spate.is_some();
-                let acceptor = Arc::new(
-                    crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
-                        tls_config,
-                        secure_kcp || secure_spate,
-                    )?,
-                );
-                #[cfg(feature = "spate-tls")]
-                if secure_spate {
-                    Arc::new(StreamAcceptor::SpateTls(acceptor))
+                if self.lynn_config.spate.is_some() {
+                    Arc::new(StreamAcceptor::Plain)
                 } else {
+                    #[cfg(not(feature = "kcp-tls"))]
+                    let secure_kcp = false;
+                    #[cfg(feature = "kcp-tls")]
+                    let secure_kcp = self.lynn_config.kcp.is_some();
+                    let acceptor = Arc::new(
+                        crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
+                            tls_config, secure_kcp,
+                        )?,
+                    );
                     tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
                 }
                 #[cfg(not(feature = "spate-tls"))]
-                tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
+                {
+                    #[cfg(not(feature = "kcp-tls"))]
+                    let secure_kcp = false;
+                    #[cfg(feature = "kcp-tls")]
+                    let secure_kcp = self.lynn_config.kcp.is_some();
+                    let acceptor = Arc::new(
+                        crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
+                            tls_config, secure_kcp,
+                        )?,
+                    );
+                    tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
+                }
             },
             None => Arc::new(StreamAcceptor::Plain),
         };
@@ -494,36 +439,37 @@ impl<'a> LynnServer<'a> {
         self.check_heart().await;
 
         let backpressure = Backpressure::new(
-            *self.lynn_config.backpressure_policy,
-            *self.lynn_config.backpressure_timeout_secs,
+            self.lynn_config.backpressure_policy,
+            self.lynn_config.backpressure_timeout_secs,
             base_limit,
             hard_limit,
             global_limit,
         );
+        let clients = self.clients.0.clone();
+        let router = self.lynn_router.clone();
+        let states = self.state_registry.clone();
+        let setup_tasks = self.tasks.clone();
+        let process_limit = self.lynn_config.server_single_process_permit;
+        let marks = (
+            self.lynn_config.message_header_mark,
+            self.lynn_config.message_tail_mark,
+        );
+        let read_timeout_secs = tcp_config.read_timeout_secs;
+        let write_timeout_secs = tcp_config.write_timeout_secs;
+        let max_receive_bytes_size = self.lynn_config.max_receive_bytes_size;
+        let system_channel_size = self.lynn_config.server_system_channel_size;
+        let shared_ctx: std::sync::OnceLock<Arc<ServerConnectionContext>> =
+            std::sync::OnceLock::new();
         self.reactor
             .start(
-                ReactorParams {
-                    backpressure,
-                    clients: self.clients.0.clone(),
-                    process_limit: *self.lynn_config.server_single_process_permit,
-                    marks: (
-                        *self.lynn_config.message_header_mark,
-                        *self.lynn_config.message_tail_mark,
-                    ),
-                    router: self.lynn_router.clone(),
-                    taskpool_size: *self.lynn_config.server_max_reactor_taskpool_size,
-                    acceptor: stream_acceptor,
-                    read_timeout_secs: tcp_config.read_timeout_secs,
-                    write_timeout_secs: tcp_config.write_timeout_secs,
-                    max_receive_bytes_size: *self.lynn_config.max_receive_bytes_size,
-                    system_channel_size: *self.lynn_config.server_system_channel_size,
-                },
+                stream_acceptor,
+                self.lynn_config.server_max_reactor_taskpool_size,
                 listener,
-                self.lynn_config.server_max_connections,
+                self.lynn_config.server_max_connections.as_ref(),
                 connection_limiter.as_ref().map(|limiter| {
                     (
-                        self.lynn_config.server_connection_rate_limit,
-                        self.lynn_config.server_max_connections_per_ip,
+                        &self.lynn_config.server_connection_rate_limit,
+                        &self.lynn_config.server_max_connections_per_ip,
                         limiter.clone(),
                     )
                 }),
@@ -536,6 +482,51 @@ impl<'a> LynnServer<'a> {
                         local_addr,
                         tls_state_note(&self.lynn_config)
                     );
+                },
+                move |stream: LynnStream,
+                      addr: SocketAddr,
+                      permit: ConnectionPermits,
+                      task_slots: Arc<Semaphore>| {
+                    let ctx = Arc::clone(shared_ctx.get_or_init(|| {
+                        Arc::new(ServerConnectionContext {
+                            clients: clients.clone(),
+                            lynn_router: router.clone(),
+                            states: states.clone(),
+                            task_slots,
+                            tasks: setup_tasks.clone(),
+                            backpressure: backpressure.clone(),
+                            process_limit,
+                            read_timeout_secs,
+                            max_receive_bytes_size,
+                            message_header_mark: marks.0,
+                            message_tail_mark: marks.1,
+                        })
+                    }));
+                    async move {
+                        let Some((read_half, self_target, session)) = add_client(
+                            ctx.clients.clone(),
+                            stream,
+                            addr,
+                            permit,
+                            write_timeout_secs,
+                            system_channel_size,
+                            ctx.tasks.clone(),
+                            (ctx.message_header_mark, ctx.message_tail_mark),
+                            &ctx.backpressure,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let tasks = ctx.tasks.clone();
+                        tasks.spawn(read_connection(
+                            read_half,
+                            self_target,
+                            Arc::new(Semaphore::new(ctx.process_limit)),
+                            ctx,
+                            session,
+                        ));
+                    }
                 },
             )
             .await;
