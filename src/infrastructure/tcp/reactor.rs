@@ -417,6 +417,7 @@ impl TcpReactor {
         };
 
         #[cfg(any(feature = "kcp-tls", feature = "spate-tls"))]
+        #[cfg(feature = "kcp-tls")]
         let listener_acceptor = stream_acceptor.clone();
         self.event_manager
             .run(stream_acceptor, taskpool_size, on_connection);
@@ -459,8 +460,6 @@ impl TcpReactor {
                         allow_max_connections.copied(),
                         connection_limiter.map(|(_, _, l)| l),
                         self.event_manager.get_global_queue(),
-                        #[cfg(feature = "spate-tls")]
-                        listener_acceptor,
                         self.event_manager.tasks.clone(),
                         taskpool_size,
                     )

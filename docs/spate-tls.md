@@ -2,9 +2,9 @@
 
 ## 概述
 
-`spate-tls` 在 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。`lynn_tcp` v2.17.0 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp 0.5.2026122910`、`tokio-rustls 0.26.5` 和 `rustls 0.23.49`（其中 `spate-udp 0.5.x` 底层已采用 QUIC v1 + TLS 1.3 / `aws-lc-rs`，而 `spate-tls` 在 Lynn 帧层叠加 `rustls` + `ring` 的证书校验与 mTLS）。纯 Spate 适配、QUIC v1 跨进程证书配置、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
+`spate-tls` 直接将 `TlsServerConfig` / `TlsClientConfig` 透传至 `spate-udp 0.5.x` 的原生 **QUIC v1 + TLS 1.3**（`rustls::quic` + `aws-lc-rs`）安全层，不再在外层重复套用第二层 `tokio-rustls` TLS 1.3 包装。`lynn_tcp` v2.17.1 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp =0.5.2026122910`、`tokio-rustls =0.26.5` 和 `rustls =0.23.49`。纯 Spate 适配、跨进程默认行为、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
 
-该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，接收窗口流控按字节工作，且 Spate 上游没有连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
+该模式适合已经选择 Spate UDP，同时需要强加密、完整证书链/SNI/IP SAN 校验与 mTLS 身份认证的生产应用。单流（`/2`）与多流（`/3`）均只进行**一次**原生 QUIC TLS 1.3 握手与**单层** AEAD 加密（单流 `/2` 额外复用无锁双半部 `into_split` 全双工直通路径），显著降低握手 RTT、CPU 与内存开销；同时 Spate 上游仍无路径迁移验证与抗 DoS 保障。没有 UDP 需求时仍可使用 TCP+TLS。
 
 ## 配置与用法
 
@@ -63,15 +63,15 @@ let client = LynnClientConfigBuilder::new()
 定义 `distinct_stream_ids` 为 `{stream_id} ∪ stream_routes.values()` 去重集合：
 
 - **`distinct_stream_ids.len() == 1`（单流 `Mode::Tls`，HELLO `\0lynn-spate/2`）**：无论 `endpoint.max_concurrent_streams` 是否大于 `1`，只要未配置多流路由均保持单流 `/2`，确保与既有单流对端完全兼容；同时底层传给 `spate-udp` 的 `endpoint.max_concurrent_streams` 会被双端钳制为 `1`，防止未认证对端空开多余僵尸流占用接收窗口。
-- **`distinct_stream_ids.len() in 2..=16`（多流 `Mode::TlsMux`，HELLO `\0lynn-spate/3`）**：每条 Spate stream 承载独立完整的 TLS 1.3 会话（100% 复用 `rustls` / `tokio-rustls` 安全基线，不跨流复用认证结论）。
+- **`distinct_stream_ids.len() in 2..=16`（多流 `Mode::TlsMux`，HELLO `\0lynn-spate/3`）**：全部流共享底层同一条已认证的原生 QUIC TLS 1.3 连接（无需按流重复执行 N 次 TLS 握手或双重加密），每条流上完成 `\0lynn-spate/3` 回显及排序流集合确认（`\0lynn-spate-tls/ready`）。
 - **流数硬上限与 RFC 9000 流 ID 约束**：所有去重流 ID 必须为客户端发起的双向 QUIC 流 ID（`4` 的倍数，默认 `stream_id = 0`，例如 `0, 4, 8, ...`），非法流 ID 返回 `LynnError::Config`；`distinct_stream_ids.len() > 16` 在启动或连接前返回 `LynnError::Config`（`TLS over Spate supports at most 16 distinct stream ids, got N`），防止禁用会话恢复下的单连接握手 CPU/内存放大；同时继续要求 `distinct_stream_ids.len() <= endpoint.max_concurrent_streams`。纯 Spate 的多流配置见 [Spate 指南](spate.md#多-stream-与按方法路由)。
 
 密钥只从应用指定文件加载，示例不包含固定私钥，测试临时生成并清理证书。不要记录密钥、TLS secrets、凭据或解密 payload。
 
 ### 认证、期限与资源所有权
 
-- **单流模式（`/2`）**：客户端一次尝试依次完成 Spate 绑定、`\0lynn-spate/2` HELLO 回显、TLS 1.3 握手、读取加密的固定服务端确认（`\0lynn-spate-tls/ready`）。
-- **多流模式（`/3`）**：客户端对 `distinct_stream_ids` 中的全部流**并发**执行 `open_stream(id)` → 写入 `\0lynn-spate/3` 并流级 flush（不等待全连接 ACK）→ 读取回显 → 独立 TLS 1.3 握手 → 在加密层双向交换并严格校验排序后的流集合确认（`\0lynn-spate-tls/ready` + `u8 count` + `[u64_le; count]`）。服务端共享**一个**握手信号量许可与单一总期限 `min(SpateConfig.handshake_timeout_secs, TlsServerConfig.handshake_timeout_secs)`，循环 `accept_stream()` 并发推进全部期望流并校验流集合完全一致；任何超集/子集/错配、重复或非法 stream id、以及运行期额外入站流均确定性拒绝并终止整条连接。
+- **单流模式（`/2`）**：客户端一次尝试依次完成原生 QUIC TLS 1.3 握手（含服务端证书/SNI/IP SAN 与可选 mTLS 双向认证）、`\0lynn-spate/2` HELLO 回显、读取加密流上的固定服务端确认（`\0lynn-spate-tls/ready`）。
+- **多流模式（`/3`）**：客户端先完成一次原生 QUIC TLS 1.3 握手，随后对 `distinct_stream_ids` 中的全部流**并发**执行 `open_stream(id)` → 写入 `\0lynn-spate/3` 并流级 flush（不等待全连接 ACK）→ 读取回显 → 在 QUIC 1-RTT 加密流上双向交换并严格校验排序后的流集合确认（`\0lynn-spate-tls/ready` + `u8 count` + `[u64_le; count]`）。服务端共享**一个**握手信号量许可与单一总期限 `min(SpateConfig.handshake_timeout_secs, TlsServerConfig.handshake_timeout_secs)`，循环 `accept_stream()` 并发推进全部期望流并校验流集合完全一致；任何超集/子集/错配、重复或非法 stream id、以及运行期额外入站流均确定性拒绝并终止整条连接。
 
 TLS 1.3 客户端自身握手完成时，服务端仍可能拒绝其最终 mTLS 身份，所以只有全部流收到服务端加密确认后才允许报告 `Connected`。确认内容不是业务帧，不进入 Handler 或业务字节指标。
 
@@ -133,6 +133,7 @@ IP/端口、包长/时序、CID、Spate 头/ACK/HELLO/重传与 DPLPMTUD 探测�
 
 ```sh
 cargo run --example spate_tls_echo --features spate-tls
+cargo test --locked --all-features --test spate_process
 cargo test --locked --features spate-tls --test spate_tls_transport --test spate_tls_mux_transport --test readme_spate_tls_config
 cargo test --locked --features spate-tls --lib infrastructure::spate::tls_tests
 cargo test --locked --no-default-features --features client,server,spate,tls --test spate_transport

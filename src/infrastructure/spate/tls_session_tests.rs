@@ -6,8 +6,8 @@ use super::{
 use crate::{
     application::server::server_tasks::ServerTasks,
     infrastructure::{
+        spate::tls::build_spate_client_tls,
         tcp::stream::{LynnStream, split_transport},
-        tls::tls_provider::build_client_tls_mode,
     },
     lynn_middleware::RequestContext,
     lynn_server::{LynnServer, LynnServerConfigBuilder, SessionHandle, SessionSendOutcome},
@@ -41,11 +41,9 @@ async fn secure_observer_waits_for_both_tls_halves_and_driver_destruction() {
     let (connector, acceptor) = tls_configs(&certs);
     let (_owner, tasks) = ServerTasks::new();
     let (client, server, endpoint, peer) = tls_pair(&connector, &acceptor).await;
-    let driver = server.get_ref().0.completion();
-    let (read, write, observer) = split_transport(
-        LynnStream::SpateTls(Box::new(server.into())),
-        tasks.connection(),
-    );
+    let driver = server.completion();
+    let (read, write, observer) =
+        split_transport(LynnStream::Spate(Box::new(server)), tasks.connection());
     drop(read);
     assert!(!observer.is_closed());
     assert!(driver.has_changed().is_ok());
@@ -74,7 +72,8 @@ async fn secure_private_push_and_close_observation_preserve_original_sessions() 
         HandlerResult::new_with_send(1, "registered".into(), vec![context.peer_addr()]).unwrap()
     }
     let certs = Certificates::new();
-    let connector = build_client_tls_mode(
+    let default_alpn = super::test_config().endpoint.alpn_protocols;
+    let connector = build_spate_client_tls(
         &TlsClientConfig {
             ca_cert_path: Some(certs.ca.clone()),
             client_cert_path: Some(certs.client_cert.clone()),
@@ -82,7 +81,7 @@ async fn secure_private_push_and_close_observation_preserve_original_sessions() 
             ..Default::default()
         },
         "127.0.0.1:1",
-        true,
+        &default_alpn,
     )
     .unwrap();
     let state = Arc::new(());

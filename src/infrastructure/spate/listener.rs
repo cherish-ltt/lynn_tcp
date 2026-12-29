@@ -17,9 +17,6 @@ use crate::infrastructure::{
 };
 
 #[cfg(feature = "spate-tls")]
-use crate::infrastructure::tcp::stream::StreamAcceptor;
-
-#[cfg(feature = "spate-tls")]
 use super::tls_mux::SpateTlsMuxStream;
 use super::{Mode, SpateConfig, stream::SpateStream};
 
@@ -87,7 +84,6 @@ impl SpateListener {
         max: Option<usize>,
         limiter: Option<Arc<ConnectionLimiter>>,
         queue: ReactorEventSender,
-        #[cfg(feature = "spate-tls")] acceptor: Arc<StreamAcceptor>,
         tasks: TaskLifecycle,
         max_handshakes: usize,
     ) {
@@ -161,8 +157,6 @@ impl SpateListener {
             let config = (*self.config).clone();
             let mode = self.mode;
             #[cfg(feature = "spate-tls")]
-            let acceptor = acceptor.clone();
-            #[cfg(feature = "spate-tls")]
             let marks = self.marks;
             tasks.spawn(async move {
                 let _handshake_permit = handshake_permit;
@@ -173,26 +167,11 @@ impl SpateListener {
                     result = tokio::time::timeout_at(deadline, async {
                         #[cfg(feature = "spate-tls")]
                         if matches!(mode, Mode::TlsMux) {
-                            let Some(tls_acceptor) = acceptor.spate_tls_acceptor() else {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "missing Spate TLS acceptor",
-                                ));
-                            };
-                            let stream = SpateTlsMuxStream::accept(
-                                connection,
-                                &config,
-                                tls_acceptor,
-                                marks,
-                            )
-                            .await?;
+                            let stream =
+                                SpateTlsMuxStream::accept(connection, &config, marks).await?;
                             return Ok(Some(LynnStream::SpateTlsMux(Box::new(stream))));
                         }
                         let stream = SpateStream::accept(connection, &config, mode).await?;
-                        #[cfg(feature = "spate-tls")]
-                        if matches!(mode, Mode::Tls) {
-                            return Ok(acceptor.accept(LynnStream::Spate(Box::new(stream)), addr).await);
-                        }
                         Ok::<_, io::Error>(Some(LynnStream::Spate(Box::new(stream))))
                     }) => result,
                 };

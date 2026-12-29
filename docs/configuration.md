@@ -2,7 +2,7 @@
 
 ## 概述
 
-`lynn_tcp` v2.17.0 的所有 feature 组合均要求 Rust 1.101.0 或更高版本。默认启用 `server` 与 `client`（`server` 会自动启用 `metrics`），其余能力默认关闭。
+`lynn_tcp` v2.17.1 的所有 feature 组合均要求 Rust 1.101.0 或更高版本。默认启用 `server` 与 `client`（`server` 会自动启用 `metrics`），其余能力默认关闭。
 
 ## 配置与用法
 

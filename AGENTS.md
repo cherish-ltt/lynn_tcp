@@ -746,3 +746,11 @@ docs/
   - **双传输依赖升级**（PR #150 / #151）：`kcp-ovo` 升级锁定至 `=0.16.0`（24 字节小端线协议兼容）、`spate-udp` 升级锁定至 `=0.5.2026122910`（同步 `rustls = "=0.23.49"`，底层升级为标准 QUIC v1 + TLS 1.3，适配 RFC 9000 §2.1 Stream ID 奇偶规则与跨进程证书配置，不与 `0.4.x` 互通）。
 - **版本同步与发版核验**：`Cargo.toml` / `Cargo.lock` 升级至 `2.17.0`；新增 `docs/update_logs/v2.17.0.md` 与 `docs/update_logs/unreleased.md`（重置为下一周期模板）；同步 `docs/version.md`、双语 README、`docs/quickstart.md`、`docs/configuration.md`、`docs/kcp.md`、`docs/kcp-tls.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/tls.md` 与本节（不改写历史更新日志与历史性能基准存档）；推送附注 tag `v2.17.0` 后分别核实 GitHub CI、`release.yml`（GitHub Release）与 `cargo-publish.yml`（crates.io）运行结果。
 
+### 10.57 v2.17.1 发布记录（修复 `spate-udp 0.5` 跨进程 Spate / Spate-TLS 握手与原生 QUIC TLS 1.3 单层化）
+
+- **根因与架构修复**：`v2.17.0` 升级 `spate-udp =0.5.2026122910` 后未将 `TlsServerConfig` / `TlsClientConfig` 透传至 `spate_udp::EndpointConfig` 且纯 `spate` 缺少跨进程客户端处理，导致跨进程 Spate / Spate-TLS 握手因进程内随机自签 `DEFAULT_TLS` 不匹配而报 `BadSignature`。本次新增 `src/infrastructure/spate/tls.rs`，在不引入新外部 crate 的前提下：
+  - **`spate-tls` 原生 QUIC TLS 1.3 单层化**：直接基于 `aws-lc-rs` 将 `TlsServerConfig` / `TlsClientConfig`（证书链、私钥、CA、mTLS `client_ca_path`、IPv4/IPv6 IP SAN 与自定义 DNS `server_name`、ALPN、分片上限、`enable_sni`、握手超时与严格禁用 0-RTT/tickets/resumption/跳过校验规则）注入 `spate_udp::EndpointConfig`；移除外层冗余的 `tokio-rustls` 包装（删除 `LynnStream::SpateTls`、`StreamAcceptor::SpateTls` 与 `SpateTlsMuxStream` 的逐流 `TlsStream`），单流 `/2` 复用无锁 `into_split` 全双工直通路径，多流 `/3` 共享单次原生 QUIC TLS 1.3 握手与单层 AEAD 加密。
+  - **纯 `spate` 跨进程零配置互通**：`SpateConfig::effective_client_endpoint_config(Mode::Plain)` 在 `endpoint.client_tls.is_none()` 时附加缓存的 `PlainSpateNoCertVerifier` QUIC TLS 1.3 客户端配置（对齐 `alpn_protocols`），保证独立进程间开箱互通；显式配置 `endpoint.client_tls` 或处于 `spate-tls` 模式时严格保留证书校验语义。
+- **跨进程与黑盒回归测试**：移除 `tests/spate_process.rs` 的共享 DER 环境变量绕过，补齐跨进程纯 `spate`（默认零配置 + 显式固定证书正反向）、`spate-tls` 单向（IP SAN / 自定义 SNI / 错误 SNI / 非法 CA）、`spate-tls` mTLS（合法 / 缺证 / 非法 CA 客户端证书）与 `spate-tls` 多流 `stream_routes`（`/3`）并发测试；在 `tests/cross_transport_diagnostics_blackbox.rs` 增加独立证书上下文与双独立 CA 隔离测试；保持 DDD/洋葱架构 `0/0` 静态守门全绿。
+- **版本与发版闭环**：`Cargo.toml` / `Cargo.lock` 升至 `2.17.1`；归档 `docs/update_logs/v2.17.1.md`，更新 `docs/version.md`、双语 README、`docs/spate.md`、`docs/spate-tls.md`、`docs/configuration.md`、`docs/quickstart.md`、`docs/kcp.md`、`docs/tls.md` 与本节；推送附注 tag `v2.17.1` 后分别核实 GitHub CI、`release.yml` 与 `cargo-publish.yml`。
+
