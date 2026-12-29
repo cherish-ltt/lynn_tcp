@@ -1,6 +1,6 @@
 use std::{any::type_name, marker::PhantomData};
 
-use crate::domain::model::{input_buf_vo::InputBufVO, lynn_user::ClientsStruct};
+use crate::domain::model::input_buf_vo::InputBufVO;
 use crate::domain::state::app_state::AppState;
 
 use super::handler_system::{ClientsContext, ParamContext, SystemParam, SystemParamState};
@@ -49,6 +49,7 @@ impl SystemParamState for InputBufVO {
 
 impl SystemParam for ClientsContext {
     type State = ClientsContext;
+    const NEEDS_CLIENTS: bool = true;
 }
 
 impl SystemParamState for ClientsContext {
@@ -60,7 +61,7 @@ impl SystemParamState for ClientsContext {
 
     fn get_param(_state: &Self, context: &ParamContext<'_>) -> Self::Item {
         match context.clients {
-            Some(clients) => ClientsContext::new(ClientsStruct(clients.clone())),
+            Some(clients) => ClientsContext::new(clients.to_directory()),
             None => ClientsContext::new_none(),
         }
     }

@@ -75,10 +75,13 @@
 //! }
 //! pub async fn my_service_with_buf(input_buf_vo: InputBufVO) -> HandlerResult {
 //!     println!(
-//!         "service read from :{}",
+//!         "service read {} bytes from :{}",
+//!         input_buf_vo.payload_slice().len(),
 //!         input_buf_vo.get_input_addr().unwrap()
 //!     );
-//!     HandlerResult::new_without_send()
+//!     input_buf_vo
+//!         .reply(2, input_buf_vo.payload_bytes())
+//!         .expect("payload fits the protocol limit")
 //! }
 //! pub async fn my_service_with_clients(clients_context: ClientsContext) -> HandlerResult {
 //!     HandlerResult::new_with_send(1, "hello lynn".into(), clients_context.get_all_clients_addrs().await).expect("payload fits the protocol limit")
@@ -94,15 +97,14 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     LynnServer::new_with_config(
-//!         LynnServerConfigBuilder::new()
-//!             .with_addr("0.0.0.0:9177").unwrap()
-//!             .with_server_max_connections(Some(&200))
-//!             // Suggestion 256-512
-//!             .with_server_max_taskpool_size(&512)
-//!             // ...more
-//!             .build(),
-//!         )
+//!     let config = LynnServerConfigBuilder::new()
+//!         .with_addr("0.0.0.0:9177")?
+//!         .with_server_max_connections(200)
+//!         // Suggestion 256-512
+//!         .with_server_max_taskpool_size(512)
+//!         // ...more
+//!         .try_build()?;
+//!     LynnServer::new_with_config(config)
 //!         .await
 //!         .add_router(1, my_service)
 //!         .add_router(2, my_service_with_buf)
@@ -117,10 +119,13 @@
 //! }
 //! pub async fn my_service_with_buf(input_buf_vo: InputBufVO) -> HandlerResult {
 //!     println!(
-//!         "service read from :{}",
+//!         "service read {} bytes from :{}",
+//!         input_buf_vo.payload_slice().len(),
 //!         input_buf_vo.get_input_addr().unwrap()
 //!     );
-//!     HandlerResult::new_without_send()
+//!     input_buf_vo
+//!         .reply(2, input_buf_vo.payload_bytes())
+//!         .expect("payload fits the protocol limit")
 //! }
 //! pub async fn my_service_with_clients(clients_context: ClientsContext) -> HandlerResult {
 //!     HandlerResult::new_with_send(1, "hello lynn".into(), clients_context.get_all_clients_addrs().await).expect("payload fits the protocol limit")
@@ -140,12 +145,16 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut client = LynnClient::new_with_ipv4("127.0.0.1:9177")
-//!             .await
-//!             .start()
-//!             .await;
-//!     let _ = client.send_data(HandlerResult::new_with_send_to_server(1, "hello".into()).expect("payload fits the protocol limit")).await;
+//!     let mut client = LynnClient::new_with_addr("127.0.0.1:9177")
+//!         .await
+//!         .try_start()
+//!         .await?;
+//!     let sender = client.sender().expect("connected client has sender");
+//!     sender
+//!         .send(HandlerResult::new_with_send_to_server(1, "hello".into())?)
+//!         .await?;
 //!     let input_buf_vo = client.get_receive_data().await.unwrap();
+//!     println!("received: {:?}", input_buf_vo.payload_slice());
 //!     Ok(())
 //! }
 //! # }
@@ -193,6 +202,7 @@ pub mod lynn_server {
     /// The server implementation, handling incoming connections and requests.
     pub use super::application::server::lynn_server::LynnServer;
     /// The server configuration API, providing methods to configure the server.
+    pub use super::application::server::server_config::IntoOptionalLimit;
     pub use super::application::server::server_config::LynnServerConfig;
     /// The server configuration builder, providing a fluent interface to build server configurations.
     pub use super::application::server::server_config::LynnServerConfigBuilder;
@@ -235,6 +245,7 @@ pub mod lynn_state {
     /// The global state extractor (`AppState<T>`), injected into server handler parameters.
     pub use super::domain::state::app_state::AppState;
     /// The type-keyed registry holding the shared state values of a server.
+    #[cfg(feature = "server")]
     pub use super::domain::state::state_registry::StateRegistry;
 }
 
@@ -272,7 +283,7 @@ pub mod lynn_tls {
 /// clients through `LynnClientConfigBuilder::with_spate(...)`. Spate is
 /// plaintext by default; enable `spate-tls` and configure TLS on both
 /// endpoints for TLS 1.3 over Spate. Spate cannot be combined with KCP.
-#[cfg(all(feature = "spate", any(feature = "client", feature = "server")))]
+#[cfg(feature = "spate")]
 pub mod lynn_spate {
     /// Spate adapter configuration.
     pub use crate::infrastructure::spate::SpateConfig;
@@ -293,7 +304,7 @@ pub mod lynn_client {
 }
 
 /// Optional plaintext KCP transport settings.
-#[cfg(all(feature = "kcp", any(feature = "client", feature = "server")))]
+#[cfg(feature = "kcp")]
 pub mod lynn_kcp {
     pub use crate::infrastructure::kcp::KcpConfig;
     pub use kcp_ovo::KcpConfig as KcpOptions;

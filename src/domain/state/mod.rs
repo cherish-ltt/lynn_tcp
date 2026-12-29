@@ -8,7 +8,9 @@
 //! several independent states (e.g. a database handle plus configuration).
 
 pub(crate) mod app_state;
+#[cfg(feature = "server")]
 pub mod state_registry;
 
 pub(crate) use app_state::AppState;
+#[cfg(feature = "server")]
 pub use state_registry::StateRegistry;
