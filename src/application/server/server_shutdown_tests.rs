@@ -1,9 +1,7 @@
 use super::*;
 use crate::{
     application::server::{
-        connection_session::ConnectionSession,
-        lynn_user::{LynnUser, new_last_active},
-        server_common::read_connection,
+        connection_session::ConnectionSession, lynn_user::LynnUser, server_common::read_connection,
         session_port::new_session_handle,
     },
     domain::model::session::SessionObserver,
@@ -92,9 +90,8 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
         let written = Arc::new(AtomicUsize::new(0));
         let blocked = Arc::new(Notify::new());
         let address: SocketAddr = "127.0.0.1:60000".parse().unwrap();
-        let identity = new_last_active();
         let (completion, observer) = SessionObserver::new();
-        let (user, writer, closed) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             Box::new(SessionIo::new(
                 ControlledWriter {
                     block,
@@ -106,21 +103,12 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
                 tasks.connection(),
             ))
             .into(),
-            identity.clone(),
             0,
             64,
             tasks.clone(),
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
-        let response_tx = user.response_sender();
-        let handle = new_session_handle(
-            &user,
-            observer.clone(),
-            closed.clone(),
-            tasks.clone(),
-            (9177, 7719),
-            crate::application::server::backpressure::test_backpressure(),
-        );
+        let handle = new_session_handle(&user, observer.clone(), tasks.clone(), (9177, 7719));
         user.send_response(&bytes::Bytes::from_static(b"response"))
             .await;
         if matches!(block, Block::Write | Block::Flush) {
@@ -140,32 +128,39 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             observation: None,
         };
         let self_target = user.response_target();
+        let conn = user.connection_quota();
         server.clients.0.insert(address, user);
         let session = ConnectionSession {
             handle,
             writer,
-            closed,
             clients: server.clients.0.clone(),
             addr: address,
-            last_communicate_time: identity.clone(),
+            conn,
             permit,
             tasks: tasks.clone(),
         };
         let (read, _peer) = tokio::io::duplex(64);
+        let ctx = Arc::new(
+            crate::application::server::server_common::ServerConnectionContext {
+                clients: server.clients.0.clone(),
+                lynn_router: server.lynn_router.clone(),
+                states: server.state_registry.clone(),
+                task_slots: Arc::new(Semaphore::new(1)),
+                tasks: tasks.clone(),
+                backpressure: crate::application::server::backpressure::test_backpressure(),
+                process_limit: 1,
+                read_timeout_secs: 0,
+                max_receive_bytes_size: 16384,
+                message_header_mark: 9177,
+                message_tail_mark: 7719,
+            },
+        );
         tasks.spawn(read_connection(
             Box::new(SessionIo::new(read, completion, tasks.connection())).into(),
             self_target,
             Arc::new(Semaphore::new(1)),
-            9177,
-            7719,
-            server.lynn_router.clone(),
-            Arc::new(Semaphore::new(1)),
-            server.state_registry.clone(),
+            ctx,
             session,
-            1,
-            0,
-            16384,
-            crate::application::server::backpressure::test_backpressure(),
         ));
         let outcome = timeout(
             Duration::from_secs(2),

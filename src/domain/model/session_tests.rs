@@ -21,22 +21,14 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (completion, observer) = SessionObserver::new();
     let (transport, _blocked_peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (user, writer, removed) = LynnUser::new(
+    let (user, writer) = LynnUser::new(
         Box::new(write).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
-    let handle = new_session_handle(
-        &user,
-        observer,
-        removed,
-        tasks.clone(),
-        (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
-    );
+    let handle = new_session_handle(&user, observer, tasks.clone(), (9177, 7719));
     assert_eq!(
         handle.try_send(1, "blocked".into()).unwrap(),
         SessionSendOutcome::Enqueued
@@ -57,22 +49,14 @@ async fn full_queue_is_nonblocking_and_isolated_from_another_session() {
     let (transport, mut healthy_peer) = tokio::io::duplex(64);
     let (healthy_read, write) =
         tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (healthy, healthy_writer, removed) = LynnUser::new(
+    let (healthy, healthy_writer) = LynnUser::new(
         Box::new(write).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
-    let healthy_handle = new_session_handle(
-        &healthy,
-        observer,
-        removed,
-        tasks.clone(),
-        (0xABCD, 0x1234),
-        crate::application::server::backpressure::test_backpressure(),
-    );
+    let healthy_handle = new_session_handle(&healthy, observer, tasks.clone(), (0xABCD, 0x1234));
     assert_eq!(
         healthy_handle.try_send(2, "ok".into()).unwrap(),
         SessionSendOutcome::Enqueued
@@ -136,22 +120,14 @@ async fn owner_cancellation_rejects_enqueue_before_transport_teardown() {
     let (completion, observer) = SessionObserver::new();
     let (transport, _peer) = tokio::io::duplex(64);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (user, writer, removed) = LynnUser::new(
+    let (user, writer) = LynnUser::new(
         Box::new(write).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
-    let handle = new_session_handle(
-        &user,
-        observer,
-        removed,
-        tasks,
-        (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
-    );
+    let handle = new_session_handle(&user, observer, tasks, (9177, 7719));
     drop(owner);
     assert_eq!(
         handle.try_send(1, Bytes::new()).unwrap(),
@@ -319,22 +295,14 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
     let (completion, observer) = SessionObserver::new();
     let (transport, _blocked_peer) = tokio::io::duplex(1);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (user, writer, removed) = LynnUser::new(
+    let (user, writer) = LynnUser::new(
         Box::new(write).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
-    let handle = new_session_handle(
-        &user,
-        observer,
-        removed,
-        tasks.clone(),
-        (9177, 7719),
-        crate::application::server::backpressure::test_backpressure(),
-    );
+    let handle = new_session_handle(&user, observer, tasks.clone(), (9177, 7719));
     assert_eq!(
         handle.try_send(1, "blocked".into()).unwrap(),
         SessionSendOutcome::Enqueued
@@ -358,22 +326,14 @@ async fn send_wait_reports_full_after_timeout_and_enqueues_when_healthy() {
     let (transport, mut healthy_peer) = tokio::io::duplex(64);
     let (healthy_read, write) =
         tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (healthy, healthy_writer, removed) = LynnUser::new(
+    let (healthy, healthy_writer) = LynnUser::new(
         Box::new(write).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        crate::application::server::backpressure::test_backpressure(),
+        &crate::application::server::backpressure::test_backpressure(),
     );
-    let healthy_handle = new_session_handle(
-        &healthy,
-        observer,
-        removed,
-        tasks.clone(),
-        (0xABCD, 0x1234),
-        crate::application::server::backpressure::test_backpressure(),
-    );
+    let healthy_handle = new_session_handle(&healthy, observer, tasks.clone(), (0xABCD, 0x1234));
     assert_eq!(
         healthy_handle
             .send_wait(2, "ok".into(), Duration::from_secs(1))
@@ -417,7 +377,9 @@ async fn concurrent_send_wait_under_global_full_cancel_and_timeout_restores_quot
 
     const MIB: usize = 1024 * 1024;
     let backpressure = Backpressure::new(BackpressurePolicy::Wait, 5, MIB, 4 * MIB, 12 * MIB);
-    let holder_conn = backpressure.quota.connection_state();
+    let holder_conn = backpressure
+        .quota
+        .connection_state(crate::application::server::lynn_user::now_millis());
     // Fill global budget completely (single-frame exception on an empty connection).
     let held_a = backpressure
         .quota
@@ -435,22 +397,8 @@ async fn concurrent_send_wait_under_global_full_cancel_and_timeout_restores_quot
     let (completion, observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(2 * MIB);
     let (read, write) = tokio::io::split(SessionIo::new(transport, completion, tasks.connection()));
-    let (user, writer, removed) = LynnUser::new(
-        Box::new(write).into(),
-        new_last_active(),
-        0,
-        64,
-        tasks.clone(),
-        backpressure.clone(),
-    );
-    let handle = new_session_handle(
-        &user,
-        observer,
-        removed,
-        tasks.clone(),
-        (9177, 7719),
-        backpressure.clone(),
-    );
+    let (user, writer) = LynnUser::new(Box::new(write).into(), 0, 64, tasks.clone(), &backpressure);
+    let handle = new_session_handle(&user, observer, tasks.clone(), (9177, 7719));
 
     // 32 concurrent send_wait tasks sharing one 1 MiB payload: half cancelled, half time out.
     let shared_payload = Bytes::from(vec![b'x'; MIB]);
