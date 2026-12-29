@@ -26,7 +26,7 @@
 
 采用 **DDD（领域驱动设计）+ 洋葱架构**，将核心领域逻辑与基础设施实现分离，提升可维护性和可扩展性。
 
-v2.17.0：完成 DDD/洋葱架构 0/0 清债与静态守门、Wave 1–6 全链路吞吐与每连接常驻内存深度优化、值化配置构建器与零拷贝 `InputBufVO::reply`、纯客户端零冗余依赖瘦身，以及可选 `kcp-ovo =0.16.0` 与 `spate-udp =0.5.2026122910`（标准 QUIC v1 + TLS 1.3）升级。详见 [v2.17.0 变更日志](docs/update_logs/v2.17.0.md) 与 [版本历史](docs/version.md)。
+v2.17.1：修复 `spate-udp 0.5` 跨进程 Spate / Spate-TLS 握手 `BadSignature` 缺陷，将 `spate-tls` 直接透传至原生 QUIC TLS 1.3 并移除冗余双重 TLS 包装，支持纯 Spate 零配置跨进程互通并补齐跨进程回归测试。详见 [v2.17.1 变更日志](docs/update_logs/v2.17.1.md) 与 [版本历史](docs/version.md)。
 
 ---
 
@@ -59,7 +59,7 @@ v2.17.0：完成 DDD/洋葱架构 0/0 清债与静态守门、Wave 1–6 全链�
 
 ```toml
 [dependencies]
-lynn_tcp = "=2.17.0"
+lynn_tcp = "=2.17.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing-subscriber = "0.3"
 ```

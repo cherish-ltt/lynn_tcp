@@ -480,3 +480,216 @@ async fn spate_tls_mux_concurrent_clients_roundtrip() {
     server.abort();
     let _ = server.await;
 }
+
+#[cfg(feature = "spate")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spate_independent_server_cert_contexts_connect_by_default_and_reject_mismatched_explicit_trust()
+ {
+    use lynn_tcp::lynn_spate::SpateConfig;
+
+    let cert_a = rcgen::generate_simple_self_signed(vec![
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "::1".into(),
+    ])
+    .unwrap();
+    let cert_b = rcgen::generate_simple_self_signed(vec![
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "::1".into(),
+    ])
+    .unwrap();
+
+    // Server uses an explicit certificate completely distinct from the process-local DEFAULT_TLS.
+    let mut server_spate = SpateConfig::default();
+    server_spate.endpoint = server_spate
+        .endpoint
+        .with_server_cert_der(
+            vec![spate_udp::CertificateDer::from(cert_a.cert.der().to_vec())],
+            spate_udp::PrivateKeyDer::Pkcs8(spate_udp::PrivatePkcs8KeyDer::from(
+                cert_a.signing_key.serialize_der(),
+            )),
+        )
+        .unwrap();
+    let server_cfg = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")
+        .unwrap()
+        .with_spate(server_spate)
+        .with_server_max_taskpool_size(4)
+        .with_connection_rate_limit(0)
+        .with_max_connections_per_ip(0)
+        .try_build()
+        .unwrap();
+    let (addr, server) = start_echo_server(server_cfg).await;
+
+    // 1. Default plain Spate client connects to an unrelated server certificate context.
+    let mut default_client = timeout(
+        Duration::from_secs(5),
+        LynnClient::new_with_config(
+            LynnClientConfigBuilder::new()
+                .with_server_addr(addr)
+                .unwrap()
+                .with_spate(SpateConfig::default())
+                .with_reconnect_max_attempts(1)
+                .with_connect_timeout_secs(5)
+                .try_build()
+                .unwrap(),
+        )
+        .await
+        .try_start(),
+    )
+    .await
+    .expect("plain spate default connect timed out")
+    .expect("plain spate default must connect across independent certificate contexts");
+
+    default_client
+        .send_data(
+            HandlerResult::new_with_send_to_server(1, b"indep-plain".to_vec().into()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let reply = timeout(Duration::from_secs(5), default_client.get_receive_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.get_all_bytes().as_ref(), b"indep-plain");
+    drop(default_client);
+
+    // 2. Explicit client_tls pinning cert_b MUST fail against server presenting cert_a.
+    let mut wrong_pin = SpateConfig::default();
+    wrong_pin.endpoint = wrong_pin
+        .endpoint
+        .with_client_root_certs_der(&[spate_udp::CertificateDer::from(cert_b.cert.der().to_vec())])
+        .unwrap();
+    let rejected = LynnClient::new_with_config(
+        LynnClientConfigBuilder::new()
+            .with_server_addr(addr)
+            .unwrap()
+            .with_spate(wrong_pin)
+            .with_reconnect_max_attempts(1)
+            .with_connect_timeout_secs(2)
+            .try_build()
+            .unwrap(),
+    )
+    .await
+    .try_start()
+    .await;
+    assert!(
+        rejected.is_err(),
+        "explicit client_tls pinned to an unrelated cert must reject the connection"
+    );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(feature = "spate-tls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spate_tls_independent_ca_isolation_rejects_cross_ca_and_missing_mtls_identity() {
+    use lynn_tcp::{
+        lynn_spate::SpateConfig,
+        lynn_tls::{TlsClientConfigBuilder, TlsServerConfig},
+    };
+
+    let ca_a = certificates::Certificates::new();
+    let ca_b = certificates::Certificates::new();
+
+    let server_cfg = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")
+        .unwrap()
+        .with_spate(SpateConfig::default())
+        .with_tls(
+            TlsServerConfig::new(&ca_a.server_cert, &ca_a.server_key).with_client_ca(&ca_a.ca),
+        )
+        .with_server_max_taskpool_size(4)
+        .with_connection_rate_limit(0)
+        .with_max_connections_per_ip(0)
+        .try_build()
+        .unwrap();
+    let (addr, server) = start_echo_server(server_cfg).await;
+
+    // 1. Valid CA A + client identity from CA A connects and exchanges data.
+    let mut ok_client = timeout(
+        Duration::from_secs(5),
+        LynnClient::new_with_config(
+            LynnClientConfigBuilder::new()
+                .with_server_addr(addr)
+                .unwrap()
+                .with_spate(SpateConfig::default())
+                .with_tls(
+                    TlsClientConfigBuilder::new()
+                        .with_ca_cert_path(&ca_a.ca)
+                        .with_client_auth(&ca_a.client_cert, &ca_a.client_key)
+                        .build(),
+                )
+                .with_reconnect_max_attempts(1)
+                .with_connect_timeout_secs(5)
+                .try_build()
+                .unwrap(),
+        )
+        .await
+        .try_start(),
+    )
+    .await
+    .expect("valid spate-tls mTLS timed out")
+    .expect("valid spate-tls mTLS must succeed");
+    ok_client
+        .send_data(HandlerResult::new_with_send_to_server(1, b"ca-a-ok".to_vec().into()).unwrap())
+        .await
+        .unwrap();
+    let reply = timeout(Duration::from_secs(5), ok_client.get_receive_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.get_all_bytes().as_ref(), b"ca-a-ok");
+    drop(ok_client);
+
+    // 2. Client trusting CA B must fail against server presenting CA A cert.
+    let wrong_ca = LynnClient::new_with_config(
+        LynnClientConfigBuilder::new()
+            .with_server_addr(addr)
+            .unwrap()
+            .with_spate(SpateConfig::default())
+            .with_tls(
+                TlsClientConfigBuilder::new()
+                    .with_ca_cert_path(&ca_b.ca)
+                    .with_client_auth(&ca_a.client_cert, &ca_a.client_key)
+                    .build(),
+            )
+            .with_reconnect_max_attempts(1)
+            .with_connect_timeout_secs(2)
+            .try_build()
+            .unwrap(),
+    )
+    .await
+    .try_start()
+    .await;
+    assert!(wrong_ca.is_err(), "untrusted server CA must fail");
+
+    // 3. Client trusting CA A but presenting no client cert must fail mTLS.
+    let no_client_cert = LynnClient::new_with_config(
+        LynnClientConfigBuilder::new()
+            .with_server_addr(addr)
+            .unwrap()
+            .with_spate(SpateConfig::default())
+            .with_tls(
+                TlsClientConfigBuilder::new()
+                    .with_ca_cert_path(&ca_a.ca)
+                    .build(),
+            )
+            .with_reconnect_max_attempts(1)
+            .with_connect_timeout_secs(2)
+            .try_build()
+            .unwrap(),
+    )
+    .await
+    .try_start()
+    .await;
+    assert!(
+        no_client_cert.is_err(),
+        "missing mTLS client cert must fail"
+    );
+
+    server.abort();
+    let _ = server.await;
+}

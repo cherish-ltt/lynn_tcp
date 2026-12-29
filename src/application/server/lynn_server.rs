@@ -363,11 +363,7 @@ impl<'a> LynnServer<'a> {
             #[cfg(all(not(feature = "tls"), any(feature = "kcp", feature = "spate")))]
             has_tls: false,
             #[cfg(feature = "spate-tls")]
-            tls_handshake_timeout_secs: self
-                .lynn_config
-                .tls
-                .as_ref()
-                .map(|tls| tls.handshake_timeout_secs),
+            tls: self.lynn_config.tls.as_ref(),
             #[cfg(feature = "kcp")]
             kcp: self.lynn_config.kcp.as_ref(),
             #[cfg(feature = "spate")]
@@ -406,28 +402,34 @@ impl<'a> LynnServer<'a> {
         #[cfg(feature = "tls")]
         let stream_acceptor = match self.lynn_config.tls.as_ref() {
             Some(tls_config) => {
-                #[cfg(not(feature = "kcp-tls"))]
-                let secure_kcp = false;
-                #[cfg(feature = "kcp-tls")]
-                let secure_kcp = self.lynn_config.kcp.is_some();
-                #[cfg(not(feature = "spate-tls"))]
-                let secure_spate = false;
                 #[cfg(feature = "spate-tls")]
-                let secure_spate = self.lynn_config.spate.is_some();
-                let acceptor = Arc::new(
-                    crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
-                        tls_config,
-                        secure_kcp || secure_spate,
-                    )?,
-                );
-                #[cfg(feature = "spate-tls")]
-                if secure_spate {
-                    Arc::new(StreamAcceptor::SpateTls(acceptor))
+                if self.lynn_config.spate.is_some() {
+                    Arc::new(StreamAcceptor::Plain)
                 } else {
+                    #[cfg(not(feature = "kcp-tls"))]
+                    let secure_kcp = false;
+                    #[cfg(feature = "kcp-tls")]
+                    let secure_kcp = self.lynn_config.kcp.is_some();
+                    let acceptor = Arc::new(
+                        crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
+                            tls_config, secure_kcp,
+                        )?,
+                    );
                     tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
                 }
                 #[cfg(not(feature = "spate-tls"))]
-                tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
+                {
+                    #[cfg(not(feature = "kcp-tls"))]
+                    let secure_kcp = false;
+                    #[cfg(feature = "kcp-tls")]
+                    let secure_kcp = self.lynn_config.kcp.is_some();
+                    let acceptor = Arc::new(
+                        crate::infrastructure::tls::tls_provider::build_server_acceptor_mode(
+                            tls_config, secure_kcp,
+                        )?,
+                    );
+                    tls_acceptor_variant(acceptor, secure_kcp, tls_config.handshake_timeout_secs)
+                }
             },
             None => Arc::new(StreamAcceptor::Plain),
         };

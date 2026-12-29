@@ -13,7 +13,7 @@
 
 use lynn_tcp::{
     lynn_server::{LynnServer, LynnServerConfigBuilder},
-    lynn_tcp_dependents::{HandlerResult, InputBufVO},
+    lynn_tcp_dependents::{HandlerResult, InputBufVO, InputBufVOTrait},
 };
 
 const METHOD_ID: u16 = 1;
@@ -25,8 +25,9 @@ const UNLIMITED_PER_IP: usize = 0;
 const UNLIMITED_RATE: u64 = 0;
 
 async fn echo_handler(input_buf_vo: InputBufVO) -> HandlerResult {
+    let method_id = input_buf_vo.clone().get_method_id().unwrap_or(METHOD_ID);
     input_buf_vo
-        .reply(METHOD_ID, input_buf_vo.payload_bytes())
+        .reply(method_id, input_buf_vo.payload_bytes())
         .expect("payload fits the protocol limit")
 }
 
@@ -97,6 +98,22 @@ fn main() {
         #[cfg(feature = "spate")]
         let config = if spate {
             let mut spate_config = lynn_tcp::lynn_spate::SpateConfig::default();
+            if let Ok(routes) = std::env::var("LYNN_BENCH_SPATE_STREAM_ROUTES") {
+                let mut route_count = 1usize;
+                for pair in routes.split(',').filter(|s| !s.trim().is_empty()) {
+                    let (method, stream_id) = pair
+                        .split_once('=')
+                        .expect("LYNN_BENCH_SPATE_STREAM_ROUTES entries must be method=stream_id");
+                    let method: u16 = method.trim().parse().expect("valid method id");
+                    let stream_id: u64 = stream_id.trim().parse().expect("valid stream id");
+                    spate_config = spate_config.with_stream_route(method, stream_id);
+                    route_count += 1;
+                }
+                spate_config.endpoint.max_concurrent_streams = spate_config
+                    .endpoint
+                    .max_concurrent_streams
+                    .max(route_count);
+            }
             if let (Ok(cert_path), Ok(key_path)) = (
                 std::env::var("LYNN_BENCH_SPATE_CERT_DER"),
                 std::env::var("LYNN_BENCH_SPATE_KEY_DER"),
@@ -119,13 +136,21 @@ fn main() {
         };
         #[cfg(feature = "tls")]
         let config = match (tls_cert, tls_key) {
-            (Some(cert), Some(key)) => config.with_tls_cert_paths(cert, key),
+            (Some(cert), Some(key)) => {
+                let mut tls_cfg = lynn_tcp::lynn_tls::TlsServerConfig::new(cert, key);
+                if let Ok(client_ca) = std::env::var("LYNN_BENCH_TLS_CLIENT_CA") {
+                    tls_cfg = tls_cfg.with_client_ca(client_ca);
+                }
+                config.with_tls(tls_cfg)
+            },
             _ => config,
         };
         let config = config.build();
         let server = LynnServer::new_with_config(config)
             .await
-            .add_router(METHOD_ID, echo_handler);
+            .add_router(METHOD_ID, echo_handler)
+            .add_router(2, echo_handler)
+            .add_router(3, echo_handler);
         let ready = server.startup_handle();
         let task = tokio::spawn(server.start());
         let addr = ready.wait().await.expect("server initialization");

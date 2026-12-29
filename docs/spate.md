@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate` 是默认关闭的纯 Spate UDP 传输适配。`lynn_tcp` v2.17.0 要求 Rust 1.101.0 或更高版本，精确锁定 `spate-udp =0.5.2026122910`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。`spate-udp 0.5.x` 底层默认且唯一采用标准 **QUIC v1（RFC 9000 / 9001 / 9002 + TLS 1.3 全加密，`rustls` + `aws-lc-rs`）**；未显式配置 `endpoint.server_tls` / `endpoint.client_tls` 时，上游在**进程内**生成随机自签名开发证书（同进程零配置互通，**跨进程部署必须通过 `with_server_cert_der` / `with_client_root_certs_der` 或 `with_server_tls` / `with_client_tls` 显式配置证书**）。Lynn 应用层的纯 Spate 模式（`\0lynn-spate/1`）本身不额外做业务证书身份校验；需要在 Lynn 帧层独立启用证书校验与 mTLS 时，可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
+`spate` 是默认关闭的纯 Spate UDP 传输适配。`lynn_tcp` v2.17.1 要求 Rust 1.101.0 或更高版本，精确锁定 `spate-udp =0.5.2026122910`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。`spate-udp 0.5.x` 底层默认且唯一采用标准 **QUIC v1（RFC 9000 / 9001 / 9002 + TLS 1.3 全加密，`rustls` + `aws-lc-rs`）**。在纯 Spate 模式（`\0lynn-spate/1`，未配置 `with_tls`）下：当客户端未显式设置 `endpoint.client_tls` 时，`lynn_tcp` 会自动附加跳过对端证书身份校验的 QUIC TLS 1.3 客户端配置，使独立进程间的服务端与客户端**零配置直接互通**（仍提供 QUIC 1-RTT 链路加密，但**不验证服务端身份、不防中间人攻击**）；若显式设置了 `endpoint.server_tls` / `endpoint.client_tls`（如 `with_server_cert_der` / `with_client_root_certs_der`），则严格保留证书校验语义。需要完整证书身份校验、SNI/IP SAN 验证或 mTLS 时，请在双端启用 `spate-tls` 并同时配置 `with_spate` 与 `with_tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 
 ## 配置与用法
 
@@ -26,7 +26,7 @@ CI feature 矩阵包含 `spate`、`client,spate`、`server,spate`、`client,serv
 
 ```toml
 [dependencies]
-lynn_tcp = { version = "=2.17.0", features = ["spate"] }
+lynn_tcp = { version = "=2.17.1", features = ["spate"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -78,8 +78,8 @@ let client = LynnClientConfigBuilder::new()
 | `endpoint.fec_mode` | `FecMode::Off` | 可选系统码 XOR FEC 冗余模式（`Off` / `Adaptive { loss_threshold_pct, group_size }` / `TailOnly { loss_threshold_pct }`）；默认关闭（0% 冗余开销），启用时 `loss_threshold_pct` 须在 `1..=50`、`group_size` 须在 `2..=16` |
 | `endpoint.log_migrations` | `false` | 上游默认 `false`，适配层显式保持关闭，避免污染 `READY <port>` stdout 及泄露对端地址 |
 | `endpoint.outbound_filter` | `None` | 测试用出站丢包钩子，默认关闭 |
-| `endpoint.server_tls` | `None` | QUIC v1 服务端 TLS 1.3 配置（`Option<Arc<spate_udp::TlsServerConfig>>`）；为 `None` 时使用进程内随机自签开发证书，跨进程部署须通过 `with_server_cert_der` / `with_server_tls` 显式配置 |
-| `endpoint.client_tls` | `None` | QUIC v1 客户端 TLS 1.3 配置（`Option<Arc<spate_udp::TlsClientConfig>>`）；为 `None` 时仅信任本进程自签开发证书，跨进程部署须通过 `with_client_root_certs_der` / `with_client_tls` 显式配置 |
+| `endpoint.server_tls` | `None` | QUIC v1 服务端 TLS 1.3 配置（`Option<Arc<spate_udp::TlsServerConfig>>`）；为 `None` 时使用进程内随机自签开发证书，启用 `spate-tls` 并配置 `with_tls` 时自动由 `TlsServerConfig` 生成注入 |
+| `endpoint.client_tls` | `None` | QUIC v1 客户端 TLS 1.3 配置（`Option<Arc<spate_udp::TlsClientConfig>>`）；纯 Spate 模式为 `None` 时自动采用无身份校验的跨进程默认客户端配置，显式配置时严格校验证书；启用 `spate-tls` 并配置 `with_tls` 时自动由 `TlsClientConfig` 生成注入 |
 | `endpoint.alpn_protocols` | `["spate", "h3"]` | QUIC TLS 1.3 ALPN 协商列表 |
 | `endpoint.server_name` | `"localhost"` | QUIC TLS 1.3 默认 SNI 服务端名 |
 | `endpoint.handshake_timeout` | `10s` | QUIC TLS 1.3 握手超时，必须非零 |
@@ -130,7 +130,7 @@ let _ = SpateOptions::default();
 
 - 从 `spate-udp 0.4.x` 升级：`spate-udp 0.5.x`（当前锁定 `0.5.2026122910`）为线协议破坏性升级——底层全面切换为标准 **QUIC v1 + TLS 1.3**（RFC 9000 / 9001 / 9002，`rustls::quic` + `aws-lc-rs`），**不与 `0.4.x` 及更早版本节点互通，客户端与服务端须同步升级**。
   - **Stream ID 迁移**：遵循 RFC 9000 §2.1，`SpateConfig::default().stream_id` 由 `1` 改为 `0`，自定义 `stream_id` 须为 `4` 的倍数，`stream_routes` 须为双向流 ID（客户端流 `0, 4, 8...`，服务端流 `1, 5, 9...`；Spate+TLS `/3` 仅允许客户端流 `4` 的倍数）。
-  - **跨进程证书**：`0.5.x` 在未配置 `server_tls`/`client_tls` 时仅生成进程内自签名证书，跨进程部署（包括独立 `bench_echo_server`）必须通过 `EndpointConfig::with_server_cert_der` / `with_client_root_certs_der`（或 `with_server_tls` / `with_client_tls`）显式配置共享信任的证书。
+  - **跨进程连通与证书**：纯 Spate 模式默认开箱跨进程互通（不校验服务端身份，仅适用于可信内网/回环/受控链路）；需要严格身份校验时，可通过 `with_server_cert_der` / `with_client_root_certs_der` 显式固定证书，或直接启用 `spate-tls` 并通过 `with_tls` 配置 CA / mTLS。
   - **结构体字面量**：全字段构造 `SpateOptions` / `EndpointConfig` 时需补齐 `server_tls`、`client_tls`、`alpn_protocols`、`server_name`、`handshake_timeout` 或使用 `..SpateOptions::default()`。
 - 从 TCP 迁移：启用 `spate`，双端加 `.with_spate(SpateConfig::default())`，确保地址允许 UDP 且双端都支持；业务 Handler、帧标记、路由、状态、中间件、广播与排空 API 不变。
 - 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。

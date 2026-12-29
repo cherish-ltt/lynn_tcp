@@ -504,6 +504,10 @@ impl SpateStream {
             ));
         }
         stream.write_all(expected).await?;
+        #[cfg(feature = "spate-tls")]
+        if matches!(mode, Mode::Tls) {
+            stream.write_all(super::TLS_READY).await?;
+        }
         connection.flush().await?;
         Ok(Self::new(stream, connection, None, config, mode))
     }
@@ -526,7 +530,7 @@ impl SpateStream {
             "[::]:0"
         };
         let endpoint =
-            Endpoint::bind_with_config(bind, config.effective_endpoint_config(mode)).await?;
+            Endpoint::bind_with_config(bind, config.effective_client_endpoint_config(mode)).await?;
         let cid = {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write_u128(u128::from(endpoint.local_addr()?.port()));
@@ -544,6 +548,17 @@ impl SpateStream {
                 io::ErrorKind::InvalidData,
                 "invalid Spate HELLO echo",
             ));
+        }
+        #[cfg(feature = "spate-tls")]
+        if matches!(mode, Mode::Tls) {
+            let mut ready = vec![0; super::TLS_READY.len()];
+            stream.read_exact(&mut ready).await?;
+            if ready.as_slice() != super::TLS_READY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Spate TLS server readiness",
+                ));
+            }
         }
         Ok(Self::new(stream, connection, Some(endpoint), config, mode))
     }

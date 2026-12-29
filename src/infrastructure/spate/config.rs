@@ -11,9 +11,14 @@ const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 #[cfg(feature = "spate-tls")]
 pub(crate) const MAX_TLS_MUX_STREAMS: usize = 16;
 
-/// Optional Spate UDP session settings. Plain Spate is unauthenticated; with
-/// the `spate-tls` feature and TLS configured it runs over TLS 1.3. Plaintext
-/// mode must only be deployed on trusted networks.
+/// Optional Spate UDP session settings.
+///
+/// Plain Spate runs over `spate-udp`'s QUIC v1 transport without peer identity
+/// verification unless `endpoint.server_tls` / `endpoint.client_tls` are
+/// explicitly supplied; deploy plain Spate only on trusted networks. With the
+/// `spate-tls` feature and `with_tls(...)` configured on both peers, strict
+/// TLS 1.3 authentication (CA, SNI/IP SAN, optional mTLS) is enforced directly
+/// by QUIC's native TLS 1.3 layer.
 #[derive(Clone, Debug)]
 pub struct SpateConfig {
     /// Underlying spate-udp endpoint settings.
@@ -90,6 +95,7 @@ impl SpateConfig {
     /// Returns the endpoint config passed to `spate-udp`. Single-stream TLS
     /// (`/2`) clamps `max_concurrent_streams` to `1` so unauthenticated peers
     /// cannot open idle extra streams against the connection receive window.
+    #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) fn effective_endpoint_config(&self, mode: super::Mode) -> EndpointConfig {
         let mut endpoint = self.endpoint.clone();
         #[cfg(feature = "spate-tls")]
@@ -98,6 +104,24 @@ impl SpateConfig {
         }
         #[cfg(not(feature = "spate-tls"))]
         let _ = mode;
+        endpoint
+    }
+
+    /// Returns the client-side endpoint config passed to `spate-udp`.
+    ///
+    /// In plain Spate mode (`Mode::Plain`), when no explicit `endpoint.client_tls`
+    /// is provided, attaches an unauthenticated QUIC TLS 1.3 client config so
+    /// independent processes connect out of the box without sharing a process-local
+    /// self-signed certificate. Explicit `endpoint.client_tls` and `spate-tls`
+    /// modes always preserve strict certificate verification.
+    #[cfg(feature = "client")]
+    pub(crate) fn effective_client_endpoint_config(&self, mode: super::Mode) -> EndpointConfig {
+        let mut endpoint = self.effective_endpoint_config(mode);
+        if matches!(mode, super::Mode::Plain) && endpoint.client_tls.is_none() {
+            endpoint.client_tls = Some(super::tls::plain_client_tls_with_alpn(
+                &endpoint.alpn_protocols,
+            ));
+        }
         endpoint
     }
 

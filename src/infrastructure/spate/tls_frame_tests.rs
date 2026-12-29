@@ -1,7 +1,7 @@
-use super::{Certificates, Mode, SpateStream, tls_configs};
+use super::{Certificates, Mode, SpateStream, client_config_with_tls, tls_configs};
 use crate::{
     domain::model::message_validation::MAX_MESSAGE_SIZE,
-    infrastructure::{spate::TLS_READY, tls::tls_provider::ClientTls},
+    infrastructure::spate::tls::SpateClientTls,
     lynn_server::{LynnServer, LynnServerConfigBuilder},
     lynn_state::AppState,
     lynn_tcp_dependents::{HandlerResult, InputBufVO, InputBufVOTrait},
@@ -20,23 +20,11 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) async fn connect(
-    addr: SocketAddr,
-    client: &ClientTls,
-) -> tokio_rustls::client::TlsStream<SpateStream> {
+pub(super) async fn connect(addr: SocketAddr, client: &SpateClientTls) -> SpateStream {
     timeout(Duration::from_secs(3), async {
-        let stream = SpateStream::connect(addr, &super::test_config(), Mode::Tls)
+        SpateStream::connect(addr, &client_config_with_tls(client), Mode::Tls)
             .await
-            .unwrap();
-        let mut stream = client
-            .connector
-            .connect(client.server_name.clone(), stream)
-            .await
-            .unwrap();
-        let mut ready = [0; TLS_READY.len()];
-        stream.read_exact(&mut ready).await.unwrap();
-        assert_eq!(ready, TLS_READY);
-        stream
+            .unwrap()
     })
     .await
     .expect("authenticated replacement must fit the server's single connection slot")
