@@ -17,7 +17,7 @@ use crate::application::server::backpressure::Backpressure;
 use crate::application::server::broadcast::BroadcastHandle;
 use crate::application::server::lynn_user::{ClientsStruct, new_last_active};
 use crate::application::server::server_common::{
-    add_client, observe_processing_duration_global, read_connection, spawn_check_heart,
+    add_client, observe_processing_duration_route, read_connection, spawn_check_heart,
 };
 use crate::application::server::server_config::{LynnServerConfig, resolve_socket_addr};
 use crate::application::server::server_ready::{ServerReady, ServerStartupError, StartupResult};
@@ -174,7 +174,7 @@ impl<'a> LynnServer<'a> {
         Self {
             clients: ClientsStruct(Arc::new(DashMap::new())),
             lynn_router: Arc::new(LynnRouter::with_duration_observer(
-                observe_processing_duration_global,
+                observe_processing_duration_route,
             )),
             middleware: MiddlewareChain::new(),
             lynn_config,
@@ -489,11 +489,11 @@ impl<'a> LynnServer<'a> {
                     let setup_backpressure = backpressure.clone();
                     async move {
                         let last_active = new_last_active();
-                        let Some((read_half, _self_tx, session)) = add_client(
-                            clients.clone(),
+                        let Some((read_half, self_target, session)) = add_client(
+                            clients,
                             stream,
                             addr,
-                            last_active.clone(),
+                            last_active,
                             permit,
                             write_timeout_secs,
                             system_channel_size,
@@ -507,14 +507,12 @@ impl<'a> LynnServer<'a> {
                         };
                         setup_tasks.spawn(read_connection(
                             read_half,
+                            self_target,
                             Arc::new(Semaphore::new(process_limit)),
-                            addr,
-                            clients,
                             marks.0,
                             marks.1,
                             router,
                             task_slots,
-                            last_active,
                             states,
                             session,
                             process_limit,

@@ -183,7 +183,7 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
     };
     let clients = Arc::new(DashMap::new());
     let identity = new_last_active();
-    let (read, self_tx, session) = add_client(
+    let (read, self_target, session) = add_client(
         clients.clone(),
         stream,
         addr,
@@ -211,14 +211,12 @@ async fn drain_with_gated_reader(stream: LynnStream, addr: SocketAddr, tasks: &S
             entered: Some(entered),
             release: gate,
         }),
+        self_target,
         Arc::new(Semaphore::new(1)),
-        addr,
-        clients,
         9177,
         7719,
         Arc::new(LynnRouter::new()),
         Arc::new(Semaphore::new(1)),
-        identity,
         Arc::new(StateRegistry::new()),
         session,
         1,

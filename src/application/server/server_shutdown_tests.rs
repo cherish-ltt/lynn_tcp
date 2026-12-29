@@ -139,6 +139,7 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
             per_ip: limiter.acquire(address.ip()).await,
             observation: None,
         };
+        let self_target = user.response_target();
         server.clients.0.insert(address, user);
         let session = ConnectionSession {
             handle,
@@ -153,14 +154,12 @@ async fn one_deadline_cancels_blocked_write_flush_shutdown_and_full_queue() {
         let (read, _peer) = tokio::io::duplex(64);
         tasks.spawn(read_connection(
             Box::new(SessionIo::new(read, completion, tasks.connection())).into(),
+            self_target,
             Arc::new(Semaphore::new(1)),
-            address,
-            server.clients.0.clone(),
             9177,
             7719,
             server.lynn_router.clone(),
             Arc::new(Semaphore::new(1)),
-            identity,
             server.state_registry.clone(),
             session,
             1,

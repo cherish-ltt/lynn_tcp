@@ -106,6 +106,15 @@ pub(crate) trait IHandler: Send + Sync + 'static {
         &self,
         context: &ParamContext<'_>,
     ) -> Pin<Box<dyn Future<Output = HandlerResult> + Send + 'static>>;
+
+    /// Reports whether this handler's parameters include [`ClientsContext`].
+    ///
+    /// Routes whose terminal handler never extracts `ClientsContext` skip cloning
+    /// and trait-object coercing `ClientsDirectoryRef` on every middleware request.
+    #[inline(always)]
+    fn needs_clients(&self) -> bool {
+        true
+    }
 }
 
 impl<Param: SystemParam, F: SystemParamFunction<Param>> IHandler for FunctionSystem<F, Param> {
@@ -116,10 +125,18 @@ impl<Param: SystemParam, F: SystemParamFunction<Param>> IHandler for FunctionSys
         let param = Param::State::get_param(&self.1, context);
         self.0.run(param)
     }
+
+    #[inline(always)]
+    fn needs_clients(&self) -> bool {
+        Param::NEEDS_CLIENTS
+    }
 }
 
 pub(crate) trait SystemParam: Send + Sync + 'static {
     type State: SystemParamState<Item = Self>;
+
+    /// Whether extracting this parameter requires `ParamContext::clients`.
+    const NEEDS_CLIENTS: bool = false;
 }
 
 pub(crate) trait SystemParamState: Send + Sync + 'static {

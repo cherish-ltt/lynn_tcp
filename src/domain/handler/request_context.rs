@@ -4,10 +4,12 @@ use std::{
     sync::Arc,
 };
 
+use crate::domain::model::input_buf_vo::InputBufVO;
 use crate::domain::model::session::SessionHandle;
 use crate::domain::state::app_state::AppState;
+use crate::domain::state::state_registry::StateRegistry;
 
-use super::handler_system::HandlerContext;
+use super::handler_system::{ClientsContext, HandlerContext};
 
 type AnyValue = Arc<dyn Any + Send + Sync>;
 
@@ -83,6 +85,16 @@ impl StagedData {
             Self::Many(entries) => Some(RequestData::Many(Arc::new(entries))),
         }
     }
+
+    fn from_request_data(data: Option<RequestData>) -> Self {
+        match data {
+            None => Self::None,
+            Some(RequestData::One(type_id, value)) => Self::One(type_id, value),
+            Some(RequestData::Many(entries)) => Self::Many(
+                Arc::try_unwrap(entries).unwrap_or_else(|shared| shared.as_ref().clone()),
+            ),
+        }
+    }
 }
 
 /// Read-only metadata and typed data belonging to one matched request.
@@ -98,12 +110,25 @@ pub struct RequestContext {
 
 impl RequestContext {
     pub(crate) fn new(method_id: u16, peer_addr: SocketAddr, session: SessionHandle) -> Self {
+        Self::with_data(method_id, peer_addr, session, None)
+    }
+
+    fn with_data(
+        method_id: u16,
+        peer_addr: SocketAddr,
+        session: SessionHandle,
+        data: Option<RequestData>,
+    ) -> Self {
         Self {
             method_id,
             peer_addr,
             session,
-            data: None,
+            data,
         }
+    }
+
+    fn into_parts(self) -> (u16, SocketAddr, SessionHandle, Option<RequestData>) {
+        (self.method_id, self.peer_addr, self.session, self.data)
     }
 
     pub fn method_id(&self) -> u16 {
@@ -132,37 +157,67 @@ impl RequestContext {
 
 /// An owned request passed through middleware without changing its route or payload.
 pub struct MiddlewareRequest {
-    context: HandlerContext,
+    input_buf_vo: InputBufVO,
+    clients_context: ClientsContext,
+    states: Arc<StateRegistry>,
+    method_id: u16,
+    peer_addr: SocketAddr,
+    session: SessionHandle,
     data: StagedData,
 }
 
 impl MiddlewareRequest {
     pub(crate) fn new(context: HandlerContext) -> Self {
+        let (method_id, peer_addr, session, data) = context.request_context.into_parts();
         Self {
-            context,
+            input_buf_vo: context.input_buf_vo,
+            clients_context: context.clients_context,
+            states: context.states,
+            method_id,
+            peer_addr,
+            session,
+            data: StagedData::from_request_data(data),
+        }
+    }
+
+    pub(crate) fn from_parts(
+        input_buf_vo: InputBufVO,
+        clients_context: ClientsContext,
+        states: Arc<StateRegistry>,
+        method_id: u16,
+        peer_addr: SocketAddr,
+        session: SessionHandle,
+    ) -> Self {
+        Self {
+            input_buf_vo,
+            clients_context,
+            states,
+            method_id,
+            peer_addr,
+            session,
             data: StagedData::None,
         }
     }
 
     pub fn method_id(&self) -> u16 {
-        self.context.request_context.method_id()
+        self.method_id
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
-        self.context.request_context.peer_addr()
+        self.peer_addr
     }
 
     pub fn session(&self) -> &SessionHandle {
-        self.context.request_context.session()
+        &self.session
     }
 
     /// Borrows the original business payload without advancing the handler's cursor.
     pub fn payload(&self) -> &[u8] {
-        self.context.input_buf_vo.payload()
+        self.input_buf_vo.payload()
     }
 
     pub fn app_state<T: Send + Sync + 'static>(&self) -> Option<AppState<T>> {
-        self.context.states.get::<T>().map(AppState::new)
+        self.states.get::<T>().map(AppState::new)
     }
 
     /// Replaces data of the same type and returns the previous value, if any.
@@ -177,9 +232,18 @@ impl MiddlewareRequest {
         self.data.get(TypeId::of::<T>())?.clone().downcast().ok()
     }
 
-    pub(crate) fn into_context(mut self) -> HandlerContext {
-        self.context.request_context.data = self.data.freeze();
-        self.context
+    pub(crate) fn into_context(self) -> HandlerContext {
+        HandlerContext::new(
+            self.input_buf_vo,
+            self.clients_context,
+            self.states,
+            RequestContext::with_data(
+                self.method_id,
+                self.peer_addr,
+                self.session,
+                self.data.freeze(),
+            ),
+        )
     }
 }
 
