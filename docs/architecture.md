@@ -102,6 +102,12 @@ KCP+TLS 先发送 `close_notify` 再等待 KCP EOF 确认；Spate+TLS 先发送 
 
 释放服务端或取消 `LynnServer::start()` / `start_with_shutdown()` 会取消其 worker、handler、心跳、待决握手及活跃连接。取消为异步过程，不保证请求/响应队列排空或 TLS 优雅关闭；需要确认交付的交互应在取消前完成。
 
+### 特性门控与依赖边界
+
+- `server` 特性按需启用 `metrics`（`prometheus`）、`crossbeam-deque`、`dashmap` 与 `socket2`；
+- 纯客户端（`--no-default-features --features client`）仅保留最小异步运行时与帧编解码依赖，不引入 `dashmap`、`crossbeam-deque`、`socket2`、`prometheus` 等服务端依赖；
+- `kcp` / `kcp-tls` / `spate` / `spate-tls` / `tls` / `seaorm` 全部为可选特性，默认关闭且互不隐式回退；全局初始化统一使用标准库 `std::sync::LazyLock` / `OnceLock`（无 `lazy_static` 依赖）。
+
 ### 空闲缓冲回收与业务帧保活
 
 连接在无待解析残帧挂起读取或写队列排空空闲时，会自动将每连接堆上接收缓冲（`BigBufReader`）、响应编码暂存缓冲与客户端写暂存缓冲缩容归零，避免短时大包或突发流量后长期常驻冗余堆内存；服务端处理入站业务帧时同步节流刷新连接活跃时间，持续业务流量跨越多个心跳超时周期也不会被心跳扫描误断。

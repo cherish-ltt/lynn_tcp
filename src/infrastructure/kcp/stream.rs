@@ -213,7 +213,13 @@ impl AsyncWrite for KcpStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.flush.is_none() {
+            if let Some(error) = this.error.borrow().as_ref() {
+                return Poll::Ready(Err(io::Error::other(error.clone())));
+            }
             let expected = this.written;
+            if this.acknowledged.borrow().0 >= expected {
+                return Poll::Ready(Ok(()));
+            }
             let mut ack = this.acknowledged.clone();
             this.flush = Some(Box::pin(async move {
                 ack.wait_for(|count| count.0 >= expected)
@@ -239,6 +245,9 @@ impl AsyncWrite for KcpStream {
         let this = self.get_mut();
         std::task::ready!(Pin::new(&mut this.io).poll_shutdown(cx))?;
         if this.shutdown.is_none() {
+            if this.acknowledged.borrow().1 {
+                return Poll::Ready(Ok(()));
+            }
             let mut ack = this.acknowledged.clone();
             this.shutdown = Some(Box::pin(async move {
                 ack.wait_for(|progress| progress.1).await.map_err(|_| {
@@ -250,6 +259,10 @@ impl AsyncWrite for KcpStream {
                 Ok(())
             }));
         }
-        this.shutdown.as_mut().unwrap().as_mut().poll(cx)
+        let result = this.shutdown.as_mut().unwrap().as_mut().poll(cx);
+        if result.is_ready() {
+            this.shutdown = None;
+        }
+        result
     }
 }

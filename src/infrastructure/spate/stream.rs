@@ -641,6 +641,7 @@ impl AsyncRead for SpateStream {
                     streams,
                     out,
                     last_read,
+                    accept_closed,
                     ..
                 } = mux.as_mut();
                 let last = *last_read;
@@ -685,9 +686,14 @@ impl AsyncRead for SpateStream {
                     return Poll::Ready(Ok(()));
                 }
                 if !streams.is_empty() && streams.values().all(|peer| peer.read_eof) {
+                    out.clear();
+                    for peer in streams.values_mut() {
+                        peer.buffer = BytesMut::new();
+                    }
                     return Poll::Ready(Ok(()));
                 }
-                if streams.is_empty() && mux.accept_closed {
+                if streams.is_empty() && *accept_closed {
+                    out.clear();
                     return Poll::Ready(Ok(()));
                 }
                 if hit_raw_budget {
@@ -829,9 +835,11 @@ impl AsyncWrite for SpateStream {
             this.shutdown_flush = Some(Self::flush_future(&this.connection, this.flush_timeout));
         }
         let result = this.shutdown_flush.as_mut().unwrap().as_mut().poll(cx);
-        if let Poll::Ready(Ok(())) = &result {
+        if result.is_ready() {
             this.shutdown_flush = None;
-            this.shutdown_done = true;
+            if matches!(result, Poll::Ready(Ok(()))) {
+                this.shutdown_done = true;
+            }
         }
         result
     }
@@ -903,9 +911,11 @@ impl AsyncWrite for SpateSingleWriteHalf {
             ));
         }
         let result = this.shutdown_flush.as_mut().unwrap().as_mut().poll(cx);
-        if let Poll::Ready(Ok(())) = &result {
+        if result.is_ready() {
             this.shutdown_flush = None;
-            this.shutdown_done = true;
+            if matches!(result, Poll::Ready(Ok(()))) {
+                this.shutdown_done = true;
+            }
         }
         result
     }
