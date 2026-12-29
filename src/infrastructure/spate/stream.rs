@@ -179,6 +179,7 @@ struct MuxState {
     accept: Option<AcceptFuture>,
     accept_closed: bool,
     opening: Option<Opening>,
+    is_server: bool,
     routes: BTreeMap<u16, u64>,
     default_stream_id: u64,
     pending: BytesMut,
@@ -188,7 +189,7 @@ struct MuxState {
 }
 
 impl MuxState {
-    fn new(initial: Stream, config: &SpateConfig) -> Self {
+    fn new(initial: Stream, config: &SpateConfig, is_server: bool) -> Self {
         let mut streams = BTreeMap::new();
         streams.insert(config.stream_id, MuxPeer::new(initial));
         Self {
@@ -196,6 +197,7 @@ impl MuxState {
             accept: None,
             accept_closed: false,
             opening: None,
+            is_server,
             routes: config.stream_routes.clone(),
             default_stream_id: config.stream_id,
             pending: BytesMut::new(),
@@ -253,11 +255,20 @@ fn ensure_stream(
         }
         match mux.opening.take() {
             None => {
-                let connection = connection.clone();
-                mux.opening = Some(Opening::Open {
-                    id,
-                    future: Box::pin(async move { connection.open_stream(id).await }),
-                });
+                // RFC 9000 §2.1: client-initiated stream IDs have bit 0 == 0,
+                // server-initiated stream IDs have bit 0 == 1. If the target
+                // stream belongs to the remote peer's parity, accept it instead
+                // of calling `open_stream(id)` (which would fail with InvalidInput).
+                let local_initiator = ((id & 1) == 1) == mux.is_server;
+                if local_initiator {
+                    let connection = connection.clone();
+                    mux.opening = Some(Opening::Open {
+                        id,
+                        future: Box::pin(async move { connection.open_stream(id).await }),
+                    });
+                } else {
+                    mux.opening = Some(Opening::Accept { id });
+                }
             },
             Some(Opening::Open {
                 id: opening_id,
@@ -446,7 +457,7 @@ impl SpateStream {
         mode: Mode,
     ) -> Self {
         let inner = if matches!(mode, Mode::Plain) && use_mux(config) {
-            Inner::Mux(Box::new(MuxState::new(stream, config)))
+            Inner::Mux(Box::new(MuxState::new(stream, config, endpoint.is_none())))
         } else {
             Inner::Single(Box::new(stream))
         };
@@ -1049,7 +1060,7 @@ mod tests {
         let mut config = SpateConfig::default();
         config.endpoint.max_concurrent_streams = 4;
         config.endpoint.ack_delay = Duration::from_millis(1);
-        config.stream_routes.insert(2, 2);
+        config.stream_routes.insert(2, 4);
 
         let server_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
             .await
@@ -1064,13 +1075,13 @@ mod tests {
             (server_ep, stream)
         });
 
-        // Raw Spate client writes a partial 256 KiB frame (> READ_PEER_RAW_BUDGET) on stream 1
-        // and a complete small frame on stream 2 concurrently.
+        // Raw Spate client writes a partial 256 KiB frame (> READ_PEER_RAW_BUDGET) on stream 0
+        // and a complete small frame on stream 4 concurrently.
         let client_ep = Endpoint::bind_with_config("127.0.0.1:0", config.endpoint.clone())
             .await
             .unwrap();
         let client_conn = client_ep.connect(addr, 77).await.unwrap();
-        let mut s1 = client_conn.open_stream(1).await.unwrap();
+        let mut s1 = client_conn.open_stream(0).await.unwrap();
         let hello = Mode::Plain.hello();
         s1.write_all(hello).await.unwrap();
         client_conn.flush().await.unwrap();
@@ -1083,7 +1094,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let mut s2 = client_conn.open_stream(2).await.unwrap();
+        let mut s2 = client_conn.open_stream(4).await.unwrap();
         let large_frame = build_test_frame(1, &vec![0xA5u8; 256 * 1024]);
         let small_frame = build_test_frame(2, b"fast-small-frame");
 

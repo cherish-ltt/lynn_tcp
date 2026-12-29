@@ -96,7 +96,24 @@ fn main() {
         };
         #[cfg(feature = "spate")]
         let config = if spate {
-            config.with_spate(lynn_tcp::lynn_spate::SpateConfig::default())
+            let mut spate_config = lynn_tcp::lynn_spate::SpateConfig::default();
+            if let (Ok(cert_path), Ok(key_path)) = (
+                std::env::var("LYNN_BENCH_SPATE_CERT_DER"),
+                std::env::var("LYNN_BENCH_SPATE_KEY_DER"),
+            ) {
+                let cert_bytes = std::fs::read(&cert_path).expect("read LYNN_BENCH_SPATE_CERT_DER");
+                let key_bytes = std::fs::read(&key_path).expect("read LYNN_BENCH_SPATE_KEY_DER");
+                spate_config.endpoint = spate_config
+                    .endpoint
+                    .with_server_cert_der(
+                        vec![spate_udp::CertificateDer::from(cert_bytes)],
+                        spate_udp::PrivateKeyDer::Pkcs8(spate_udp::PrivatePkcs8KeyDer::from(
+                            key_bytes,
+                        )),
+                    )
+                    .expect("valid Spate server DER cert/key");
+            }
+            config.with_spate(spate_config)
         } else {
             config
         };

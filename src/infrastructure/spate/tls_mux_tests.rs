@@ -147,6 +147,8 @@ async fn single_stream_with_high_max_concurrent_streams_uses_v2_and_clamps_endpo
         tls.write_all(b"world").await.unwrap();
         tls.flush().await.unwrap();
         tls.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(tls.read(&mut eof).await.unwrap(), 0);
     };
     let connect = async {
         let raw = SpateStream::connect(addr, &wide_single, Mode::Tls)
@@ -182,9 +184,9 @@ async fn single_stream_with_high_max_concurrent_streams_uses_v2_and_clamps_endpo
         .await
         .unwrap();
     let conn = probe.connect(clamped_addr, 42).await.unwrap();
-    let mut s1 = conn.open_stream(1).await.unwrap();
+    let mut s1 = conn.open_stream(0).await.unwrap();
     s1.write_all(Mode::Tls.hello()).await.unwrap();
-    let mut s2 = conn.open_stream(2).await.unwrap();
+    let mut s2 = conn.open_stream(4).await.unwrap();
     s2.write_all(b"extra").await.unwrap();
     let server_conn = timeout(Duration::from_secs(2), clamped_server.accept())
         .await
@@ -194,7 +196,7 @@ async fn single_stream_with_high_max_concurrent_streams_uses_v2_and_clamps_endpo
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first.stream_id(), 1);
+    assert_eq!(first.stream_id(), 0);
     assert!(
         timeout(Duration::from_millis(150), server_conn.accept_stream())
             .await
@@ -216,7 +218,7 @@ async fn mode_mismatch_and_stream_set_superset_subset_fail_deterministically() {
 
     // Case 1: /2 server vs /3 client fails.
     let v2_cfg = SpateConfig::default();
-    let v3_cfg = mux_config(&[(2, 2)]);
+    let v3_cfg = mux_config(&[(2, 4)]);
     let ep = Endpoint::bind_with_config("127.0.0.1:0", v2_cfg.effective_endpoint_config(Mode::Tls))
         .await
         .unwrap();
@@ -242,9 +244,9 @@ async fn mode_mismatch_and_stream_set_superset_subset_fail_deterministically() {
     assert!(client_res.is_err());
     assert!(server_task.await.unwrap().is_err());
 
-    // Case 2: Superset race — server expects {1, 2}, client opens {1, 2, 3}.
-    let server_cfg = mux_config(&[(2, 2)]);
-    let client_cfg = mux_config(&[(2, 2), (3, 3)]);
+    // Case 2: Superset race — server expects {0, 4}, client opens {0, 4, 8}.
+    let server_cfg = mux_config(&[(2, 4)]);
+    let client_cfg = mux_config(&[(2, 4), (3, 8)]);
     let ep = Endpoint::bind_with_config("127.0.0.1:0", server_cfg.endpoint.clone())
         .await
         .unwrap();
@@ -287,9 +289,9 @@ async fn mode_mismatch_and_stream_set_superset_subset_fail_deterministically() {
         "diagnostic should explain set difference: {server_err}"
     );
 
-    // Case 3: Subset — server expects {1, 2, 3}, client opens {1, 2}.
-    let server_cfg = mux_config(&[(2, 2), (3, 3)]);
-    let client_cfg = mux_config(&[(2, 2)]);
+    // Case 3: Subset — server expects {0, 4, 8}, client opens {0, 4}.
+    let server_cfg = mux_config(&[(2, 4), (3, 8)]);
+    let client_cfg = mux_config(&[(2, 4)]);
     let ep = Endpoint::bind_with_config("127.0.0.1:0", server_cfg.endpoint.clone())
         .await
         .unwrap();
@@ -330,7 +332,7 @@ async fn mode_mismatch_and_stream_set_superset_subset_fail_deterministically() {
 #[tokio::test]
 async fn runtime_extra_stream_after_handshake_is_rejected() {
     let certs = Certificates::new();
-    let config = mux_config(&[(2, 2)]);
+    let config = mux_config(&[(2, 4)]);
     let server_tls = Arc::new(
         build_server_acceptor_mode(
             &TlsServerConfig::new(certs.server_cert.clone(), certs.server_key.clone()),
@@ -365,10 +367,10 @@ async fn runtime_extra_stream_after_handshake_is_rejected() {
         .await
         .unwrap();
     let conn = client_ep.connect(addr, 777).await.unwrap();
-    let expected: BTreeSet<u64> = [1, 2].into_iter().collect();
+    let expected: BTreeSet<u64> = [0, 4].into_iter().collect();
     let ready = encode_tls_mux_ready(&expected);
     let mut established = Vec::new();
-    for id in [1u64, 2] {
+    for id in [0u64, 4] {
         let mut raw = conn.open_stream(id).await.unwrap();
         raw.write_all(Mode::TlsMux.hello()).await.unwrap();
         raw.flush().await.unwrap();
@@ -393,7 +395,7 @@ async fn runtime_extra_stream_after_handshake_is_rejected() {
         .unwrap();
 
     // Open an unauthorized extra stream after handshake completed.
-    let mut extra = conn.open_stream(99).await.unwrap();
+    let mut extra = conn.open_stream(96).await.unwrap();
     extra.write_all(b"sneaky").await.unwrap();
     extra.flush().await.unwrap();
 
@@ -403,14 +405,14 @@ async fn runtime_extra_stream_after_handshake_is_rejected() {
         .unwrap()
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert!(err.to_string().contains("unexpected extra Spate stream 99"));
+    assert!(err.to_string().contains("unexpected extra Spate stream 96"));
     drop(established);
 }
 
 #[tokio::test]
 async fn heartbeat_always_routes_to_default_stream_and_custom_marks_and_shrink_work() {
-    // Route method_id 0 to stream 9; heartbeat (constructor_id=2, method_id=0) must still stay on default stream 1.
-    let config = mux_config(&[(0, 9), (2, 2)]);
+    // Route method_id 0 to stream 8; heartbeat (constructor_id=2, method_id=0) must still stay on default stream 0.
+    let config = mux_config(&[(0, 8), (2, 4)]);
     let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
     let (mut server, mut client, _ep) = establish_mux_pair(config, marks).await;
 
@@ -462,7 +464,7 @@ async fn heartbeat_always_routes_to_default_stream_and_custom_marks_and_shrink_w
 async fn partial_frame_on_one_stream_does_not_block_complete_frame_on_another_and_invalid_marks_fail()
  {
     let certs = Certificates::new();
-    let config = mux_config(&[(2, 2)]);
+    let config = mux_config(&[(2, 4)]);
     let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
     let server_tls = Arc::new(
         build_server_acceptor_mode(
@@ -497,10 +499,10 @@ async fn partial_frame_on_one_stream_does_not_block_complete_frame_on_another_an
         .await
         .unwrap();
     let conn = client_ep.connect(addr, 888).await.unwrap();
-    let expected: BTreeSet<u64> = [1, 2].into_iter().collect();
+    let expected: BTreeSet<u64> = [0, 4].into_iter().collect();
     let ready = encode_tls_mux_ready(&expected);
     let mut streams = std::collections::BTreeMap::new();
-    for id in [1u64, 2] {
+    for id in [0u64, 4] {
         let mut raw = conn.open_stream(id).await.unwrap();
         raw.write_all(Mode::TlsMux.hello()).await.unwrap();
         raw.flush().await.unwrap();
@@ -523,15 +525,15 @@ async fn partial_frame_on_one_stream_does_not_block_complete_frame_on_another_an
         .unwrap()
         .unwrap();
 
-    // Send only half of a frame on stream 1.
+    // Send only half of a frame on stream 0.
     let f1 = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 1, b"stream-one-data");
-    let s1 = streams.get_mut(&1).unwrap();
+    let s1 = streams.get_mut(&0).unwrap();
     s1.write_all(&f1[..8]).await.unwrap();
     s1.flush().await.unwrap();
 
-    // Send a complete frame on stream 2 — it must be delivered without waiting for stream 1.
+    // Send a complete frame on stream 4 — it must be delivered without waiting for stream 0.
     let f2 = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 2, b"stream-two-ok");
-    let s2 = streams.get_mut(&2).unwrap();
+    let s2 = streams.get_mut(&4).unwrap();
     s2.write_all(&f2).await.unwrap();
     s2.flush().await.unwrap();
 
@@ -545,7 +547,7 @@ async fn partial_frame_on_one_stream_does_not_block_complete_frame_on_another_an
     .unwrap();
     assert_eq!(received, f2);
 
-    // Now send an invalid header mark on stream 2 — whole connection must fail immediately.
+    // Now send an invalid header mark on stream 4 — whole connection must fail immediately.
     let bad = frame(0x9999, CUSTOM_TAIL, 1, 2, b"bad");
     s2.write_all(&bad[..2]).await.unwrap();
     s2.flush().await.unwrap();
@@ -562,7 +564,7 @@ async fn partial_frame_on_one_stream_does_not_block_complete_frame_on_another_an
 #[tokio::test]
 async fn half_close_stalling_times_out_with_bounded_deadline() {
     let certs = Certificates::new();
-    let mut config = mux_config(&[(2, 2)]);
+    let mut config = mux_config(&[(2, 4)]);
     config.flush_timeout = Some(Duration::from_millis(250));
     let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
     let server_tls = Arc::new(
@@ -598,10 +600,10 @@ async fn half_close_stalling_times_out_with_bounded_deadline() {
         .await
         .unwrap();
     let conn = client_ep.connect(addr, 999).await.unwrap();
-    let expected: BTreeSet<u64> = [1, 2].into_iter().collect();
+    let expected: BTreeSet<u64> = [0, 4].into_iter().collect();
     let ready = encode_tls_mux_ready(&expected);
     let mut streams = std::collections::BTreeMap::new();
-    for id in [1u64, 2] {
+    for id in [0u64, 4] {
         let mut raw = conn.open_stream(id).await.unwrap();
         raw.write_all(Mode::TlsMux.hello()).await.unwrap();
         raw.flush().await.unwrap();
@@ -624,8 +626,8 @@ async fn half_close_stalling_times_out_with_bounded_deadline() {
         .unwrap()
         .unwrap();
 
-    // Cleanly close stream 1 only, keep stream 2 open forever.
-    streams.get_mut(&1).unwrap().shutdown().await.unwrap();
+    // Cleanly close stream 0 only, keep stream 4 open forever.
+    streams.get_mut(&0).unwrap().shutdown().await.unwrap();
 
     let mut buf = [0u8; 32];
     let err = timeout(Duration::from_secs(2), server_stream.read(&mut buf))
@@ -639,7 +641,7 @@ async fn half_close_stalling_times_out_with_bounded_deadline() {
 #[tokio::test]
 async fn listener_uses_single_handshake_permit_for_tls_mux_and_observer_tracks_drop() {
     let certs = Certificates::new();
-    let mut config = mux_config(&[(2, 2), (3, 3)]);
+    let mut config = mux_config(&[(2, 4), (3, 8)]);
     config.handshake_timeout_secs = 1;
     let tls_acceptor = Arc::new(
         build_server_acceptor_mode(
@@ -707,7 +709,7 @@ async fn listener_uses_single_handshake_permit_for_tls_mux_and_observer_tracks_d
 #[tokio::test]
 async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_notify_fail() {
     let certs = Certificates::new();
-    let config = mux_config(&[(2, 2)]);
+    let config = mux_config(&[(2, 4)]);
     let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
     let server_tls = Arc::new(
         build_server_acceptor_mode(
@@ -745,10 +747,10 @@ async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_no
             .await
             .unwrap();
         let conn = client_ep.connect(addr, 555).await.unwrap();
-        let expected: BTreeSet<u64> = [1, 2].into_iter().collect();
+        let expected: BTreeSet<u64> = [0, 4].into_iter().collect();
         let ready = encode_tls_mux_ready(&expected);
         let mut streams = std::collections::BTreeMap::new();
-        for id in [1u64, 2] {
+        for id in [0u64, 4] {
             let mut raw = conn.open_stream(id).await.unwrap();
             raw.write_all(Mode::TlsMux.hello()).await.unwrap();
             raw.flush().await.unwrap();
@@ -777,7 +779,7 @@ async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_no
         let (mut server_stream, _server_ep, mut streams, _conn, _ep) =
             setup(Arc::clone(&server_tls), certs.ca.clone(), config.clone()).await;
         let partial = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 2, b"half");
-        let s2 = streams.get_mut(&2).unwrap();
+        let s2 = streams.get_mut(&4).unwrap();
         s2.write_all(&partial[..12]).await.unwrap();
         s2.flush().await.unwrap();
         s2.shutdown().await.unwrap();
@@ -794,7 +796,7 @@ async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_no
         let (mut server_stream, _server_ep, mut streams, _conn, _ep) =
             setup(Arc::clone(&server_tls), certs.ca.clone(), config.clone()).await;
         let bad_tail = frame(CUSTOM_HEADER, 0xDEAD, 1, 2, b"badtail");
-        let s2 = streams.get_mut(&2).unwrap();
+        let s2 = streams.get_mut(&4).unwrap();
         s2.write_all(&bad_tail).await.unwrap();
         s2.flush().await.unwrap();
         let mut buf = [0u8; 32];
@@ -810,7 +812,7 @@ async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_no
     {
         let (mut server_stream, _server_ep, mut streams, _conn, _ep) =
             setup(Arc::clone(&server_tls), certs.ca.clone(), config.clone()).await;
-        let s2 = streams.remove(&2).unwrap();
+        let s2 = streams.remove(&4).unwrap();
         let (mut raw_flush, _tls_conn) = s2.into_inner();
         raw_flush.0.shutdown().await.unwrap();
         let mut buf = [0u8; 32];
@@ -825,7 +827,7 @@ async fn incomplete_frame_at_eof_invalid_tail_and_truncated_eof_without_close_no
 #[tokio::test]
 async fn shutdown_timeout_fails_cleanly_and_subsequent_polls_never_panic() {
     let certs = Certificates::new();
-    let mut config = mux_config(&[(2, 2)]);
+    let mut config = mux_config(&[(2, 4)]);
     config.flush_timeout = Some(Duration::from_millis(150));
     let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
     let server_tls = Arc::new(
@@ -938,7 +940,7 @@ async fn shutdown_timeout_fails_cleanly_and_subsequent_polls_never_panic() {
 #[tokio::test]
 async fn half_close_deadline_cannot_be_bypassed_by_continuous_frames_on_open_stream() {
     let certs = Certificates::new();
-    let mut config = mux_config(&[(2, 2)]);
+    let mut config = mux_config(&[(2, 4)]);
     config.flush_timeout = Some(Duration::from_millis(200));
     let marks = (CUSTOM_HEADER, CUSTOM_TAIL);
     let server_tls = Arc::new(
@@ -974,10 +976,10 @@ async fn half_close_deadline_cannot_be_bypassed_by_continuous_frames_on_open_str
         .await
         .unwrap();
     let conn = client_ep.connect(addr, 1001).await.unwrap();
-    let expected: BTreeSet<u64> = [1, 2].into_iter().collect();
+    let expected: BTreeSet<u64> = [0, 4].into_iter().collect();
     let ready = encode_tls_mux_ready(&expected);
     let mut streams = std::collections::BTreeMap::new();
-    for id in [1u64, 2] {
+    for id in [0u64, 4] {
         let mut raw = conn.open_stream(id).await.unwrap();
         raw.write_all(Mode::TlsMux.hello()).await.unwrap();
         raw.flush().await.unwrap();
@@ -1000,10 +1002,10 @@ async fn half_close_deadline_cannot_be_bypassed_by_continuous_frames_on_open_str
         .unwrap()
         .unwrap();
 
-    // Cleanly close stream 1 while continuously sending valid complete frames on stream 2
+    // Cleanly close stream 0 while continuously sending valid complete frames on stream 4
     // beyond the 200ms flush_timeout window.
-    streams.get_mut(&1).unwrap().shutdown().await.unwrap();
-    let mut s2 = streams.remove(&2).unwrap();
+    streams.get_mut(&0).unwrap().shutdown().await.unwrap();
+    let mut s2 = streams.remove(&4).unwrap();
     let spammer = tokio::spawn(async move {
         let payload = frame(CUSTOM_HEADER, CUSTOM_TAIL, 1, 2, b"keep-open");
         for _ in 0..40 {
@@ -1039,7 +1041,7 @@ async fn half_close_deadline_cannot_be_bypassed_by_continuous_frames_on_open_str
 #[tokio::test]
 async fn tls_mux_raw_read_budget_yields_to_small_frame_and_holds_zero_idle_buffer() {
     let certs = Certificates::new();
-    let config = mux_config(&[(2, 2)]);
+    let config = mux_config(&[(2, 4)]);
     let server_tls = Arc::new(
         build_server_acceptor_mode(
             &TlsServerConfig::new(certs.server_cert.clone(), certs.server_key.clone()),
@@ -1124,30 +1126,30 @@ async fn tls_mux_raw_read_budget_yields_to_small_frame_and_holds_zero_idle_buffe
     let split_at = 160 * 1024;
 
     {
-        let s1 = streams.get_mut(&1).unwrap();
+        let s1 = streams.get_mut(&0).unwrap();
         s1.write_all(&large_frame[..split_at]).await.unwrap();
         s1.flush().await.unwrap();
     }
     {
-        let s2 = streams.get_mut(&2).unwrap();
+        let s2 = streams.get_mut(&4).unwrap();
         s2.write_all(&small_frame).await.unwrap();
         s2.flush().await.unwrap();
     }
 
-    // Stream 2's small frame must arrive immediately without waiting for stream 1's large frame.
+    // Stream 4's small frame must arrive immediately without waiting for stream 0's large frame.
     let mut got_small = vec![0u8; small_frame.len()];
     timeout(
         Duration::from_secs(3),
         server_stream.read_exact(&mut got_small),
     )
     .await
-    .expect("small TLS frame on stream 2 must not be starved by partial large frame on stream 1")
+    .expect("small TLS frame on stream 4 must not be starved by partial large frame on stream 0")
     .unwrap();
     assert_eq!(got_small, small_frame);
 
-    // Complete stream 1's large frame; continuation scheduling must deliver it intact.
+    // Complete stream 0's large frame; continuation scheduling must deliver it intact.
     {
-        let s1 = streams.get_mut(&1).unwrap();
+        let s1 = streams.get_mut(&0).unwrap();
         s1.write_all(&large_frame[split_at..]).await.unwrap();
         s1.flush().await.unwrap();
     }

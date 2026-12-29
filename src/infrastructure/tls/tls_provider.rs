@@ -45,6 +45,7 @@ fn load_root_store(path: &str) -> Result<RootCertStore> {
 }
 
 /// The process-wide crypto provider (ring), installed once.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring_provider::default_provider())
 }
@@ -113,9 +114,12 @@ pub(crate) fn build_server_acceptor_mode(
     let builder = match &config.client_ca_path {
         Some(ca_path) => {
             let roots = load_root_store(ca_path)?;
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .map_err(|e| LynnError::tls(format!("failed to build client verifier: {e}")))?;
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider(),
+            )
+            .build()
+            .map_err(|e| LynnError::tls(format!("failed to build client verifier: {e}")))?;
             builder.with_client_cert_verifier(verifier)
         },
         None => builder.with_no_client_auth(),
@@ -269,6 +273,7 @@ struct NoServerCertVerifier {
 }
 
 impl NoServerCertVerifier {
+    #[allow(deprecated)]
     fn new() -> Self {
         Self {
             supported_schemes: ring_provider::default_provider()

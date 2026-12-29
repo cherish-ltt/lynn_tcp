@@ -7,6 +7,7 @@ use lynn_tcp::{
 };
 use std::{
     io::{BufRead, BufReader},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -20,6 +21,51 @@ impl Drop for Server {
     }
 }
 
+struct SpateTempCert {
+    dir: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    cert_der: Vec<u8>,
+}
+
+impl SpateTempCert {
+    fn new() -> Self {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ])
+        .unwrap();
+        let cert_der = certified.cert.der().to_vec();
+        let key_der = certified.signing_key.serialize_der();
+        let dir = std::env::temp_dir().join(format!(
+            "lynn-spate-process-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("spate-cert.der");
+        let key_path = dir.join("spate-key.der");
+        std::fs::write(&cert_path, &cert_der).unwrap();
+        std::fs::write(&key_path, &key_der).unwrap();
+        Self {
+            dir,
+            cert_path,
+            key_path,
+            cert_der,
+        }
+    }
+}
+
+impl Drop for SpateTempCert {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_changes() {
     let transports = vec![("tcp", "fast"), ("spate", "fast")];
@@ -29,15 +75,19 @@ async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_c
         transports.extend([("kcp", "fast"), ("kcp", "normal")]);
         transports
     };
+    let spate_cert = SpateTempCert::new();
     for (transport, mode) in transports {
-        let mut server = Server(
-            Command::new(env!("CARGO_BIN_EXE_bench_echo_server"))
-                .env("LYNN_BENCH_TRANSPORT", transport)
-                .env("LYNN_BENCH_KCP_MODE", mode)
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bench_echo_server"));
+        command
+            .env("LYNN_BENCH_TRANSPORT", transport)
+            .env("LYNN_BENCH_KCP_MODE", mode)
+            .stdout(Stdio::piped());
+        if transport == "spate" {
+            command
+                .env("LYNN_BENCH_SPATE_CERT_DER", &spate_cert.cert_path)
+                .env("LYNN_BENCH_SPATE_KEY_DER", &spate_cert.key_path);
+        }
+        let mut server = Server(command.spawn().unwrap());
         let stdout = server.0.stdout.take().unwrap();
         let line = timeout(
             Duration::from_secs(10),
@@ -61,6 +111,7 @@ async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_c
         let mut tasks = tokio::task::JoinSet::new();
         for id in 0..16u8 {
             let addr = addr.clone();
+            let spate_cert_der = spate_cert.cert_der.clone();
             tasks.spawn(async move {
                 let mut peer = timeout(Duration::from_secs(10), async {
                     loop {
@@ -69,7 +120,16 @@ async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_c
                             .unwrap()
                             .with_reconnect_max_attempts(&1);
                         let config = match transport {
-                            "spate" => config.with_spate(SpateConfig::default()),
+                            "spate" => {
+                                let mut spate = SpateConfig::default();
+                                spate.endpoint = spate
+                                    .endpoint
+                                    .with_client_root_certs_der(&[spate_udp::CertificateDer::from(
+                                        spate_cert_der.clone(),
+                                    )])
+                                    .unwrap();
+                                config.with_spate(spate)
+                            },
                             #[cfg(feature = "kcp")]
                             "kcp" => config.with_kcp(if mode == "normal" {
                                 lynn_tcp::lynn_kcp::KcpConfig::normal_mode()

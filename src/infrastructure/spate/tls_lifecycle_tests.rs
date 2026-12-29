@@ -31,7 +31,7 @@ async fn active_half_handshake_has_total_deadline_and_recycles_admission() {
             .await
             .unwrap();
         let connection = endpoint.connect(addr, cid).await.unwrap();
-        let mut stream = connection.open_stream(1).await.unwrap();
+        let mut stream = connection.open_stream(0).await.unwrap();
         let hello = Mode::Tls.hello();
         stream.write_all(hello).await.unwrap();
         connection.flush().await.unwrap();

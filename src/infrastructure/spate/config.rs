@@ -38,7 +38,7 @@ impl Default for SpateConfig {
                 ..EndpointConfig::default()
             },
             flush_timeout: Some(Duration::from_secs(30)),
-            stream_id: 1,
+            stream_id: 0,
             stream_routes: BTreeMap::new(),
             handshake_timeout_secs: DEFAULT_HANDSHAKE_TIMEOUT_SECS,
         }
@@ -115,6 +115,21 @@ impl SpateConfig {
                 "Spate handshake_timeout_secs must be greater than zero",
             ));
         }
+        if (self.stream_id & 0x03) != 0 {
+            return Err(crate::LynnError::config(format!(
+                "Spate default stream_id must be a client-initiated bidirectional QUIC stream id (multiple of 4), got {}",
+                self.stream_id
+            )));
+        }
+        if let Some(&invalid) = self
+            .stream_routes
+            .values()
+            .find(|&&stream_id| (stream_id & 0x02) != 0)
+        {
+            return Err(crate::LynnError::config(format!(
+                "Spate stream_routes must use bidirectional QUIC stream ids (bit 1 unset), got {invalid}"
+            )));
+        }
         let required = self.distinct_stream_count();
         if required > self.endpoint.max_concurrent_streams {
             return Err(crate::LynnError::config(format!(
@@ -130,7 +145,13 @@ impl SpateConfig {
     /// full TLS 1.3 handshake amplification.
     #[cfg(feature = "spate-tls")]
     pub(crate) fn validate_tls(&self) -> crate::Result<()> {
-        let required = self.distinct_stream_count();
+        let distinct = self.distinct_stream_ids();
+        if let Some(&invalid) = distinct.iter().find(|&&stream_id| (stream_id & 0x03) != 0) {
+            return Err(crate::LynnError::config(format!(
+                "TLS over Spate requires client-initiated bidirectional QUIC stream ids (multiple of 4), got {invalid}"
+            )));
+        }
+        let required = distinct.len();
         if required > MAX_TLS_MUX_STREAMS {
             return Err(crate::LynnError::config(format!(
                 "TLS over Spate supports at most {MAX_TLS_MUX_STREAMS} distinct stream ids, got {required}"

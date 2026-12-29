@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate` 是默认关闭的纯 Spate UDP 传输适配。`lynn_tcp` v2.16.1 要求 Rust 1.101.0 或更高版本，精确锁定 `spate-udp =0.4.2026122716`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。纯 Spate 是**明文、无认证**的实验性传输，仅适用于可信网络；需要加密或身份校验时可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
+`spate` 是默认关闭的纯 Spate UDP 传输适配。`lynn_tcp` v2.16.1 要求 Rust 1.101.0 或更高版本，精确锁定 `spate-udp =0.5.2026122910`。它复用现有 Lynn 帧、路由、Handler、AppState、中间件、广播、原会话句柄与限时排空，只替换连接接入与字节流传输。`spate-udp 0.5.x` 底层默认且唯一采用标准 **QUIC v1（RFC 9000 / 9001 / 9002 + TLS 1.3 全加密，`rustls` + `aws-lc-rs`）**；未显式配置 `endpoint.server_tls` / `endpoint.client_tls` 时，上游在**进程内**生成随机自签名开发证书（同进程零配置互通，**跨进程部署必须通过 `with_server_cert_der` / `with_client_root_certs_der` 或 `with_server_tls` / `with_client_tls` 显式配置证书**）。Lynn 应用层的纯 Spate 模式（`\0lynn-spate/1`）本身不额外做业务证书身份校验；需要在 Lynn 帧层独立启用证书校验与 mTLS 时，可在双端同时配置 Spate 与 TLS 并启用 `spate-tls`（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 
 ## 配置与用法
 
@@ -53,7 +53,7 @@ let client = LynnClientConfigBuilder::new()
 
 可运行的双端 echo 见 [spate_echo](../examples/spate_echo.rs)，加密版本见 [spate_tls_echo](../examples/spate_tls_echo.rs)（需 `spate-tls`）；配置文档片段由 `tests/readme_spate_config.rs` 与 `tests/readme_spate_tls_config.rs` 编译并校验一致。
 
-`SpateConfig` 包含以下公开字段：`endpoint: spate_udp::EndpointConfig`（全部上游字段透传）、`flush_timeout: Option<Duration>`、`stream_id: u64`、`stream_routes: BTreeMap<u16, u64>` 与 `handshake_timeout_secs: u64`。`SpateConfig::default()` 在 `spate-udp` 默认值上覆盖 `max_concurrent_streams = 1`、`log_migrations = false`、`idle_timeout = Some(60s)`，并设置 `flush_timeout = Some(30s)`、`stream_id = 1`、空 `stream_routes`、`handshake_timeout_secs = 10`。
+`SpateConfig` 包含以下公开字段：`endpoint: spate_udp::EndpointConfig`（全部上游字段透传，含 `0.5.x` 新增的 `server_tls`、`client_tls`、`alpn_protocols`、`server_name`、`handshake_timeout` 及 `wan_default()` / `low_latency()` / `high_throughput()` / `memory_constrained()` 预设与 `with_*` 构建器）、`flush_timeout: Option<Duration>`、`stream_id: u64`、`stream_routes: BTreeMap<u16, u64>` 与 `handshake_timeout_secs: u64`。`SpateConfig::default()` 在 `spate-udp` 默认值上覆盖 `max_concurrent_streams = 1`、`log_migrations = false`、`idle_timeout = Some(60s)`，并设置 `flush_timeout = Some(30s)`、`stream_id = 0`（遵循 RFC 9000 §2.1 客户端发起双向流 ID）、空 `stream_routes`、`handshake_timeout_secs = 10`。
 
 | 字段 | 默认值 | 取值范围与限制 |
 |---|---|---|
@@ -78,18 +78,25 @@ let client = LynnClientConfigBuilder::new()
 | `endpoint.fec_mode` | `FecMode::Off` | 可选系统码 XOR FEC 冗余模式（`Off` / `Adaptive { loss_threshold_pct, group_size }` / `TailOnly { loss_threshold_pct }`）；默认关闭（0% 冗余开销），启用时 `loss_threshold_pct` 须在 `1..=50`、`group_size` 须在 `2..=16` |
 | `endpoint.log_migrations` | `false` | 上游默认 `false`，适配层显式保持关闭，避免污染 `READY <port>` stdout 及泄露对端地址 |
 | `endpoint.outbound_filter` | `None` | 测试用出站丢包钩子，默认关闭 |
+| `endpoint.server_tls` | `None` | QUIC v1 服务端 TLS 1.3 配置（`Option<Arc<spate_udp::TlsServerConfig>>`）；为 `None` 时使用进程内随机自签开发证书，跨进程部署须通过 `with_server_cert_der` / `with_server_tls` 显式配置 |
+| `endpoint.client_tls` | `None` | QUIC v1 客户端 TLS 1.3 配置（`Option<Arc<spate_udp::TlsClientConfig>>`）；为 `None` 时仅信任本进程自签开发证书，跨进程部署须通过 `with_client_root_certs_der` / `with_client_tls` 显式配置 |
+| `endpoint.alpn_protocols` | `["spate", "h3"]` | QUIC TLS 1.3 ALPN 协商列表 |
+| `endpoint.server_name` | `"localhost"` | QUIC TLS 1.3 默认 SNI 服务端名 |
+| `endpoint.handshake_timeout` | `10s` | QUIC TLS 1.3 握手超时，必须非零 |
 | `flush_timeout` | `Some(30s)` | `flush`/`shutdown` 等待传输 ACK 的期限；`None` 表示无限等待，`Some(0)` 拒绝 |
-| `stream_id` | `1` | 任意 `u64`；HELLO 与未命中路由帧的默认 stream，双端须一致 |
-| `stream_routes` | 空 | `method_id -> stream_id`；每个端点按自身配置路由出站帧，双端配置相同路由才能让请求与响应使用同一 stream |
+| `stream_id` | `0` | 必须为符合 RFC 9000 §2.1 的客户端发起双向流 ID（`4` 的倍数，即 `(id & 0x03) == 0`）；HELLO 与未命中路由帧的默认 stream，双端须一致 |
+| `stream_routes` | 空 | `method_id -> stream_id`；纯 Spate 要求双向流 ID（`(id & 0x02) == 0`，客户端发起用 `0, 4, 8...`，服务端发起用 `1, 5, 9...`），Spate+TLS `/3` 要求全部为客户端发起双向流 ID（`4` 的倍数）；双端配置相同客户端流 ID 时由客户端按需打开、服务端按需接纳 |
 | `handshake_timeout_secs` | `10` | 必须大于 0；服务端从准入开始的握手总期限；Spate+TLS 模式下与 `TlsServerConfig.handshake_timeout_secs` 取较小值 |
 
 `SpateConfig` 的校验在服务端绑定与客户端首次连接前执行，错误保留为 `LynnError::Config`：
 
-- 上游 `EndpointConfig::validate()` 失败：`invalid Spate endpoint: {error}`（例如 `max_chunk_size` 越界、`initial_cwnd_bytes == 0`、`min_cwnd_bytes == 0`、`max_inflight_bytes == Some(0)`、RTO 为零、`ack_batch_threshold`/`max_connections`/`max_concurrent_streams`/`global_buffer_bytes`/`max_accept_backlog` 为零、`max_conn_recv_bytes`/`max_send_buffer_bytes` 为 `Some(0)`、`send_budget_ratio` 不在 `1..=99`、`single_conn_budget_ratio` 不在 `1..=100`、`idle_timeout` 为零或 `fec_mode` 参数越界；另含 `per-connection send/receive cap must be at least 64 KiB` 与 `global_buffer_bytes split must cover max_connections * 64 KiB per side`）。
+- 上游 `EndpointConfig::validate()` 失败：`invalid Spate endpoint: {error}`（例如 `max_chunk_size` 越界、`initial_cwnd_bytes == 0`、`min_cwnd_bytes == 0`、`max_inflight_bytes == Some(0)`、RTO 为零、`ack_batch_threshold`/`max_connections`/`max_concurrent_streams`/`global_buffer_bytes`/`max_accept_backlog` 为零、`max_conn_recv_bytes`/`max_send_buffer_bytes` 为 `Some(0)`、`send_budget_ratio` 不在 `1..=99`、`single_conn_budget_ratio` 不在 `1..=100`、`idle_timeout` 为零、`handshake_timeout` 为零或 `fec_mode` 参数越界；另含 `per-connection send/receive cap must be at least 64 KiB` 与 `global_buffer_bytes split must cover max_connections * 64 KiB per side`）。
 - `flush_timeout` 为 `Some(0)`：`Spate flush_timeout must be greater than zero when enabled`。
 - `handshake_timeout_secs == 0`：`Spate handshake_timeout_secs must be greater than zero`。
+- `stream_id` 不是客户端发起双向 QUIC 流 ID（`(stream_id & 0x03) != 0`）：`Spate default stream_id must be a client-initiated bidirectional QUIC stream id (multiple of 4), got {stream_id}`。
+- `stream_routes` 包含单向 QUIC 流 ID（`(stream_id & 0x02) != 0`）：`Spate stream_routes must use bidirectional QUIC stream ids (bit 1 unset), got {invalid}`。
 - 使用的不同 stream id 数超过 `max_concurrent_streams`：`Spate stream routing uses {required} distinct stream ids but max_concurrent_streams is {max}`。
-- 启用 `spate-tls` 且同时配置 TLS 时，不同 stream id 数超过 16：`TLS over Spate supports at most 16 distinct stream ids, got {required}`。
+- 启用 `spate-tls` 且同时配置 TLS 时，若存在非客户端发起双向流 ID：`TLS over Spate requires client-initiated bidirectional QUIC stream ids (multiple of 4), got {invalid}`；不同 stream id 数超过 16：`TLS over Spate supports at most 16 distinct stream ids, got {required}`。
 
 自定义与多流路由配置示例：
 
@@ -98,8 +105,8 @@ use std::time::Duration;
 use lynn_tcp::lynn_spate::{SpateConfig, SpateOptions};
 
 let mut config = SpateConfig::default()
-    .with_stream_id(1)
-    .with_stream_route(2, 2)
+    .with_stream_id(0)
+    .with_stream_route(2, 4)
     .with_handshake_timeout_secs(5);
 config.endpoint.max_concurrent_streams = 2;
 config.endpoint.ack_delay = Duration::from_millis(1);
@@ -110,18 +117,21 @@ let _ = SpateOptions::default();
 
 ### 多 stream 与按方法路由
 
-- 默认 `max_concurrent_streams = 1` 且没有指向其他 stream 的路由时，适配保持单流模式，仅使用 `stream_id`（默认 1）。
-- 当 `max_concurrent_streams > 1`，或 `stream_routes` 中有值不等于 `stream_id` 时，适配启用多流模式：HELLO 在 `stream_id` 上完成；业务帧按帧头中的 `method_id` 选择 `stream_routes` 指定的 stream，未命中时使用 `stream_id`。首次写入目标 stream 时按需 `open_stream(id)`；若对端并发打开了该 stream，则转为 `accept_stream()` 接纳，避免重复打开错误。
+- 默认 `max_concurrent_streams = 1` 且没有指向其他 stream 的路由时，适配保持单流模式，仅使用 `stream_id`（默认 0）。
+- 当 `max_concurrent_streams > 1`，或 `stream_routes` 中有值不等于 `stream_id` 时，适配启用多流模式：HELLO 在 `stream_id` 上完成；业务帧按帧头中的 `method_id` 选择 `stream_routes` 指定的 stream，未命中时使用 `stream_id`。遵循 RFC 9000 §2.1 流发起方奇偶规则：当目标流归属本端发起（客户端偶数 `0, 4, 8...`、服务端奇数 `1, 5, 9...`）时按需 `open_stream(id)`；当目标流归属对端发起时转为 `accept_stream()` 接纳，避免发起方奇偶冲突。
 - 读侧按 stream 分别缓存未完整帧，以轮转方式排空所有 stream，并把完整帧重新组装为统一字节流交给现有帧解析器。因此一个 stream 上的半帧或慢流不会阻塞其他 stream 上已完整的帧；单个 stream 在 EOF 时仍有残留半帧会显式返回 `UnexpectedEof` 错误，而不是静默丢弃。
 - 写侧仍由框架单一 writer 队列顺序提交，适配内部最多缓存 `10 MiB + 10 + 64 KiB` 的待分派字节，按完整帧依次写入对应 stream；连接写路径的 `flush` 只把完整帧派发到对应上游 stream/传输层缓冲，不逐帧等待整条连接 ACK，连续帧由 Spate 发送窗口流水线处理；底层 `SpateStream::poll_flush` 仍保留等待 ACK 语义。写侧仍可能因前一帧背压而排队。跨 stream 的主要收益在接收侧隔离半帧与慢流，不承诺写侧完全消除队头阻塞。
-- `stream_routes` 是各端点对本端出站帧的路由表：例如双端都配置 `with_stream_route(2, 2)` 时，方法 2 的请求和响应都在 stream 2 上传输；只配置一端时，仅该端的出站帧按路由选择 stream。
-- TLS-over-Spate 根据 `{stream_id} ∪ stream_routes.values()` 去重流数自动选择单流 `/2`（1 条流）或多流 `/3`（`2..=16` 条流，每条流独立完整 TLS 1.3 会话）；超过 16 条流在启动或客户端连接前以 `LynnError::Config` 显式拒绝，详见 [Spate + TLS 1.3](spate-tls.md)。
+- `stream_routes` 是各端点对本端出站帧的路由表：例如双端都配置 `with_stream_route(2, 4)` 时，方法 2 的请求由客户端在 stream 4 打开并发送、服务端接纳后在同一 stream 4 上回复；只配置一端时，仅该端的出站帧按路由选择 stream（服务端主动新开流须使用服务端发起双向流 ID，如 `1, 5, 9...`）。
+- TLS-over-Spate 根据 `{stream_id} ∪ stream_routes.values()` 去重流数自动选择单流 `/2`（1 条流）或多流 `/3`（`2..=16` 条流，全部须为客户端发起双向流 ID `0, 4, 8...`，每条流独立完整 TLS 1.3 会话）；超过 16 条流在启动或客户端连接前以 `LynnError::Config` 显式拒绝，详见 [Spate + TLS 1.3](spate-tls.md)。
 
 两端必须使用相同协议标记与帧格式；Spate 不改变 Lynn 的帧边界、10 MiB body 上限（业务 payload 最大 10 MiB - 5）或路由语义。
 
 ### 迁移与适用场景
 
-- 从 `spate-udp 0.3.x` 升级：`spate-udp 0.4.x`（当前锁定 `0.4.2026122716`）为线协议破坏性升级（混合 Range + 128-bit Bitmap `Frame::Ack` 及独立 `Frame::PmtuProbe`/`Frame::FecParity` 帧），**不与 `0.3.x` 节点互通，客户端与服务端须同步升级**（`0.4.2026122716` 与 `0.4.2026122706` 线协议完全兼容）。全字段构造 `SpateOptions` / `EndpointConfig` 时需补齐 `fec_mode: FecMode::Off`，穷举解构时加入 `fec_mode` 或 `..`；使用 `SpateConfig::default()` 或 `..SpateOptions::default()` 无需改动。
+- 从 `spate-udp 0.4.x` 升级：`spate-udp 0.5.x`（当前锁定 `0.5.2026122910`）为线协议破坏性升级——底层全面切换为标准 **QUIC v1 + TLS 1.3**（RFC 9000 / 9001 / 9002，`rustls::quic` + `aws-lc-rs`），**不与 `0.4.x` 及更早版本节点互通，客户端与服务端须同步升级**。
+  - **Stream ID 迁移**：遵循 RFC 9000 §2.1，`SpateConfig::default().stream_id` 由 `1` 改为 `0`，自定义 `stream_id` 须为 `4` 的倍数，`stream_routes` 须为双向流 ID（客户端流 `0, 4, 8...`，服务端流 `1, 5, 9...`；Spate+TLS `/3` 仅允许客户端流 `4` 的倍数）。
+  - **跨进程证书**：`0.5.x` 在未配置 `server_tls`/`client_tls` 时仅生成进程内自签名证书，跨进程部署（包括独立 `bench_echo_server`）必须通过 `EndpointConfig::with_server_cert_der` / `with_client_root_certs_der`（或 `with_server_tls` / `with_client_tls`）显式配置共享信任的证书。
+  - **结构体字面量**：全字段构造 `SpateOptions` / `EndpointConfig` 时需补齐 `server_tls`、`client_tls`、`alpn_protocols`、`server_name`、`handshake_timeout` 或使用 `..SpateOptions::default()`。
 - 从 TCP 迁移：启用 `spate`，双端加 `.with_spate(SpateConfig::default())`，确保地址允许 UDP 且双端都支持；业务 Handler、帧标记、路由、状态、中间件、广播与排空 API 不变。
 - 从 KCP 迁移：移除 `.with_kcp(...)`，不要同时保留；Spate 与 KCP 不能混用，线路协议、HELLO 和可靠性语义也不同，需双端同时切换。
 - 需要加密/认证：保持 Spate 传输可双端启用 `spate-tls` 并同时配置 `with_spate` 与 `with_tls`（见 [Spate + TLS 1.3](spate-tls.md)）；不启用 `spate-tls` 时 `with_spate` 与 `with_tls` 混用仍会被拒绝。也可继续使用既有 TCP+TLS 或 `kcp-tls`。
@@ -135,7 +145,7 @@ let _ = SpateOptions::default();
 - 服务端配置了 `server_max_connections = Some(max)` 时，`EndpointConfig::max_connections` 取 `min(配置值, max.max(1))`。`None`（不限制）时保留上游 `max_connections`（默认 1,024），因此 Spate 的实际连接上限仍受该字段约束，不会真正无限；需要更高上限时通过 `SpateOptions` 调整，并按 `global_buffer_bytes split must cover max_connections * 64 KiB per side` 同步调大全局缓冲预算，同时受框架连接配额与每 IP/速率限制约束。
 - 监听循环收到新连接后，先检查 draining；draining 期间保持 UDP endpoint 存活但直接丢弃新连接。随后依次取得握手信号量（上限为 `server_max_reactor_taskpool_size`）、`ConnectionObservation`、全局连接计数、`ConnectionLimiter` 的每 IP/速率许可与 `ServerTasks::try_admit()`，任一失败都会释放已取得资源。
 - 握手任务持有上述资源，总期限由 `SpateConfig.handshake_timeout_secs`（默认 10 秒）从准入开始计算；`spate-tls` 模式下取该值与 `TlsServerConfig.handshake_timeout_secs` 的较小值。任务读取并校验固定 HELLO（明文 `\0lynn-spate/1`，TLS 模式 `\0lynn-spate/2`），写回 HELLO 并执行 `Connection::flush()`（受总期限约束；`spate-tls` 模式下随后在业务 worker 外完成 TLS 1.3 握手并写入加密确认 `\0lynn-spate-tls/ready`，同样受该总期限约束）；成功后再次 `try_admit()`，再把 `LynnStream::Spate` / `LynnStream::SpateTls` 推入 reactor。认证前不进入业务在线表，不执行 Handler；失败/超时/取消记录告警并归还许可。
-- 客户端每次连接绑定与目标地址族匹配的临时 UDP socket（`0.0.0.0:0` 或 `[::]:0`），用 `RandomState` 对本地端口做哈希得到非零 CID，调用 `Endpoint::connect`、`open_stream(stream_id)`（默认 `stream_id = 1`），写入 HELLO 并 flush，再读取并校验服务端回显 HELLO。`spate-tls` 模式还须完成 TLS 1.3 握手并读取加密确认，才进入 `Connected`。整个绑定、建连、HELLO、TLS 与确认受客户端 `with_connect_timeout_secs`（默认 3 秒）同一总期限约束；失败沿用现有重试/`ConnectionState` 语义。
+- 客户端每次连接绑定与目标地址族匹配的临时 UDP socket（`0.0.0.0:0` 或 `[::]:0`），用 `RandomState` 对本地端口做哈希得到非零 CID，调用 `Endpoint::connect`、`open_stream(stream_id)`（默认 `stream_id = 0`），写入 HELLO 并 flush，再读取并校验服务端回显 HELLO。`spate-tls` 模式还须完成 TLS 1.3 握手并读取加密确认，才进入 `Connected`。整个绑定、建连、HELLO、TLS 与确认受客户端 `with_connect_timeout_secs`（默认 3 秒）同一总期限约束；失败沿用现有重试/`ConnectionState` 语义。
 - 每个客户端连接持有自己的 `Endpoint`，随 `SpateStream` 释放；克隆业务 sender 不延长连接生命周期。释放客户端会中止连接任务与上游 `ConnectionActor`（异步取消）。
 
 ### 流适配、刷新与关闭
@@ -147,12 +157,12 @@ let _ = SpateOptions::default();
 - 写入沿用上游 `Stream::poll_write` 的分片/拷贝语义；`flush` 失败会终止当前连接，框架不会重试可能已部分写出的帧。`flush` 只表示对端 Spate 传输层 ACK，**不代表**对端 Handler 完成、业务持久化或应用层交付；需要确认交付时须完成应用层请求/响应交互。
 - 上游 `poll_read` 在正常 FIN 与连接终止/错误时都可能返回 `Ok(0)`；适配层无法把两者可靠区分，因此读取端看到 EOF 时按框架正常 EOF 排空处理，而框架自身的非法帧/长度/标记错误仍会显式终止连接并回收会话。
 - 适配不使用上游 `Connection::close`（该调用只发送一次 `ConnectionClose`，不保证对端收到或确认）；正常关闭依赖 FIN + `flush_timeout`，`Drop`/`abort` 则是异步强制取消，不保证排空或优雅关闭。
-- 上游 0.1.2026121818 为 `Connection::close` 增加 `MAX_CLOSE_REASON_LEN = 9195`（`spate_udp::protocol` 公开常量）：超长 reason 返回 `InvalidInput` 且连接保持可用，发送错误向调用方传播，已关闭连接重复调用仍幂等 `Ok`；适配仍不使用该调用。同版修复先收对端 FIN 后发本端 FIN 的 `max_concurrent_streams` 配额泄漏和超限入站流静默 ACK；适配默认使用 `stream_id = 1`，多流模式下按 `stream_routes` 打开或接纳对应 stream，不依赖配额复用。
+- 上游 0.1.2026121818 为 `Connection::close` 增加 `MAX_CLOSE_REASON_LEN = 9195`（`spate_udp::protocol` 公开常量）：超长 reason 返回 `InvalidInput` 且连接保持可用，发送错误向调用方传播，已关闭连接重复调用仍幂等 `Ok`；适配仍不使用该调用。同版修复先收对端 FIN 后发本端 FIN 的 `max_concurrent_streams` 配额泄漏和超限入站流静默 ACK；适配默认使用 `stream_id = 0`，多流模式下按 `stream_routes` 打开或接纳对应 stream，不依赖配额复用。
 - `SessionObserver` 的 Spate completion 来自 `SpateStream` 内部的 watch sender，在两个拆分半部实际析构后关闭。上游新增的 `Connection::closed()` 与 `Connection::close_reason()` 可报告连接关闭原因，但本适配未接入；`SessionObserver` 仍只观察 wrapper 释放，**不能**证明上游 `ConnectionActor` 任务已经退出、对端已收到 FIN/ACK 或业务已完成。
 
 ### 原生限制与安全边界
 
-以下限制来自 `spate-udp 0.4.2026122716` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
+以下限制来自 `spate-udp 0.5.2026122910` 本身，适配层无法在不修改上游的情况下消除，部署前必须按实际风险接受或规避：
 
 1. **纯 Spate 明文、无认证、无加密。** HELLO 只是适配兼容与双向就绪校验，不是身份认证或安全令牌。任意能向服务端 UDP 端口发送合法 `spate-udp` 数据报的客户端都可以触发服务端创建连接与握手任务（受连接/握手配额约束）；服务端不验证源地址、不提供 cookie 握手、抗放大或公网 DoS 防护。服务端因协议错误、排空或 Drop 丢弃 `Connection` 后不发送关闭帧，对端迟到数据报可让上游 demux 重新创建入站路由并触发新连接/握手（受配额与 `handshake_timeout_secs` 握手期限约束）。只在可信内网/回环/实验环境使用；需要业务加密与身份校验时启用 `spate-tls` 并在双端配置 TLS（见 [Spate + TLS 1.3](spate-tls.md)），或使用 TCP+TLS / `kcp-tls`。
 2. **接收窗口按字节流控，不按消息数限流。** `0.2.2026122207` 起上游提供 `MaxStreamData`/`MaxData`/`StopSending`/`WindowProbe` 控制帧与按字节接收窗口：每连接窗口受 `max_conn_recv_bytes`（v0.3 默认 `None`，从 2 MiB 起按动态池份额自动调谐）与全局 `global_buffer_bytes` 动态份额约束，应用读取后按阈值归还额度，慢读端通过窗口背压对端；丢弃 `Stream` 会释放未读额度并发送 `StopSending`。窗口只约束字节数，不约束已缓存的消息/分块数量，且下游队列若已满仍不能丢弃已读数据（字节已确认且窗口已推进），应在下游队列满时停止读取；不可信对端仍需限制请求速率/payload。
@@ -161,7 +171,7 @@ let _ = SpateOptions::default();
 5. **空闲回收与不可达对端。** `idle_timeout` 默认 60 秒，`keep_alive_interval` 默认关闭。启用保活后，空闲且无可靠报文在途时，上游重发当前 `MaxData` 通告，不扩大窗口。发送保活探测、重传、纯 ACK 或流控探测本身不会延长本端空闲期限。传输保活不代替 Lynn 心跳，也不证明对端应用仍在处理请求。`0.2.2026122207` 起 connected socket 接收错误会使 demux 退出并终止既有连接，读端得到 EOF/错误。适配的 `flush_timeout`（默认 30 秒）只约束 `flush`/`shutdown` 的 ACK 等待。Drop/abort 异步取消，不等待对端。
 6. **多流边界与上游队列。** 明文模式可按 `max_concurrent_streams` 与 `stream_routes` 使用多 stream，TLS-over-Spate 支持 `2..=16` 条流（每流独立 TLS 1.3 会话，见 [Spate + TLS 1.3](spate-tls.md)）；适配的读侧按 stream 重组完整帧并轮转排空（空闲大缓冲超 64 KiB 自动缩容），单个 stream 的半帧或 EOF 残留半帧会显式报错，写侧仍按单一 writer 队列顺序写入对应 stream，因此只保证读侧跨 stream 隔离，不保证写侧完全消除队头阻塞。上游 `Endpoint` 默认 `max_connections = 1_024`、`max_accept_backlog = 1_024`，每连接有界写通道（容量 8，单块写分片上限 256 KiB，在途字节上限由 `max_inflight_bytes` 控制，默认 `None` 跟踪动态发送池份额）与有界 demux 批通道（128 批，slab 1 MiB）；发送/接收缓冲分别受每连接 `max_send_buffer_bytes`/`max_conn_recv_bytes` 与全局动态预算约束（单连接受 `single_conn_budget_ratio` 默认 60% 限制），单流时发送流可使用完整连接预算，多流时按活跃流均分（下限 16 KiB）；超窗 `Stream` 帧严格丢弃且不回 ACK，依赖重传与窗口更新恢复；这些边界不等于接收端应用内存有界。
 7. **观测与指标口径。** Spate 复用服务端自动指标：连接 `total/active/closed/failed`、消息与网络字节只统计框架帧在服务端的成功读写；发送消息计数在完整写入传输层缓冲并完成缓冲刷出后增加，不等待传输 ACK。字节数**不包含** UDP/IP 头、Spate ACK、重传、DPLPMTUD 探测或握手开销，也不代表业务交付；客户端与指标 HTTP 监听器不计入。握手失败会计入 `failed_total` 并在终止时释放 active/配额。
-8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容标准 QUIC、KCP 或直接使用上游高层 API 的应用，也没有自动探测/降级。`spate-udp 0.4.2026122716` 与 `0.4.2026122706` 线协议完全兼容，使用混合 Range + 128-bit Bitmap `Frame::Ack` 及独立 `Frame::PmtuProbe` / `Frame::FecParity` 帧，**不与 `0.3.x` 及更早版本对端互通**，须双端同步升级；拥塞控制采用 BBRv2 与统一 `BytePacer`（含浅队列尾丢治理、RACK-TLP 乱序容忍与假重传闭环回滚、丢包态 ACK 节流与 1500B 公网 MTU 阶梯探测），支持非连续 SACK 预算释放与可选有界 XOR FEC（`fec_mode`，默认 `FecMode::Off`）。后续上游升级仍需重新核对 API 与上述限制。
+8. **互通与上游版本。** 双端必须都使用本适配、相同模式与兼容的 Spate 线协议；不兼容直接使用上游高层 API、KCP 或无 Lynn HELLO 封装的纯 QUIC 应用，也没有自动探测/降级。`spate-udp 0.5.2026122910` 采用标准 **QUIC v1 + TLS 1.3**（RFC 9000 / 9001 / 9002，`rustls::quic` + `aws-lc-rs`）及 RFC 9000 §2.1 流发起方奇偶规则，**不与 `0.4.x` 及更早版本对端互通**，须双端同步升级；拥塞控制采用 BBRv2 与统一 `BytePacer`（含浅队列尾丢治理、RACK-TLP 乱序容忍与假重传闭环回滚、丢包态 ACK 节流与 1500B 公网 MTU 阶梯探测），支持非连续 SACK 预算释放与可选有界 XOR FEC（`fec_mode`，默认 `FecMode::Off`）。后续上游升级仍需重新核对 API 与上述限制。
 
 ### 启动、排空与关闭
 

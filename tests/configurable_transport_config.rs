@@ -157,8 +157,8 @@ mod spate_tests {
 
     fn multi_stream_config() -> SpateConfig {
         let mut config = SpateConfig::default()
-            .with_stream_id(7)
-            .with_stream_route(2, 9);
+            .with_stream_id(4)
+            .with_stream_route(2, 8);
         config.endpoint.max_concurrent_streams = 2;
         config.endpoint.ack_delay = Duration::from_millis(1);
         config.endpoint.idle_timeout = Some(Duration::from_secs(5));
@@ -210,7 +210,8 @@ mod spate_tests {
         use spate_udp::{Endpoint, EndpointConfig};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let mut spate = SpateConfig::default().with_stream_route(2, 2);
+        // Server initiates stream 1 (RFC 9000 server-initiated bidi) when replying to method 2.
+        let mut spate = SpateConfig::default().with_stream_route(2, 1);
         spate.endpoint.max_concurrent_streams = 2;
         spate.endpoint.ack_delay = Duration::from_millis(1);
         spate.endpoint.idle_timeout = Some(Duration::from_secs(5));
@@ -237,7 +238,7 @@ mod spate_tests {
             .await
             .unwrap();
         let connection = endpoint.connect(addr, 77).await.unwrap();
-        let mut stream1 = connection.open_stream(1).await.unwrap();
+        let mut stream1 = connection.open_stream(0).await.unwrap();
         stream1.write_all(b"\0lynn-spate/1").await.unwrap();
         connection.flush().await.unwrap();
         let mut hello = [0; 13];
@@ -247,14 +248,14 @@ mod spate_tests {
             .unwrap();
         assert_eq!(&hello, b"\0lynn-spate/1");
 
-        // A method-2 request on stream 1 is answered on the routed stream 2.
+        // A method-2 request on stream 0 is answered on the routed server-initiated stream 1.
         stream1.write_all(&frame(2, b"route-two")).await.unwrap();
         connection.flush().await.unwrap();
         let mut stream2 = timeout(Duration::from_secs(3), connection.accept_stream())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stream2.stream_id(), 2);
+        assert_eq!(stream2.stream_id(), 1);
         let expected_two = frame(2, b"route-two");
         let mut got_two = vec![0; expected_two.len()];
         timeout(Duration::from_secs(3), stream2.read_exact(&mut got_two))
@@ -311,7 +312,7 @@ mod spate_tests {
         let mut too_many = SpateConfig::default();
         too_many.endpoint.max_concurrent_streams = 32;
         for method in 1..=16u16 {
-            too_many = too_many.with_stream_route(method, u64::from(method) + 1);
+            too_many = too_many.with_stream_route(method, u64::from(method) * 4);
         }
         let config = LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")
@@ -336,7 +337,7 @@ mod spate_tests {
             other => panic!("expected Spate TLS config error, got {other:?}"),
         }
 
-        let mut under_cap = SpateConfig::default().with_stream_route(2, 2);
+        let mut under_cap = SpateConfig::default().with_stream_route(2, 4);
         under_cap.endpoint.max_concurrent_streams = 1;
         let config = LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")

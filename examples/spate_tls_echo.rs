@@ -65,9 +65,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (ca_path, cert_path, key_path) = write_certificates()?;
     let addr = "127.0.0.1:9177";
     // Multi-stream TLS 1.3 over Spate (`Mode::TlsMux`, `/3`): method 1 uses default
-    // stream 1, method 2 routes to encrypted stream 2 (up to 16 distinct streams).
+    // stream 0, method 2 routes to encrypted stream 4 (up to 16 distinct streams).
     // Omit `with_stream_route` to keep single-stream `/2` compatibility.
-    let mut spate = SpateConfig::default().with_stream_route(2, 2);
+    let mut spate = SpateConfig::default().with_stream_route(2, 4);
     spate.endpoint.max_concurrent_streams = 2;
     let config = LynnServerConfigBuilder::new()
         .with_addr(addr)?
