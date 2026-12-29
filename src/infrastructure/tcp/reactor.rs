@@ -97,12 +97,12 @@ impl ReactorEventSender {
         self.0.0.steal()
     }
 
-    #[cfg(all(test, any(feature = "kcp", feature = "spate")))]
+    #[cfg(all(test, any(feature = "kcp", feature = "spate-tls")))]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.0.is_empty()
     }
 
-    #[cfg(all(test, any(feature = "kcp", feature = "spate")))]
+    #[cfg(all(test, any(feature = "kcp", feature = "spate-tls")))]
     pub(crate) fn len(&self) -> usize {
         self.0.0.len()
     }
@@ -429,12 +429,12 @@ impl TcpReactor {
         }
         on_ready();
 
-        #[cfg(not(any(feature = "kcp", feature = "spate")))]
+        #[cfg(not(any(feature = "kcp", feature = "spate-tls")))]
         let tcp_listener = {
             let crate::infrastructure::tcp::listener::TransportListener::Tcp(listener) = listener;
             listener
         };
-        #[cfg(any(feature = "kcp", feature = "spate"))]
+        #[cfg(any(feature = "kcp", feature = "spate-tls"))]
         let tcp_listener = match listener {
             crate::infrastructure::tcp::listener::TransportListener::Tcp(listener) => listener,
             #[cfg(feature = "kcp")]
@@ -453,7 +453,7 @@ impl TcpReactor {
                     .await;
                 return;
             },
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             crate::infrastructure::tcp::listener::TransportListener::Spate(listener) => {
                 listener
                     .run(

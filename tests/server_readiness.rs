@@ -12,6 +12,11 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(feature = "spate-tls")]
+#[path = "support/tls_certificates.rs"]
+#[allow(dead_code)]
+mod certificates;
+
 async fn address(ready: ServerReady) -> std::net::SocketAddr {
     let addr = timeout(Duration::from_secs(3), ready.wait())
         .await
@@ -292,11 +297,12 @@ async fn kcp_readiness_returns_the_udp_address() {
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 #[tokio::test]
 async fn invalid_spate_never_reports_ready() {
-    use lynn_tcp::lynn_spate::SpateConfig;
+    use lynn_tcp::{lynn_spate::SpateConfig, lynn_tls::TlsServerConfig};
 
+    let certs = certificates::Certificates::new();
     let invalid = SpateConfig {
         handshake_timeout_secs: 0,
         ..SpateConfig::default()
@@ -305,8 +311,23 @@ async fn invalid_spate_never_reports_ready() {
         .with_addr("127.0.0.1:0")
         .unwrap()
         .with_spate(invalid)
+        .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
         .build();
     let server = LynnServer::new_with_config(config).await;
+    let ready = server.startup_handle();
+    assert!(matches!(
+        server.start().await,
+        Err(lynn_tcp::LynnError::Config(_))
+    ));
+    assert_eq!(ready.wait().await, Err(ServerStartupError::Failed));
+
+    // Missing TLS config with `with_spate(...)` must fail explicitly with Config error.
+    let no_tls = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")
+        .unwrap()
+        .with_spate(SpateConfig::default())
+        .build();
+    let server = LynnServer::new_with_config(no_tls).await;
     let ready = server.startup_handle();
     assert!(matches!(
         server.start().await,
@@ -319,6 +340,7 @@ async fn invalid_spate_never_reports_ready() {
         .with_addr(occupied.local_addr().unwrap())
         .unwrap()
         .with_spate(SpateConfig::default())
+        .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
         .build();
     let server = LynnServer::new_with_config(config).await;
     let ready = server.startup_handle();
@@ -329,15 +351,17 @@ async fn invalid_spate_never_reports_ready() {
     assert_eq!(ready.wait().await, Err(ServerStartupError::Failed));
 }
 
-#[cfg(all(feature = "spate", feature = "client"))]
+#[cfg(all(feature = "spate-tls", feature = "client"))]
 #[tokio::test]
 async fn spate_readiness_returns_the_udp_address() {
     use lynn_tcp::{
         lynn_client::{LynnClient, LynnClientConfigBuilder},
         lynn_spate::SpateConfig,
         lynn_tcp_dependents::InputBufVOTrait,
+        lynn_tls::{TlsClientConfig, TlsServerConfig},
     };
 
+    let certs = certificates::Certificates::new();
     let mut config = SpateConfig::default();
     config.endpoint.ack_delay = Duration::from_millis(1);
     config.flush_timeout = Some(Duration::from_secs(2));
@@ -346,6 +370,7 @@ async fn spate_readiness_returns_the_udp_address() {
             .with_addr("127.0.0.1:0")
             .unwrap()
             .with_spate(config.clone())
+            .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
             .build(),
     )
     .await
@@ -358,6 +383,10 @@ async fn spate_readiness_returns_the_udp_address() {
         .unwrap()
         .with_reconnect_max_attempts(&1)
         .with_spate(config)
+        .with_tls(TlsClientConfig {
+            ca_cert_path: Some(certs.ca.clone()),
+            ..Default::default()
+        })
         .build();
     let mut client = timeout(
         Duration::from_secs(3),

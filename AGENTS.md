@@ -322,8 +322,8 @@ docs/
 ├── kcp.md              # KCP 配置、迁移、建议场景与验证契约
 ├── kcp-tls.md          # TLS-over-KCP 配置、迁移、认证和资源边界
 ├── transport-performance.md # TCP/KCP/Spate（明文与 TLS 1.3）tc netem 水平性能对照
-├── spate.md            # Spate UDP 配置、互斥、原生限制与安全边界
-├── spate-tls.md        # TLS-over-Spate 配置、认证、期限与原生限制边界
+├── spate.md            # Spate 迁移说明（指向 spate-tls.md）
+├── spate-tls.md        # Spate UDP + TLS 1.3 配置、字段、认证、期限与原生限制边界
 ├── middleware.md       # 请求中间件 API、顺序、错误与生命周期契约
 ├── graceful-shutdown.md # 限时排空、准入边界、结果与取消契约
 ├── session-handles.md  # 原会话定向发送、关闭观察及授权/清理边界
@@ -368,8 +368,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate` | `spate-udp`（`=0.5.2026122910`） | 基于标准 QUIC v1 + TLS 1.3 的 Spate UDP 传输（应用层明文模式 `\0lynn-spate/1`），需双端 `with_spate(SpateConfig)` 手动开启；与 KCP 运行时互斥，未启用 `spate-tls` 时与 TLS 互斥，详见 §10.30 / §10.35 / §10.38 / §10.50 / §10.53 / §10.54 / §10.56 | ❌ |
-| `spate-tls` | `spate` + `tls` | TLS 1.3 over Spate UDP，需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；复用 `spate`、`tls` 依赖，详见 §10.35 | ❌ |
+| `spate-tls` | `tls` + `spate-udp`（`=0.5.2026122910`） | 基于标准 QUIC v1 + 原生 TLS 1.3 的 Spate UDP 传输（单流 `/2` 与 `2..=16` 多流 `/3`），需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；与 KCP 运行时互斥，未配 TLS 时显式返回 `LynnError::Config`，详见 §10.35 / §10.51 / §10.57 / §10.59 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
 
@@ -379,7 +378,7 @@ docs/
 - **mTLS 身份**：服务端证书校验策略不得丢弃显式配置的客户端身份；证书与私钥必须成对配置，两种校验模式均须验证真实 mTLS 握手与残缺身份报错。
 - **TLS 地址名称**：默认校验名称须从结构化 SocketAddr 提取 IP，支持 IPv4/IPv6；显式 server_name 保持优先，回归测试须验证真实 IP SAN 握手且不能关闭证书校验。
 - **AppState 注入**：`LynnServer::with_state(T)` 按 `TypeId` 注册，一个服务可共存多个状态类型；`AppState<T>` 在请求时解析（注册顺序与 `add_router` 无关），未注册时 panic（会被 reactor 的 handler panic 隔离捕获，不影响服务存活），因此状态必须在 `start()` 前注册。
-- **传输抽象**：连接管道统一走 `LynnStream`（明文/TLS/KCP/KCP-TLS/Spate/Spate-TLS 枚举），新增传输类型时在枚举上扩展变体并实现 `AsyncRead + AsyncWrite` 委派。
+- **传输抽象**：连接管道统一走 `LynnStream`（明文/TLS/KCP/KCP-TLS/Spate-TLS/Spate-TLS-Mux 枚举），新增传输类型时在枚举上扩展变体并实现 `AsyncRead + AsyncWrite` 委派。
 
 ### 10.8 独立 feature 构建
 
@@ -786,3 +785,10 @@ docs/
     3. 升级后出现既有测试（尤其是跨进程 / TLS / 协议回归测试）失败，或需要修改既有测试逻辑才能通过；
     4. 涉及跨进程通信语义、默认安全边界或新增/移除加密层等架构级取舍。
 - **强制 `Sol-会议` 决策门禁**：遇到上述任一非纯版本号升级或适配阻碍时，**严禁执行者私自绕过、硬改测试迁就或自行拍板架构取舍**；必须立即暂停扩大改动，如实汇报复现事实与影响范围，**强制开启 `Sol-会议`**，邀请全员智囊团与指挥官共同研讨并拍板明确方案与验收标准后，方可实施编码、测试与交付。
+
+### 10.59 取消明文 `spate` feature，统一收敛至 `spate-tls`（GITHUB-104）
+
+- **特性收敛**：随 `spate-udp 0.5` 全面采用标准 QUIC v1 + 强制 TLS 1.3，移除独立明文 `spate` feature，统一由 `spate-tls = ["tls", "dep:spate-udp"]` 提供 Spate UDP 传输能力（保留 `lynn_spate::{SpateConfig, SpateOptions}` 重导出与 `with_spate(...)` API）。
+- **零死代码清理**：移除源码全部 `#[cfg(feature = "spate")]`、`Mode::Plain`（`\0lynn-spate/1`）、无校验客户端配置 `PlainSpateNoCertVerifier` / `build_plain_client_tls` / `plain_client_tls_with_alpn`、以及 `SpateStream` 的死 `Inner::Mux` 明文多流路径；`SpateStream::into_split_single` 变为无条件拆分的不可失败直通路径。
+- **配置强制校验**：`LynnServerConfig::validate`、`LynnClientConfig::validate` 与 `TransportListener::bind` 在 `with_spate` 未同时配置 `with_tls` 时显式返回 `LynnError::Config("Spate transport requires TLS configuration (call `with_tls(...)`)")`，保留 `with_spate` 与 `with_kcp` 的运行时互斥拒绝。
+- **测试、示例、基准与 CI 同步**：删除纯明文示例与测试（`examples/spate_echo.rs`、`tests/readme_spate_config.rs`、`tests/spate_transport.rs`、`tests/spate_draining.rs`、`src/application/server/server_shutdown_spate_tests.rs`），将 `tests/spate_process.rs`、`tests/server_readiness.rs`、`tests/background_broadcast.rs`、`tests/session_handles.rs`、`tests/middleware_transport.rs`、`tests/configurable_transport_config.rs`、`tests/usability_and_resilience_blackbox.rs`、`tests/cross_transport_diagnostics_blackbox.rs`、`src/bin/bench_echo_server.rs`、`examples/middleware_bench_server.rs`、`benches/benchmark.rs` 与 `benches/transport_compare.py` 全部收敛至 `spate-tls`；更新 `.github/workflows/rust-ci.yml` feature 矩阵并同步双语 README、`docs/configuration.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/quickstart.md`、`docs/kcp.md`、`docs/architecture.md` 与 `docs/update_logs/unreleased.md`。

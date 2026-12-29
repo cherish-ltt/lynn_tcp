@@ -14,5 +14,5 @@ pub(crate) mod tls;
 #[cfg(feature = "kcp")]
 pub(crate) mod kcp;
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 pub(crate) mod spate;

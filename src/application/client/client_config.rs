@@ -25,7 +25,7 @@ pub struct LynnClientConfig<'a> {
     pub(crate) tls: Option<crate::infrastructure::tls::tls_config::TlsClientConfig>,
     #[cfg(feature = "kcp")]
     pub(crate) kcp: Option<crate::infrastructure::kcp::KcpConfig>,
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     pub(crate) spate: Option<crate::infrastructure::spate::SpateConfig>,
     _marker: PhantomData<&'a ()>,
 }
@@ -46,7 +46,7 @@ impl<'a> LynnClientConfig<'a> {
             tls: None,
             #[cfg(feature = "kcp")]
             kcp: None,
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             spate: None,
             _marker: PhantomData,
         }
@@ -69,21 +69,19 @@ impl<'a> LynnClientConfig<'a> {
                 "client check heart interval must be greater than zero (got 0; expected >= 1 second)",
             ));
         }
-        #[cfg(feature = "spate")]
+        #[cfg(feature = "spate-tls")]
         if let Some(spate) = &self.spate {
             spate.validate()?;
             #[cfg(feature = "kcp")]
             if self.kcp.is_some() {
                 return Err(LynnError::config("Spate cannot be combined with KCP"));
             }
-            #[cfg(all(feature = "tls", not(feature = "spate-tls")))]
-            if self.tls.is_some() {
-                return Err(LynnError::config("Spate cannot be combined with TLS"));
+            if self.tls.is_none() {
+                return Err(LynnError::config(
+                    "Spate transport requires TLS configuration (call `with_tls(...)`)",
+                ));
             }
-            #[cfg(feature = "spate-tls")]
-            if self.tls.is_some() {
-                spate.validate_tls()?;
-            }
+            spate.validate_tls()?;
         }
         #[cfg(feature = "kcp")]
         if let Some(kcp) = &self.kcp {
@@ -160,9 +158,10 @@ impl<'a> LynnClientConfigBuilder<'a> {
         self
     }
 
-    /// Enables Spate UDP transport. With `spate-tls`, combining this with
-    /// `with_tls` runs TLS 1.3 over Spate; Spate cannot be combined with KCP.
-    #[cfg(feature = "spate")]
+    /// Enables Spate UDP transport over native QUIC v1 + TLS 1.3.
+    ///
+    /// Requires `with_tls(...)` to also be configured; Spate cannot be combined with KCP.
+    #[cfg(feature = "spate-tls")]
     pub fn with_spate(mut self, config: crate::infrastructure::spate::SpateConfig) -> Self {
         self.lynn_config.spate = Some(config);
         self

@@ -98,11 +98,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spate = transport == "spate";
     #[cfg(not(feature = "kcp"))]
     assert!(!kcp, "rebuild with --features kcp");
-    #[cfg(not(feature = "spate"))]
-    assert!(!spate, "rebuild with --features spate");
+    #[cfg(not(feature = "spate-tls"))]
+    assert!(!spate, "rebuild with --features spate-tls");
     let tls_cert = std::env::var("LYNN_BENCH_TLS_CERT").ok();
     let tls_key = std::env::var("LYNN_BENCH_TLS_KEY").ok();
     assert_eq!(tls_cert.is_some(), tls_key.is_some(), "TLS identity pair");
+    assert!(
+        !spate || tls_cert.is_some(),
+        "Spate transport requires TLS: set LYNN_BENCH_TLS_CERT and LYNN_BENCH_TLS_KEY"
+    );
     #[cfg(not(feature = "tls"))]
     assert!(tls_cert.is_none(), "rebuild with --features tls");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -135,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             config
         };
-        #[cfg(feature = "spate")]
+        #[cfg(feature = "spate-tls")]
         let config = if spate {
             config.with_spate(lynn_tcp::lynn_spate::SpateConfig::default())
         } else {

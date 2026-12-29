@@ -59,14 +59,18 @@ fn main() {
     let spate = transport == "spate";
     #[cfg(not(feature = "kcp"))]
     assert!(!kcp, "rebuild with --features kcp");
-    #[cfg(not(feature = "spate"))]
-    assert!(!spate, "rebuild with --features spate");
+    #[cfg(not(feature = "spate-tls"))]
+    assert!(!spate, "rebuild with --features spate-tls");
     let tls_cert = std::env::var("LYNN_BENCH_TLS_CERT").ok();
     let tls_key = std::env::var("LYNN_BENCH_TLS_KEY").ok();
     assert_eq!(
         tls_cert.is_some(),
         tls_key.is_some(),
         "configure both TLS certificate and key"
+    );
+    assert!(
+        !spate || tls_cert.is_some(),
+        "Spate transport requires TLS: set LYNN_BENCH_TLS_CERT and LYNN_BENCH_TLS_KEY"
     );
     #[cfg(not(feature = "tls"))]
     assert!(tls_cert.is_none(), "rebuild with --features tls");
@@ -95,7 +99,7 @@ fn main() {
         } else {
             config
         };
-        #[cfg(feature = "spate")]
+        #[cfg(feature = "spate-tls")]
         let config = if spate {
             let mut spate_config = lynn_tcp::lynn_spate::SpateConfig::default();
             if let Ok(routes) = std::env::var("LYNN_BENCH_SPATE_STREAM_ROUTES") {
@@ -113,22 +117,6 @@ fn main() {
                     .endpoint
                     .max_concurrent_streams
                     .max(route_count);
-            }
-            if let (Ok(cert_path), Ok(key_path)) = (
-                std::env::var("LYNN_BENCH_SPATE_CERT_DER"),
-                std::env::var("LYNN_BENCH_SPATE_KEY_DER"),
-            ) {
-                let cert_bytes = std::fs::read(&cert_path).expect("read LYNN_BENCH_SPATE_CERT_DER");
-                let key_bytes = std::fs::read(&key_path).expect("read LYNN_BENCH_SPATE_KEY_DER");
-                spate_config.endpoint = spate_config
-                    .endpoint
-                    .with_server_cert_der(
-                        vec![spate_udp::CertificateDer::from(cert_bytes)],
-                        spate_udp::PrivateKeyDer::Pkcs8(spate_udp::PrivatePkcs8KeyDer::from(
-                            key_bytes,
-                        )),
-                    )
-                    .expect("valid Spate server DER cert/key");
             }
             config.with_spate(spate_config)
         } else {

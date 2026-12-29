@@ -173,5 +173,5 @@ cargo test --locked --test usability_and_resilience_blackbox
 - [架构与生命周期](architecture.md)
 - [TLS 1.3 传输加密](tls.md)
 - [KCP 配置、迁移与场景指南](kcp.md)
-- [Spate UDP 传输](spate.md)
+- [Spate UDP + TLS 1.3](spate-tls.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)

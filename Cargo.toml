@@ -18,7 +18,7 @@ tokio = { version = "=1.54.1", features = ["macros","net","sync","rt-multi-threa
 # 可选：KCP 传输（使用底层控制块，不使用高层消息监听器）
 kcp-ovo = { version = "=0.16.0", default-features = false, optional = true }
 
-# 可选：Spate UDP 可靠传输（feature = "spate"，默认关闭）
+# 可选：Spate UDP 可靠传输（随 feature = "spate-tls" 启用，强制 QUIC v1 + TLS 1.3，默认关闭）
 spate-udp = { version = "=0.5.2026122910", optional = true }
 
 # 数据结构与并发容器
@@ -56,10 +56,8 @@ metrics=["dep:prometheus"]
 kcp=["dep:kcp-ovo"]
 kcp-tls=["kcp", "tls"]
 
-# Spate UDP 可靠传输（默认关闭，纯 Spate 传输，不可与 KCP 混用）
-spate=["dep:spate-udp", "dep:rustls"]
-# Spate UDP 上运行 TLS 1.3（启用 spate 与 tls）
-spate-tls=["spate", "tls"]
+# Spate UDP 上原生 QUIC v1 + TLS 1.3 传输（默认关闭，需双端配置 TLS，不可与 KCP 混用）
+spate-tls=["tls", "dep:spate-udp"]
 
 # TLS 1.3 传输加密（默认关闭，需配置证书并手动开启）
 tls=["dep:tokio-rustls","dep:rustls","rustls/ring","dep:rustls-pemfile"]
@@ -192,23 +190,11 @@ required-features = ["server", "client", "kcp-tls"]
 
 [[test]]
 name = "spate_dependency_contract"
-required-features = ["spate"]
-
-[[test]]
-name = "spate_transport"
-required-features = ["server", "client", "spate"]
-
-[[test]]
-name = "spate_draining"
-required-features = ["server", "client", "spate"]
+required-features = ["spate-tls"]
 
 [[test]]
 name = "spate_process"
-required-features = ["server", "client", "spate"]
-
-[[test]]
-name = "readme_spate_config"
-required-features = ["server", "client", "spate"]
+required-features = ["server", "client", "spate-tls"]
 
 [[test]]
 name = "spate_tls_transport"
@@ -241,10 +227,6 @@ opt-level = 3
 [[example]]
 name = "kcp_echo"
 required-features = ["client", "server", "kcp"]
-
-[[example]]
-name = "spate_echo"
-required-features = ["client", "server", "spate"]
 
 [[example]]
 name = "spate_tls_echo"

@@ -16,15 +16,12 @@ use crate::infrastructure::{
     },
 };
 
-#[cfg(feature = "spate-tls")]
-use super::tls_mux::SpateTlsMuxStream;
-use super::{Mode, SpateConfig, stream::SpateStream};
+use super::{Mode, SpateConfig, stream::SpateStream, tls_mux::SpateTlsMuxStream};
 
 pub(crate) struct SpateListener {
     endpoint: Endpoint,
     config: Box<SpateConfig>,
     mode: Mode,
-    #[cfg(feature = "spate-tls")]
     marks: (u16, u16),
 }
 
@@ -60,8 +57,6 @@ impl SpateListener {
         mode: Mode,
         marks: (u16, u16),
     ) -> io::Result<Self> {
-        #[cfg(not(feature = "spate-tls"))]
-        let _ = marks;
         let mut endpoint = config.effective_endpoint_config(mode);
         if let Some(max) = max_connections {
             endpoint.max_connections = endpoint.max_connections.min(max.max(1));
@@ -70,7 +65,6 @@ impl SpateListener {
             endpoint: Endpoint::bind_with_config(addr, endpoint).await?,
             config: Box::new(config),
             mode,
-            #[cfg(feature = "spate-tls")]
             marks,
         })
     }
@@ -156,7 +150,6 @@ impl SpateListener {
             let setup_tasks = tasks.clone();
             let config = (*self.config).clone();
             let mode = self.mode;
-            #[cfg(feature = "spate-tls")]
             let marks = self.marks;
             tasks.spawn(async move {
                 let _handshake_permit = handshake_permit;
@@ -165,7 +158,6 @@ impl SpateListener {
                     biased;
                     _ = setup_tasks.draining() => return,
                     result = tokio::time::timeout_at(deadline, async {
-                        #[cfg(feature = "spate-tls")]
                         if matches!(mode, Mode::TlsMux) {
                             let stream =
                                 SpateTlsMuxStream::accept(connection, &config, marks).await?;

@@ -22,10 +22,8 @@ pub(super) struct ConnectionParams {
     addr: String,
     #[cfg(feature = "kcp")]
     kcp: Option<Box<crate::infrastructure::kcp::KcpConfig>>,
-    #[cfg(feature = "spate")]
-    spate: Option<Box<crate::infrastructure::spate::SpateConfig>>,
     #[cfg(feature = "spate-tls")]
-    spate_tls: bool,
+    spate: Option<Box<crate::infrastructure::spate::SpateConfig>>,
     check_heart_interval_secs: u64,
     connect_timeout_secs: u64,
     reconnect_max_attempts: usize,
@@ -45,21 +43,21 @@ impl ConnectionParams {
         let addr = config.server_addr.to_string();
         let connect_timeout_secs = config.connect_timeout_secs.max(1);
         #[cfg(feature = "spate-tls")]
-        let spate_tls = config.spate.is_some() && config.tls.is_some();
-        #[cfg(feature = "spate")]
         let spate = match config.spate.clone() {
             Some(mut spate) => {
+                let tls_config = config.tls.as_ref().ok_or_else(|| {
+                    LynnError::config(
+                        "Spate transport requires TLS configuration (call `with_tls(...)`)",
+                    )
+                })?;
                 spate.endpoint.handshake_timeout = Duration::from_secs(connect_timeout_secs);
-                #[cfg(feature = "spate-tls")]
-                if let Some(tls_config) = config.tls.as_ref() {
-                    let quic_tls = crate::infrastructure::spate::tls::build_spate_client_tls(
-                        tls_config,
-                        &addr,
-                        &spate.endpoint.alpn_protocols,
-                    )?;
-                    spate.endpoint.client_tls = Some(quic_tls.client_config);
-                    spate.endpoint.server_name = quic_tls.server_name;
-                }
+                let quic_tls = crate::infrastructure::spate::tls::build_spate_client_tls(
+                    tls_config,
+                    &addr,
+                    &spate.endpoint.alpn_protocols,
+                )?;
+                spate.endpoint.client_tls = Some(quic_tls.client_config);
+                spate.endpoint.server_name = quic_tls.server_name;
                 Some(Box::new(spate))
             },
             None => None,
@@ -68,10 +66,8 @@ impl ConnectionParams {
             addr,
             #[cfg(feature = "kcp")]
             kcp: config.kcp.clone().map(Box::new),
-            #[cfg(feature = "spate")]
-            spate,
             #[cfg(feature = "spate-tls")]
-            spate_tls,
+            spate,
             check_heart_interval_secs: config.client_check_heart_interval,
             connect_timeout_secs,
             reconnect_max_attempts: config.reconnect_max_attempts.max(1),
@@ -83,7 +79,7 @@ impl ConnectionParams {
             tls: match config.tls.as_ref() {
                 Some(tls_config) => {
                     #[cfg(feature = "spate-tls")]
-                    if spate_tls {
+                    if config.spate.is_some() {
                         None
                     } else {
                         #[cfg(feature = "kcp-tls")]
@@ -155,7 +151,7 @@ where
 /// Performs one connect attempt with the configured transport and handshake.
 async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError> {
     let timeout = Duration::from_secs(params.connect_timeout_secs);
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     if let Some(config) = &params.spate {
         use crate::infrastructure::spate::Mode;
         let peer = params
@@ -163,14 +159,7 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
             .parse()
             .map_err(|e| LynnError::config(format!("invalid Spate address: {e}")))?;
         let attempt = async {
-            let mode = Mode::Plain;
-            #[cfg(feature = "spate-tls")]
-            let mode = if params.spate_tls {
-                config.tls_mode()
-            } else {
-                mode
-            };
-            #[cfg(feature = "spate-tls")]
+            let mode = config.tls_mode();
             if matches!(mode, Mode::TlsMux) {
                 let stream = crate::infrastructure::spate::tls_mux::SpateTlsMuxStream::connect(
                     peer,
@@ -185,11 +174,7 @@ async fn try_connect(params: &ConnectionParams) -> Result<LynnStream, LynnError>
                 crate::infrastructure::spate::stream::SpateStream::connect(peer, config, mode)
                     .await
                     .map_err(|error| {
-                        #[cfg(feature = "spate-tls")]
-                        if params.spate_tls {
-                            return LynnError::tls(format!("Spate TLS handshake failed: {error}"));
-                        }
-                        LynnError::from(error)
+                        LynnError::tls(format!("Spate TLS handshake failed: {error}"))
                     })?;
             Ok(LynnStream::Spate(Box::new(stream)))
         };
@@ -351,7 +336,7 @@ pub(super) async fn connection_supervisor(
     state_tx.send_replace(ConnectionState::Stopped { generation });
 }
 
-#[cfg(all(test, feature = "spate"))]
+#[cfg(all(test, feature = "spate-tls"))]
 mod spate_config_tests {
     use super::*;
     use crate::application::client::client_config::LynnClientConfigBuilder;

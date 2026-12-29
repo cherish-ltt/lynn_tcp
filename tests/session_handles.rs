@@ -8,7 +8,11 @@ use lynn_tcp::{
     lynn_server::{LynnServer, LynnServerConfigBuilder, SessionHandle, SessionSendOutcome},
     lynn_tcp_dependents::{AppState, HandlerResult},
 };
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
+#[path = "support/tls_certificates.rs"]
+#[allow(dead_code)]
+mod certificates;
+#[cfg(feature = "spate-tls")]
 #[path = "support/spate_peer.rs"]
 mod spate_peer;
 
@@ -477,22 +481,30 @@ async fn kcp_targeted_push_and_owner_cancellation_release_listener() {
     .unwrap();
 }
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 #[tokio::test]
 async fn spate_targeted_push_and_close_observation() {
-    use lynn_tcp::lynn_spate::SpateConfig;
+    use lynn_tcp::{lynn_spate::SpateConfig, lynn_tls::TlsServerConfig};
 
     let _lock = LOCK.lock().await;
+    let certs = certificates::Certificates::new();
     let mut config = SpateConfig::default();
     config.endpoint.ack_delay = Duration::from_millis(1);
     config.endpoint.idle_timeout = Some(Duration::from_secs(2));
     config.flush_timeout = Some(Duration::from_secs(2));
-    let (addr, mut registrations, task) =
-        start(LynnServerConfigBuilder::new().with_spate(config)).await;
-    let mut peer = timeout(LIMIT, spate_peer::SpatePeer::connect(addr, 41))
-        .await
-        .unwrap()
-        .unwrap();
+    let (addr, mut registrations, task) = start(
+        LynnServerConfigBuilder::new()
+            .with_spate(config)
+            .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key)),
+    )
+    .await;
+    let mut peer = timeout(
+        LIMIT,
+        spate_peer::SpatePeer::connect_tls(addr, 41, &certs.ca_der),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let session = registered(&mut peer, &mut registrations, (9177, 7719)).await;
     assert_eq!(
         session.try_send(42, "private".into()).unwrap(),

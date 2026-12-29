@@ -1,6 +1,5 @@
-#![cfg(all(feature = "client", feature = "server", feature = "spate"))]
+#![cfg(all(feature = "client", feature = "server", feature = "spate-tls"))]
 
-#[cfg(feature = "spate-tls")]
 #[path = "support/tls_certificates.rs"]
 #[allow(dead_code)]
 mod certificates;
@@ -9,10 +8,10 @@ use lynn_tcp::{
     lynn_client::{LynnClient, LynnClientConfigBuilder},
     lynn_spate::SpateConfig,
     lynn_tcp_dependents::{HandlerResult, InputBufVOTrait},
+    lynn_tls::TlsClientConfig,
 };
 use std::{
     io::{BufRead, BufReader},
-    path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -51,55 +50,11 @@ async fn spawn_bench_server(mut command: Command) -> (Server, String) {
     (server, format!("127.0.0.1:{port}"))
 }
 
-struct SpateTempCert {
-    dir: PathBuf,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-    cert_der: Vec<u8>,
-}
-
-impl SpateTempCert {
-    fn new(tag: &str) -> Self {
-        let certified = rcgen::generate_simple_self_signed(vec![
-            "localhost".to_owned(),
-            "127.0.0.1".to_owned(),
-            "::1".to_owned(),
-        ])
-        .unwrap();
-        let cert_der = certified.cert.der().to_vec();
-        let key_der = certified.signing_key.serialize_der();
-        let dir = std::env::temp_dir().join(format!(
-            "lynn-spate-process-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cert_path = dir.join("spate-cert.der");
-        let key_path = dir.join("spate-key.der");
-        std::fs::write(&cert_path, &cert_der).unwrap();
-        std::fs::write(&key_path, &key_der).unwrap();
-        Self {
-            dir,
-            cert_path,
-            key_path,
-            cert_der,
-        }
-    }
-}
-
-impl Drop for SpateTempCert {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Verifies that TCP, plain Spate (zero-config default, NO shared DER/cert workaround),
-/// and KCP all work across independent OS processes without handler changes.
+/// Verifies that TCP, Spate-TLS, and KCP all work across independent OS processes
+/// without handler changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_changes() {
+async fn independent_server_process_supports_tcp_spate_tls_and_kcp_without_handler_changes() {
+    let certs = certificates::Certificates::new();
     let transports = vec![("tcp", "fast"), ("spate", "fast")];
     #[cfg(feature = "kcp")]
     let transports = {
@@ -112,10 +67,16 @@ async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_c
         command
             .env("LYNN_BENCH_TRANSPORT", transport)
             .env("LYNN_BENCH_KCP_MODE", mode);
+        if transport == "spate" {
+            command
+                .env("LYNN_BENCH_TLS_CERT", &certs.server_cert)
+                .env("LYNN_BENCH_TLS_KEY", &certs.server_key);
+        }
         let (mut server, addr) = spawn_bench_server(command).await;
         let mut tasks = tokio::task::JoinSet::new();
         for id in 0..16u8 {
             let addr = addr.clone();
+            let ca = certs.ca.clone();
             tasks.spawn(async move {
                 let mut peer = timeout(Duration::from_secs(10), async {
                     loop {
@@ -124,7 +85,12 @@ async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_c
                             .unwrap()
                             .with_reconnect_max_attempts(&1);
                         let config = match transport {
-                            "spate" => config.with_spate(SpateConfig::default()),
+                            "spate" => config.with_spate(SpateConfig::default()).with_tls(
+                                TlsClientConfig {
+                                    ca_cert_path: Some(ca.clone()),
+                                    ..Default::default()
+                                },
+                            ),
                             #[cfg(feature = "kcp")]
                             "kcp" => config.with_kcp(if mode == "normal" {
                                 lynn_tcp::lynn_kcp::KcpConfig::normal_mode()
@@ -172,80 +138,6 @@ async fn independent_server_process_supports_tcp_spate_and_kcp_without_handler_c
     }
 }
 
-/// Verifies that when plain Spate callers explicitly configure `EndpointConfig::client_tls`,
-/// strict certificate verification is preserved (trusted cert succeeds, untrusted cert fails).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_process_plain_spate_respects_explicit_client_tls_verification() {
-    let server_cert = SpateTempCert::new("explicit-srv");
-    let wrong_cert = SpateTempCert::new("explicit-wrong");
-
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bench_echo_server"));
-    command
-        .env("LYNN_BENCH_TRANSPORT", "spate")
-        .env("LYNN_BENCH_SPATE_CERT_DER", &server_cert.cert_path)
-        .env("LYNN_BENCH_SPATE_KEY_DER", &server_cert.key_path);
-    let (mut server, addr) = spawn_bench_server(command).await;
-
-    // 1. Explicit client_tls trusting the server certificate succeeds.
-    let mut trusted_spate = SpateConfig::default();
-    trusted_spate.endpoint = trusted_spate
-        .endpoint
-        .with_client_root_certs_der(&[spate_udp::CertificateDer::from(
-            server_cert.cert_der.clone(),
-        )])
-        .unwrap();
-    let mut client = LynnClient::new_with_config(
-        LynnClientConfigBuilder::new()
-            .with_server_addr(&addr)
-            .unwrap()
-            .with_spate(trusted_spate)
-            .with_connect_timeout_secs(&3)
-            .with_reconnect_max_attempts(&1)
-            .build(),
-    )
-    .await
-    .start()
-    .await;
-    assert!(client.is_connected(), "explicit trusted cert must connect");
-    client
-        .send_data(
-            HandlerResult::new_with_send_to_server(1, b"explicit-ok".to_vec().into()).unwrap(),
-        )
-        .await
-        .unwrap();
-    let reply = timeout(Duration::from_secs(5), client.get_receive_data())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.get_all_bytes().as_ref(), b"explicit-ok");
-    drop(client);
-
-    // 2. Explicit client_tls trusting an unrelated certificate MUST fail verification.
-    let mut untrusted_spate = SpateConfig::default();
-    untrusted_spate.endpoint = untrusted_spate
-        .endpoint
-        .with_client_root_certs_der(&[spate_udp::CertificateDer::from(wrong_cert.cert_der.clone())])
-        .unwrap();
-    let rejected = LynnClient::new_with_config(
-        LynnClientConfigBuilder::new()
-            .with_server_addr(&addr)
-            .unwrap()
-            .with_spate(untrusted_spate)
-            .with_connect_timeout_secs(&2)
-            .with_reconnect_max_attempts(&1)
-            .build(),
-    )
-    .await
-    .start()
-    .await;
-    assert!(
-        !rejected.is_connected(),
-        "explicit untrusted client_tls must NOT bypass verification"
-    );
-    assert!(server.0.try_wait().unwrap().is_none());
-}
-
-#[cfg(feature = "spate-tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_process_spate_tls_one_way_ip_san_and_custom_sni() {
     use lynn_tcp::lynn_tls::TlsClientConfig;
@@ -374,7 +266,6 @@ async fn cross_process_spate_tls_one_way_ip_san_and_custom_sni() {
     assert!(server.0.try_wait().unwrap().is_none());
 }
 
-#[cfg(feature = "spate-tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_process_spate_tls_mtls_accepts_valid_and_rejects_missing_or_untrusted_client_cert() {
     use lynn_tcp::lynn_tls::TlsClientConfig;
@@ -469,7 +360,6 @@ async fn cross_process_spate_tls_mtls_accepts_valid_and_rejects_missing_or_untru
     assert!(server.0.try_wait().unwrap().is_none());
 }
 
-#[cfg(feature = "spate-tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_process_spate_tls_mux_stream_routes_concurrent_round_trips() {
     use lynn_tcp::lynn_tls::TlsClientConfig;

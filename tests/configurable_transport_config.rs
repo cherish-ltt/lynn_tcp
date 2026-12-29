@@ -150,10 +150,13 @@ async fn zero_client_channel_size_fails_without_panicking() {
     assert!(!client.is_connected());
 }
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 mod spate_tests {
     use super::*;
-    use lynn_tcp::lynn_spate::SpateConfig;
+    use lynn_tcp::{
+        lynn_spate::SpateConfig,
+        lynn_tls::{TlsClientConfig, TlsServerConfig},
+    };
 
     fn multi_stream_config() -> SpateConfig {
         let mut config = SpateConfig::default()
@@ -169,11 +172,13 @@ mod spate_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn multi_stream_routing_and_custom_stream_id_roundtrip() {
+        let certs = certificates::Certificates::new();
         let spate = multi_stream_config();
         let server_config = LynnServerConfigBuilder::new()
             .with_addr("127.0.0.1:0")
             .unwrap()
             .with_spate(spate.clone())
+            .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
             .with_server_max_taskpool_size(&4)
             .with_connection_rate_limit(&0)
             .with_max_connections_per_ip(&0)
@@ -183,6 +188,10 @@ mod spate_tests {
             .with_server_addr(addr)
             .unwrap()
             .with_spate(spate)
+            .with_tls(TlsClientConfig {
+                ca_cert_path: Some(certs.ca.clone()),
+                ..Default::default()
+            })
             .with_server_check_heart_interval(&1)
             .with_reconnect_max_attempts(&1)
             .with_connect_timeout_secs(&3)
@@ -195,7 +204,7 @@ mod spate_tests {
         .unwrap();
         assert!(
             client.is_connected(),
-            "multi-stream Spate client failed to connect"
+            "multi-stream Spate-TLS client failed to connect"
         );
         for (method, size) in [(1u16, 0usize), (1, 100_000), (2, 37), (2, 300_000), (1, 17)] {
             exchange(&mut client, method, vec![method as u8; size]).await;
@@ -205,109 +214,8 @@ mod spate_tests {
         let _ = server.await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn routes_frames_to_distinct_streams_without_read_hol() {
-        use spate_udp::{Endpoint, EndpointConfig};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // Server initiates stream 1 (RFC 9000 server-initiated bidi) when replying to method 2.
-        let mut spate = SpateConfig::default().with_stream_route(2, 1);
-        spate.endpoint.max_concurrent_streams = 2;
-        spate.endpoint.ack_delay = Duration::from_millis(1);
-        spate.endpoint.idle_timeout = Some(Duration::from_secs(5));
-        spate.flush_timeout = Some(Duration::from_secs(5));
-        spate.handshake_timeout_secs = 5;
-        let server_config = LynnServerConfigBuilder::new()
-            .with_addr("127.0.0.1:0")
-            .unwrap()
-            .with_spate(spate)
-            .with_server_max_taskpool_size(&4)
-            .with_connection_rate_limit(&0)
-            .with_max_connections_per_ip(&0)
-            .build();
-        let (addr, server) = start_server(server_config).await;
-
-        let endpoint_config = EndpointConfig {
-            max_concurrent_streams: 2,
-            ack_delay: Duration::from_millis(1),
-            idle_timeout: Some(Duration::from_secs(5)),
-            log_migrations: false,
-            ..EndpointConfig::default()
-        };
-        let endpoint = Endpoint::bind_with_config("127.0.0.1:0", endpoint_config)
-            .await
-            .unwrap();
-        let connection = endpoint.connect(addr, 77).await.unwrap();
-        let mut stream1 = connection.open_stream(0).await.unwrap();
-        stream1.write_all(b"\0lynn-spate/1").await.unwrap();
-        connection.flush().await.unwrap();
-        let mut hello = [0; 13];
-        timeout(Duration::from_secs(3), stream1.read_exact(&mut hello))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&hello, b"\0lynn-spate/1");
-
-        // A method-2 request on stream 0 is answered on the routed server-initiated stream 1.
-        stream1.write_all(&frame(2, b"route-two")).await.unwrap();
-        connection.flush().await.unwrap();
-        let mut stream2 = timeout(Duration::from_secs(3), connection.accept_stream())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stream2.stream_id(), 1);
-        let expected_two = frame(2, b"route-two");
-        let mut got_two = vec![0; expected_two.len()];
-        timeout(Duration::from_secs(3), stream2.read_exact(&mut got_two))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got_two, expected_two);
-
-        // An incomplete frame on stream 1 must not block a complete frame on stream 2.
-        let slow = frame(1, &[0x11; 64]);
-        let (slow_head, slow_tail) = slow.split_at(24);
-        stream1.write_all(slow_head).await.unwrap();
-        let fast = frame(2, b"fast-path");
-        stream2.write_all(&fast).await.unwrap();
-        connection.flush().await.unwrap();
-        let mut got_fast = vec![0; fast.len()];
-        timeout(Duration::from_secs(3), stream2.read_exact(&mut got_fast))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got_fast, fast);
-        stream1.write_all(slow_tail).await.unwrap();
-        connection.flush().await.unwrap();
-        let mut got_slow = vec![0; slow.len()];
-        timeout(Duration::from_secs(3), stream1.read_exact(&mut got_slow))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got_slow, slow);
-
-        // Unrouted method 1 stays on the default stream 1.
-        let one = frame(1, b"route-one");
-        stream1.write_all(&one).await.unwrap();
-        connection.flush().await.unwrap();
-        let mut got_one = vec![0; one.len()];
-        timeout(Duration::from_secs(3), stream1.read_exact(&mut got_one))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got_one, one);
-
-        drop(connection);
-        drop(endpoint);
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[cfg(feature = "spate-tls")]
     #[tokio::test]
     async fn tls_rejects_more_than_16_streams_and_exceeding_max_concurrent_streams() {
-        use lynn_tcp::lynn_tls::TlsServerConfig;
-
         let certs = certificates::Certificates::new();
         let mut too_many = SpateConfig::default();
         too_many.endpoint.max_concurrent_streams = 32;
@@ -360,16 +268,6 @@ mod spate_tests {
             },
             other => panic!("expected Spate stream cap config error, got {other:?}"),
         }
-    }
-
-    fn frame(method: u16, payload: &[u8]) -> Vec<u8> {
-        let mut frame = 9177u16.to_le_bytes().to_vec();
-        frame.extend_from_slice(&(payload.len() as u64 + 5).to_le_bytes());
-        frame.push(1);
-        frame.extend_from_slice(&method.to_le_bytes());
-        frame.extend_from_slice(payload);
-        frame.extend_from_slice(&7719u16.to_le_bytes());
-        frame
     }
 }
 

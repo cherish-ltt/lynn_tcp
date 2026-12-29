@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired TCP / KCP(fast) / Spate (plaintext + TLS 1.3) study over tc netem on loopback.
+"""Paired TCP / KCP(fast) (plaintext + TLS 1.3) / Spate-TLS (TLS 1.3) study over tc netem on loopback.
 
 Run inside the isolated Linux benchmark VM. Every cell starts a fresh independent
 bench_echo_server process, configures the lo root netem qdisc, executes one model-1
@@ -27,7 +27,6 @@ SEED = "42"
 MODES = [
     ("tcp", "tcp", False),
     ("kcp", "kcp", False),
-    ("spate", "spate", False),
     ("tcp-tls", "tcp", True),
     ("kcp-tls", "kcp", True),
     ("spate-tls", "spate", True),

@@ -6,7 +6,9 @@ use tokio::{
     time::timeout,
 };
 
-use super::{HELLO, Mode, SpateConfig};
+use super::{Mode, SpateConfig, TLS_READY};
+
+const HELLO: &[u8] = b"\0lynn-spate/2";
 
 #[test]
 fn defaults_and_validation_cover_stream_routing_and_bounded_flush() {
@@ -65,12 +67,11 @@ fn defaults_and_validation_cover_stream_routing_and_bounded_flush() {
             .validate()
             .is_err()
     );
-    // Server-initiated bidirectional stream id (bit 0 = 1, bit 1 = 0) is allowed in plain Spate routes.
-    multi_stream
-        .clone()
-        .with_stream_route(7, 1)
-        .validate()
-        .unwrap();
+    // Server-initiated bidirectional stream id (bit 0 = 1, bit 1 = 0) passes base validate
+    // and is rejected by validate_tls() (which requires client-initiated multiples of 4).
+    let server_init = multi_stream.clone().with_stream_route(7, 1);
+    server_init.validate().unwrap();
+    assert!(server_init.validate_tls().is_err());
 
     let zero_flush = SpateConfig {
         flush_timeout: Some(Duration::ZERO),
@@ -112,12 +113,12 @@ async fn pair_with(
     };
     let accept = async {
         let connection = server_endpoint.accept().await.unwrap();
-        super::stream::SpateStream::accept(connection, &config, Mode::Plain)
+        super::stream::SpateStream::accept(connection, &config, Mode::Tls)
             .await
             .unwrap()
     };
     let connect = async {
-        super::stream::SpateStream::connect(addr, &config, Mode::Plain)
+        super::stream::SpateStream::connect(addr, &config, Mode::Tls)
             .await
             .unwrap()
     };
@@ -261,7 +262,7 @@ async fn connect_rejects_invalid_echo_and_bad_client_hello() {
     });
     let error = match timeout(
         Duration::from_secs(2),
-        SpateStream::connect(addr, &config, Mode::Plain),
+        SpateStream::connect(addr, &config, Mode::Tls),
     )
     .await
     .unwrap()
@@ -288,7 +289,7 @@ async fn connect_rejects_invalid_echo_and_bad_client_hello() {
     });
     let accept = async {
         let connection = server.accept().await.unwrap();
-        SpateStream::accept(connection, &config, Mode::Plain).await
+        SpateStream::accept(connection, &config, Mode::Tls).await
     };
     let result = timeout(Duration::from_secs(2), accept).await.unwrap();
     let error = match result {
@@ -314,7 +315,7 @@ async fn connect_times_out_when_peer_never_echoes_hello() {
     };
     let result = timeout(
         Duration::from_millis(120),
-        SpateStream::connect(addr, &config, Mode::Plain),
+        SpateStream::connect(addr, &config, Mode::Tls),
     )
     .await;
     assert!(result.is_err(), "connect must wait for the HELLO echo");
@@ -351,6 +352,9 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
         let mut echo = [0; HELLO.len()];
         stream.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, HELLO);
+        let mut ready = [0; TLS_READY.len()];
+        stream.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, TLS_READY);
         (endpoint, connection, stream)
     }
 
@@ -363,7 +367,7 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
         flush_timeout: Some(LIMIT),
         ..SpateConfig::default()
     };
-    let listener = SpateListener::bind("127.0.0.1:0", config, Some(1), Mode::Plain)
+    let listener = SpateListener::bind("127.0.0.1:0", config, Some(1), Mode::Tls)
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
@@ -431,6 +435,12 @@ async fn listener_bounds_handshakes_and_releases_failed_permits() {
         .unwrap()
         .unwrap();
     assert_eq!(&echo, HELLO);
+    let mut ready = [0; TLS_READY.len()];
+    timeout(LIMIT, partial_stream.read_exact(&mut ready))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ready, TLS_READY);
     wait_finished().await;
     assert_eq!(queue.len(), 1);
     drop((partial_endpoint, partial_connection, partial_stream));
@@ -499,71 +509,4 @@ async fn connection_flush_hands_bytes_to_transport_without_waiting_for_ack() {
         Ok(()) => panic!("shutdown must still wait for transport ACKs"),
     };
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-}
-
-#[cfg(all(feature = "client", feature = "server"))]
-#[tokio::test]
-async fn connection_flush_dispatches_mux_frames_without_waiting_for_ack() {
-    use crate::infrastructure::tcp::stream::LynnStream;
-    use std::{
-        pin::Pin,
-        task::{Context, Poll, Waker},
-    };
-    use tokio::io::AsyncWrite;
-
-    fn frame(payload: &[u8]) -> Vec<u8> {
-        let mut bytes = 9177u16.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&(payload.len() as u64 + 5).to_le_bytes());
-        bytes.extend_from_slice(&[1, 1, 0]);
-        bytes.extend_from_slice(payload);
-        bytes.extend_from_slice(&7719u16.to_le_bytes());
-        bytes
-    }
-
-    let endpoint = EndpointConfig {
-        max_concurrent_streams: 2,
-        log_migrations: false,
-        ack_delay: Duration::from_millis(1),
-        ..EndpointConfig::default()
-    };
-    let server_endpoint = spate_udp::Endpoint::bind_with_config("127.0.0.1:0", endpoint.clone())
-        .await
-        .unwrap();
-    let addr = server_endpoint.local_addr().unwrap();
-    let config = SpateConfig {
-        endpoint,
-        flush_timeout: Some(Duration::from_secs(2)),
-        ..SpateConfig::default()
-    };
-    let accept = async {
-        let connection = server_endpoint.accept().await.unwrap();
-        super::stream::SpateStream::accept(connection, &config, Mode::Plain)
-            .await
-            .unwrap()
-    };
-    let connect = async {
-        super::stream::SpateStream::connect(addr, &config, Mode::Plain)
-            .await
-            .unwrap()
-    };
-    let (mut server, client) = timeout(Duration::from_secs(3), async {
-        tokio::join!(accept, connect)
-    })
-    .await
-    .unwrap();
-    let mut stream = LynnStream::Spate(Box::new(client));
-    let expected = frame(b"mux");
-    stream.write_all(&expected).await.unwrap();
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    assert!(matches!(
-        Pin::new(&mut stream).poll_flush(&mut cx),
-        Poll::Ready(Ok(()))
-    ));
-    let mut received = vec![0; expected.len()];
-    timeout(Duration::from_secs(2), server.read_exact(&mut received))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(received, expected);
 }

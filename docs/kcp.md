@@ -2,7 +2,7 @@
 
 ## 概述
 
-适用 lynn_tcp **v2.17.1**，锁定 kcp-ovo **0.16.0**（24 字节小端标准 KCP 线格式 + 原生多段合包 + 零拷贝发送缓冲、双上限载荷复用池、二阶段空闲归零缩容与快速重传/拥塞热路径优化）；v2.15.0–v2.16.1 使用 0.15.0，v2.13.0–v2.14.0 使用 0.14.0，v2.12.0 使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP 传输，请参见 [Spate 指南](spate.md)。
+适用 lynn_tcp **v2.17.1**，锁定 kcp-ovo **0.16.0**（24 字节小端标准 KCP 线格式 + 原生多段合包 + 零拷贝发送缓冲、双上限载荷复用池、二阶段空闲归零缩容与快速重传/拥塞热路径优化）；v2.15.0–v2.16.1 使用 0.15.0，v2.13.0–v2.14.0 使用 0.14.0，v2.12.0 使用 0.12.0，v2.7.2–v2.11.0 使用 0.11.0，v2.4.2–v2.7.1 使用 0.8.0，v2.4.1 使用 0.6.0，v2.4.0 使用 0.5.2。配置和安全边界以本页为准；最新 TCP / KCP / Spate（明文与 TLS 1.3）同条件水平对照见 [传输性能对照](transport-performance.md)。若需使用 Spate UDP + TLS 1.3 传输，请参见 [Spate UDP + TLS 1.3](spate-tls.md)。
 
 ## 配置与用法
 
@@ -68,7 +68,7 @@ fn main() -> lynn_tcp::Result<()> {
 
 ### 选择与兼容
 
-- TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。`spate` 是独立的明文 UDP 传输，不可与 KCP 混用；需要加密时启用 `spate-tls` 并同时配置 Spate 与 TLS，见 [Spate 配置与原生限制](spate.md) 与 [Spate+TLS](spate-tls.md)。
+- TCP 默认不变；feature `kcp` 默认关闭，双端 builder 的 `with_kcp(KcpConfig)` 显式选择 UDP/KCP；不自动回退、不同时监听。Spate 传输统一通过 `spate-tls` 提供（基于 QUIC v1 + TLS 1.3，须同时配置 `with_spate` 与 `with_tls`），且不可与 KCP 混用，见 [Spate UDP + TLS 1.3](spate-tls.md)。
 - `kcp-tls` 同样默认关闭，并启用 `kcp` 和 `tls`；只有该 feature 加双端 `with_kcp`/`with_tls` 才选择 TLS-over-KCP。仅启用 `kcp,tls` 仍拒绝运行时同时配置，原 TCP+TLS 不受影响。
 - TCP 专用的 nodelay、keepalive 和 socket buffer 配置不作用于 KCP；KCP 通过 `KcpConfig::protocol` 设置底层参数，框架读写超时继续生效。
 - 业务 handler、AppState、多路由、广播和既有帧格式复用；只改变传输接入。独立角色关闭默认 feature 后使用 `client,kcp` 或 `server,kcp`。
@@ -194,7 +194,7 @@ LYNN_BENCH_TRANSPORT=kcp LYNN_BENCH_KCP_MODE=normal cargo bench --features kcp -
 ## 相关文档
 
 - [KCP + TLS 1.3](kcp-tls.md)
-- [Spate UDP 传输](spate.md)
+- [Spate UDP + TLS 1.3](spate-tls.md)
 - [特性与配置](configuration.md)
 - [监控指南](../METRICS.md)
 - [TCP / KCP / Spate（明文与 TLS 1.3）性能对照](transport-performance.md)
