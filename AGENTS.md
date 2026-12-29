@@ -368,7 +368,7 @@ docs/
 
 | feature | 依赖 | 内容 | 默认 |
 |---------|------|------|------|
-| `spate-tls` | `tls` + `spate-udp`（`=0.5.2026122910`） | 基于标准 QUIC v1 + 原生 TLS 1.3 的 Spate UDP 传输（单流 `/2` 与 `2..=16` 多流 `/3`），需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；与 KCP 运行时互斥，未配 TLS 时显式返回 `LynnError::Config`，详见 §10.35 / §10.51 / §10.57 / §10.58 | ❌ |
+| `spate-tls` | `tls` + `spate-udp`（`=0.5.2026122910`） | 基于标准 QUIC v1 + 原生 TLS 1.3 的 Spate UDP 传输（单流 `/2` 与 `2..=16` 多流 `/3`），需双端同时 `with_spate(SpateConfig)` 与 `with_tls(...)` 手动开启；与 KCP 运行时互斥，未配 TLS 时显式返回 `LynnError::Config`，详见 §10.35 / §10.51 / §10.57 / §10.59 | ❌ |
 | `tls` | `tokio-rustls` / `rustls` / `rustls-pemfile`（ring provider，仅 TLS 1.3） | 服务端与客户端 TLS 传输加密，需配置证书并手动开启（`with_tls` / `with_tls_cert_paths`） | ❌ |
 | `seaorm` | `sea-orm`（`runtime-tokio-rustls`） | 数据库句柄内置支持：`LynnServer::with_db(...)` + `lynn_seaorm::DbConn`（即 `AppState<DatabaseConnection>`） | ❌ |
 
@@ -753,11 +753,42 @@ docs/
 - **跨进程与黑盒回归测试**：移除 `tests/spate_process.rs` 的共享 DER 环境变量绕过，补齐跨进程纯 `spate`（默认零配置 + 显式固定证书正反向）、`spate-tls` 单向（IP SAN / 自定义 SNI / 错误 SNI / 非法 CA）、`spate-tls` mTLS（合法 / 缺证 / 非法 CA 客户端证书）与 `spate-tls` 多流 `stream_routes`（`/3`）并发测试；在 `tests/cross_transport_diagnostics_blackbox.rs` 增加独立证书上下文与双独立 CA 隔离测试；保持 DDD/洋葱架构 `0/0` 静态守门全绿。
 - **版本与发版闭环**：`Cargo.toml` / `Cargo.lock` 升至 `2.17.1`；归档 `docs/update_logs/v2.17.1.md`，更新 `docs/version.md`、双语 README、`docs/spate.md`、`docs/spate-tls.md`、`docs/configuration.md`、`docs/quickstart.md`、`docs/kcp.md`、`docs/tls.md` 与本节；推送附注 tag `v2.17.1` 后分别核实 GitHub CI、`release.yml` 与 `cargo-publish.yml`。
 
-### 10.58 取消明文 `spate` feature，统一收敛至 `spate-tls`（GITHUB-104）
+### 10.58 `v2.17.0` 跨进程 Spate / Spate-TLS `BadSignature` 事故复盘与工程治理红线（永久生效）
+
+本节基于 `v2.17.0` 跨进程握手严重事故的完整复盘，固化为本项目不可逾越的测试与依赖升级治理红线，后续所有 PR、依赖升级与评审均须严格对照审计。
+
+#### 10.58.1 事故复盘：`v2.17.0` 跨进程 Spate / Spate-TLS `BadSignature` 故障
+
+- **事故经过与影响**：
+  - 在 `GITHUB-98`（PR #151，提交 `257d0e5`）将可选依赖 `spate-udp` 升级至 `=0.5.2026122910`（底层由自定义明文 UDP 切换为标准 QUIC v1 + TLS 1.3）并随 `v2.17.0`（PR #152，提交 `21e664d`）发布期间，生产代码未将 `TlsServerConfig` / `TlsClientConfig` 透传至 `spate_udp::EndpointConfig`（同时在 `spate-tls` 外层保留了冗余的 `tokio-rustls` 双重 TLS 包装），也未解决纯 `spate`（`\0lynn-spate/1`）跨进程默认客户端证书校验行为。
+  - 上游 `spate-udp 0.5` 默认使用每进程运行时随机生成的自签 `DEFAULT_TLS` 证书与信任锚：在同进程单元/集成测试中，服务端与客户端因共享同一个 `DEFAULT_TLS` 实例而呈现“假绿”；但在真实跨进程部署下，服务端与客户端各自持有不同的随机自签证书，导致 `v2.17.0` 的纯 `spate` 与 `spate-tls` 跨进程握手必败（`IO error: invalid peer certificate: BadSignature`）。
+  - 仓库内唯一真实跨进程测试 `tests/spate_process.rs` 在 PR #151 适配过程中被改写为通过临时环境变量 `LYNN_BENCH_SPATE_CERT_DER` 共享 DER 证书绕过该失败，直接掩盖了生产代码在真实跨进程场景下不可用的严重缺陷。
+- **三层根因链**：
+  1. **升级分级失察**：将底层协议与加密模型发生根本变化（明文 UDP → 标准 QUIC v1 + TLS 1.3）的破坏性依赖升级当作普通版本适配推进，未触发跨角色架构评审；
+  2. **生产适配缺口**：未将 `TlsServerConfig` / `TlsClientConfig` 透传至原生 QUIC TLS 1.3 层，也未明确并实现纯 `spate` 的跨进程默认连通性语义；
+  3. **测试防线失守**：单进程测试因共享进程级 `DEFAULT_TLS` 掩盖了真实证书隔离问题，唯一跨进程测试又通过环境变量注入临时绕过路径制造了“假绿”。
+- **根治闭环**：于 `v2.17.1`（PR #153 / `GITHUB-102`，提交 `015f1cf`，详见 §10.57）通过新增 `src/infrastructure/spate/tls.rs` 实现 `spate-tls` 原生 QUIC TLS 1.3 透传与单层化、为纯 `spate` 补齐默认跨进程零配置互通语义，并移除 `tests/spate_process.rs` 中的 `LYNN_BENCH_SPATE_CERT_DER` 绕过、补全真实跨进程与独立证书上下文回归测试后彻底解决。
+
+#### 10.58.2 测试零妥协铁律（永久生效）
+
+- **严禁测试侧妥协与假绿**：严禁为了使测试通过而使用 `#[ignore]` 忽略测试、跳过或删除既有回归用例、弱化断言，或在测试代码中通过临时环境变量、专用绕过路径、测试后门或同进程共享默认全局上下文（如共享 `DEFAULT_TLS`）来掩盖生产代码缺陷。
+- **根因正面解决**：任何既有或新增测试失败，必须定位并从生产代码与架构根因正面修复；若确需调整测试预期，必须以经正式评审确认的生产规格变更为前提，并在 PR 中明确给出变更前后的行为与安全边界对照。
+- **真实隔离回归门禁**：凡涉及跨进程通信、TLS / mTLS、证书与信任锚校验、线协议或安全边界的变更，**必须**提供真实独立进程回归测试（不共享进程内静态默认上下文）或独立证书/CA 上下文回归测试，且必须同时覆盖合法路径与负例拒绝路径（如错误 SNI、非法 CA、缺失客户端证书、证书不匹配等）。
+
+#### 10.58.3 依赖升级分级与强制 `Sol-会议` 决策红线（永久生效）
+
+- **升级分级界定**：
+  - **纯版本号 / 锁文件升级**：仅更新 `Cargo.toml` / `Cargo.lock`（及必要文档版本引用）即可直接编译并通过全部既有测试，不涉及任何线协议、加密语义、公共 API、配置结构或安全边界变化，可按常规流程实施与验证；
+  - **非纯版本号升级 / 破坏性适配**：凡出现以下任一情形，均视为重大变更：
+    1. 上游线协议、传输模型或加密/证书校验语义发生变化；
+    2. 公共 API、配置结构体、错误语义或 Cargo feature 依赖边界发生破坏性变更；
+    3. 升级后出现既有测试（尤其是跨进程 / TLS / 协议回归测试）失败，或需要修改既有测试逻辑才能通过；
+    4. 涉及跨进程通信语义、默认安全边界或新增/移除加密层等架构级取舍。
+- **强制 `Sol-会议` 决策门禁**：遇到上述任一非纯版本号升级或适配阻碍时，**严禁执行者私自绕过、硬改测试迁就或自行拍板架构取舍**；必须立即暂停扩大改动，如实汇报复现事实与影响范围，**强制开启 `Sol-会议`**，邀请全员智囊团与指挥官共同研讨并拍板明确方案与验收标准后，方可实施编码、测试与交付。
+
+### 10.59 取消明文 `spate` feature，统一收敛至 `spate-tls`（GITHUB-104）
 
 - **特性收敛**：随 `spate-udp 0.5` 全面采用标准 QUIC v1 + 强制 TLS 1.3，移除独立明文 `spate` feature，统一由 `spate-tls = ["tls", "dep:spate-udp"]` 提供 Spate UDP 传输能力（保留 `lynn_spate::{SpateConfig, SpateOptions}` 重导出与 `with_spate(...)` API）。
 - **零死代码清理**：移除源码全部 `#[cfg(feature = "spate")]`、`Mode::Plain`（`\0lynn-spate/1`）、无校验客户端配置 `PlainSpateNoCertVerifier` / `build_plain_client_tls` / `plain_client_tls_with_alpn`、以及 `SpateStream` 的死 `Inner::Mux` 明文多流路径；`SpateStream::into_split_single` 变为无条件拆分的不可失败直通路径。
 - **配置强制校验**：`LynnServerConfig::validate`、`LynnClientConfig::validate` 与 `TransportListener::bind` 在 `with_spate` 未同时配置 `with_tls` 时显式返回 `LynnError::Config("Spate transport requires TLS configuration (call `with_tls(...)`)")`，保留 `with_spate` 与 `with_kcp` 的运行时互斥拒绝。
 - **测试、示例、基准与 CI 同步**：删除纯明文示例与测试（`examples/spate_echo.rs`、`tests/readme_spate_config.rs`、`tests/spate_transport.rs`、`tests/spate_draining.rs`、`src/application/server/server_shutdown_spate_tests.rs`），将 `tests/spate_process.rs`、`tests/server_readiness.rs`、`tests/background_broadcast.rs`、`tests/session_handles.rs`、`tests/middleware_transport.rs`、`tests/configurable_transport_config.rs`、`tests/usability_and_resilience_blackbox.rs`、`tests/cross_transport_diagnostics_blackbox.rs`、`src/bin/bench_echo_server.rs`、`examples/middleware_bench_server.rs`、`benches/benchmark.rs` 与 `benches/transport_compare.py` 全部收敛至 `spate-tls`；更新 `.github/workflows/rust-ci.yml` feature 矩阵并同步双语 README、`docs/configuration.md`、`docs/spate.md`、`docs/spate-tls.md`、`docs/quickstart.md`、`docs/kcp.md`、`docs/architecture.md` 与 `docs/update_logs/unreleased.md`。
-
-
