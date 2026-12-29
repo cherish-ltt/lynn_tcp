@@ -1,11 +1,8 @@
 use super::*;
 use crate::{
     application::server::{
-        backpressure::test_backpressure,
-        lynn_user::{LynnUser, new_last_active},
-        server_common::check_handler_result,
-        server_tasks::ServerTasks,
-        session_port::new_session_handle,
+        backpressure::test_backpressure, lynn_user::LynnUser, server_common::check_handler_result,
+        server_tasks::ServerTasks, session_port::new_session_handle,
     },
     domain::{
         handler::{
@@ -31,13 +28,12 @@ async fn blocked_response_keeps_permit(cancel_owner: bool) {
     let clients = Arc::new(DashMap::new());
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let (transport, mut peer) = tokio::io::duplex(1);
-    let (user, writer, _) = LynnUser::new(
+    let (user, writer) = LynnUser::new(
         Box::new(transport).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        test_backpressure(),
+        &test_backpressure(),
     );
     let mut queued_bytes = 0usize;
     timeout(Duration::from_secs(3), async {
@@ -153,22 +149,14 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
     let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let clients = Arc::new(DashMap::new());
     let (old_completion, old_observer) = SessionObserver::new();
-    let (old_user, old_writer, old_removed) = LynnUser::new(
+    let (old_user, old_writer) = LynnUser::new(
         Box::new(tokio::io::sink()).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        test_backpressure(),
+        &test_backpressure(),
     );
-    let old_handle = new_session_handle(
-        &old_user,
-        old_observer,
-        old_removed,
-        tasks.clone(),
-        (9177, 7719),
-        test_backpressure(),
-    );
+    let old_handle = new_session_handle(&old_user, old_observer, tasks.clone(), (9177, 7719));
     clients.insert(addr, old_user);
     let (seen, mut observed) = mpsc::unbounded_channel();
     let router = LynnRouter::new();
@@ -205,22 +193,14 @@ async fn delayed_request_keeps_original_session_after_same_address_replacement()
 
     let (_new_completion, new_observer) = SessionObserver::new();
     let (transport, mut peer) = tokio::io::duplex(64);
-    let (new_user, new_writer, new_removed) = LynnUser::new(
+    let (new_user, new_writer) = LynnUser::new(
         Box::new(transport).into(),
-        new_last_active(),
         0,
         64,
         tasks.clone(),
-        test_backpressure(),
+        &test_backpressure(),
     );
-    let new_handle = new_session_handle(
-        &new_user,
-        new_observer,
-        new_removed,
-        tasks,
-        (9177, 7719),
-        test_backpressure(),
-    );
+    let new_handle = new_session_handle(&new_user, new_observer, tasks, (9177, 7719));
     clients.insert(addr, new_user);
     drop(old_completion);
     old_writer.await.unwrap().unwrap();

@@ -15,9 +15,10 @@ use tracing_subscriber::fmt;
 
 use crate::application::server::backpressure::Backpressure;
 use crate::application::server::broadcast::BroadcastHandle;
-use crate::application::server::lynn_user::{ClientsStruct, new_last_active};
+use crate::application::server::lynn_user::ClientsStruct;
 use crate::application::server::server_common::{
-    add_client, observe_processing_duration_route, read_connection, spawn_check_heart,
+    ServerConnectionContext, add_client, observe_processing_duration_route, read_connection,
+    spawn_check_heart,
 };
 use crate::application::server::server_config::{LynnServerConfig, resolve_socket_addr};
 use crate::application::server::server_ready::{ServerReady, ServerStartupError, StartupResult};
@@ -455,6 +456,8 @@ impl<'a> LynnServer<'a> {
         let write_timeout_secs = tcp_config.write_timeout_secs;
         let max_receive_bytes_size = self.lynn_config.max_receive_bytes_size;
         let system_channel_size = self.lynn_config.server_system_channel_size;
+        let shared_ctx: std::sync::OnceLock<Arc<ServerConnectionContext>> =
+            std::sync::OnceLock::new();
         self.reactor
             .start(
                 stream_acceptor,
@@ -482,43 +485,44 @@ impl<'a> LynnServer<'a> {
                       addr: SocketAddr,
                       permit: ConnectionPermits,
                       task_slots: Arc<Semaphore>| {
-                    let clients = clients.clone();
-                    let router = router.clone();
-                    let states = states.clone();
-                    let setup_tasks = setup_tasks.clone();
-                    let setup_backpressure = backpressure.clone();
+                    let ctx = Arc::clone(shared_ctx.get_or_init(|| {
+                        Arc::new(ServerConnectionContext {
+                            clients: clients.clone(),
+                            lynn_router: router.clone(),
+                            states: states.clone(),
+                            task_slots,
+                            tasks: setup_tasks.clone(),
+                            backpressure: backpressure.clone(),
+                            process_limit,
+                            read_timeout_secs,
+                            max_receive_bytes_size,
+                            message_header_mark: marks.0,
+                            message_tail_mark: marks.1,
+                        })
+                    }));
                     async move {
-                        let last_active = new_last_active();
                         let Some((read_half, self_target, session)) = add_client(
-                            clients,
+                            ctx.clients.clone(),
                             stream,
                             addr,
-                            last_active,
                             permit,
                             write_timeout_secs,
                             system_channel_size,
-                            setup_tasks.clone(),
-                            marks,
-                            setup_backpressure.clone(),
+                            ctx.tasks.clone(),
+                            (ctx.message_header_mark, ctx.message_tail_mark),
+                            &ctx.backpressure,
                         )
                         .await
                         else {
                             return;
                         };
-                        setup_tasks.spawn(read_connection(
+                        let tasks = ctx.tasks.clone();
+                        tasks.spawn(read_connection(
                             read_half,
                             self_target,
-                            Arc::new(Semaphore::new(process_limit)),
-                            marks.0,
-                            marks.1,
-                            router,
-                            task_slots,
-                            states,
+                            Arc::new(Semaphore::new(ctx.process_limit)),
+                            ctx,
                             session,
-                            process_limit,
-                            read_timeout_secs,
-                            max_receive_bytes_size,
-                            setup_backpressure,
                         ));
                     }
                 },

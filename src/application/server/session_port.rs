@@ -1,16 +1,15 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc::WeakSender, watch};
+use tokio::sync::mpsc::WeakSender;
 
 use crate::{
     Result,
     application::server::{
         backpressure::{
-            Backpressure, ConnectionQuota, EnqueueOutcome, ResponseTarget, TimeoutAction,
-            TryEnqueueError,
+            ConnectionQuota, EnqueueOutcome, ResponseTarget, TimeoutAction, TryEnqueueError,
         },
-        lynn_user::{LastActive, LynnUser, LynnUserSignal},
+        lynn_user::{LynnUser, LynnUserSignal},
         server_tasks::ServerTasks,
     },
     domain::model::{
@@ -23,21 +22,15 @@ use crate::{
 struct ServerSessionPort {
     observer: SessionObserver,
     sender: WeakSender<LynnUserSignal>,
-    removed: watch::Receiver<bool>,
     tasks: ServerTasks,
     marks: (u16, u16),
-    backpressure: Backpressure,
     conn: Arc<ConnectionQuota>,
-    close: watch::Sender<bool>,
-    last_active: LastActive,
 }
 
 impl ServerSessionPort {
     fn prepare_send(&self, method_id: u16, payload: Bytes) -> Result<(HandlerResult, bool)> {
         let result = HandlerResult::new_with_send(method_id, payload, vec![])?;
-        let closed = self.observer.is_closed()
-            || *self.removed.borrow()
-            || self.removed.has_changed().is_err();
+        let closed = self.observer.is_closed() || self.conn.is_closed();
         Ok((result, closed))
     }
 
@@ -51,9 +44,6 @@ impl ServerSessionPort {
         let target = ResponseTarget {
             sender,
             conn: self.conn.clone(),
-            quota: self.backpressure.quota.clone(),
-            close: self.close.clone(),
-            last_active: self.last_active.clone(),
             tasks: self.tasks.clone(),
         };
         Some((result, encoded_len, target))
@@ -140,21 +130,15 @@ impl SessionPort for ServerSessionPort {
 pub(crate) fn new_session_handle(
     user: &LynnUser,
     observer: SessionObserver,
-    removed: watch::Receiver<bool>,
     tasks: ServerTasks,
     marks: (u16, u16),
-    backpressure: Backpressure,
 ) -> SessionHandle {
     let port: Arc<dyn SessionPort> = Arc::new(ServerSessionPort {
         observer,
         sender: user.response_sender().downgrade(),
-        removed,
         tasks,
         marks,
         conn: user.connection_quota(),
-        close: user.close_sender(),
-        last_active: user.last_active(),
-        backpressure,
     });
     SessionHandle::from_port(port)
 }

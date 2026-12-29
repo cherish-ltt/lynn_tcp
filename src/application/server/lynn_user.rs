@@ -15,10 +15,7 @@ use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::{
-        mpsc::{Receiver, Sender, channel, error::TryRecvError},
-        watch,
-    },
+    sync::mpsc::{Receiver, Sender, channel, error::TryRecvError},
     task::JoinHandle,
 };
 use tracing::error;
@@ -34,6 +31,7 @@ use crate::infrastructure::metrics::metrics::METRICS;
 use crate::infrastructure::tcp::io_timeout::with_io_timeout;
 use crate::infrastructure::tcp::stream::TransportWriteHalf;
 
+#[cfg(test)]
 pub(crate) type LastActive = Arc<AtomicU64>;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -44,6 +42,7 @@ pub(crate) fn now_millis() -> u64 {
     (origin.elapsed().as_millis() as u64).saturating_add(1)
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn new_last_active() -> LastActive {
     Arc::new(AtomicU64::new(now_millis()))
@@ -365,7 +364,6 @@ async fn run_writer_loop(
     mut rx: Receiver<LynnUserSignal>,
     write_timeout_secs: u64,
     writer_tasks: ServerTasks,
-    writer_quota: Arc<crate::application::server::backpressure::ResponseQuota>,
     writer_conn_quota: Arc<ConnectionQuota>,
 ) -> io::Result<()> {
     let mut scratch: Option<Box<WriterScratch>> = None;
@@ -377,7 +375,7 @@ async fn run_writer_loop(
             continue;
         };
         let mut release = BatchQuotaGuard {
-            quota: &writer_quota,
+            quota: writer_conn_quota.quota(),
             conn: &writer_conn_quota,
             bytes: 0,
             frames: 0,
@@ -468,54 +466,48 @@ async fn run_writer_loop(
 
 /// Connected client session writer and response channel handle.
 pub(crate) struct LynnUser {
-    last_communicate_time: LastActive,
     sender: Sender<LynnUserSignal>,
-    close: watch::Sender<bool>,
     tasks: ServerTasks,
-    backpressure: Backpressure,
     connection_quota: Arc<ConnectionQuota>,
 }
 
 impl LynnUser {
     pub(crate) fn new(
         write_half: TransportWriteHalf,
-        last_communicate_time: LastActive,
         write_timeout_secs: u64,
         channel_size: usize,
         tasks: ServerTasks,
-        backpressure: Backpressure,
-    ) -> (Self, JoinHandle<io::Result<()>>, watch::Receiver<bool>) {
-        let connection_quota = backpressure.quota.connection_state();
-        let writer_quota = backpressure.quota.clone();
+        backpressure: &Backpressure,
+    ) -> (Self, JoinHandle<io::Result<()>>) {
+        let connection_quota = backpressure.quota.connection_state(now_millis());
         let writer_conn_quota = connection_quota.clone();
         let (tx, rx) = channel(channel_size);
-        let (close, closed) = watch::channel(false);
         let writer_tasks = tasks.clone();
         let main_join_handle = tasks.track(run_writer_loop(
             write_half,
             rx,
             write_timeout_secs,
             writer_tasks,
-            writer_quota,
             writer_conn_quota,
         ));
         (
             Self {
-                last_communicate_time,
                 sender: tx,
-                close,
                 tasks,
-                backpressure,
                 connection_quota,
             },
             main_join_handle,
-            closed,
         )
     }
 
     #[inline(always)]
-    pub(crate) fn get_last_communicate_time(&self) -> LastActive {
-        self.last_communicate_time.clone()
+    pub(crate) fn connection_quota(&self) -> Arc<ConnectionQuota> {
+        self.connection_quota.clone()
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_active_ms(&self) -> u64 {
+        self.connection_quota.last_active().load(Ordering::Relaxed)
     }
 
     pub(crate) fn response_sender(&self) -> Sender<LynnUserSignal> {
@@ -526,27 +518,8 @@ impl LynnUser {
         ResponseTarget {
             sender: self.sender.clone(),
             conn: self.connection_quota.clone(),
-            quota: self.backpressure.quota.clone(),
-            close: self.close.clone(),
-            last_active: self.last_communicate_time.clone(),
             tasks: self.tasks.clone(),
         }
-    }
-
-    pub(crate) fn backpressure(&self) -> &Backpressure {
-        &self.backpressure
-    }
-
-    pub(crate) fn connection_quota(&self) -> Arc<ConnectionQuota> {
-        self.connection_quota.clone()
-    }
-
-    pub(crate) fn close_sender(&self) -> watch::Sender<bool> {
-        self.close.clone()
-    }
-
-    pub(crate) fn last_active(&self) -> LastActive {
-        self.last_communicate_time.clone()
     }
 
     #[inline(always)]
@@ -599,7 +572,7 @@ pub(crate) struct ClientsStruct(pub(crate) ClientsStructType);
 impl Drop for LynnUser {
     /// Notifies the connection task that the user has been removed.
     fn drop(&mut self) {
-        let _ = self.close.send(true);
+        self.connection_quota.mark_closed();
     }
 }
 
@@ -676,13 +649,12 @@ mod tests {
             operation,
             written: written.clone(),
         };
-        let (user, writer, _) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             TransportWriteHalf::boxed(transport),
-            new_last_active(),
             1,
             64,
             tasks,
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         user.send_response(&Bytes::from(vec![1; response_len]))
             .await;
@@ -727,13 +699,12 @@ mod tests {
     async fn zero_write_timeout_preserves_backpressured_response() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(1);
-        let (user, writer, _) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             TransportWriteHalf::boxed(transport),
-            new_last_active(),
             0,
             64,
             tasks,
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         user.send_response(&Bytes::from_static(b"response")).await;
         user.shutdown().await;
@@ -752,13 +723,12 @@ mod tests {
     async fn shutdown_seals_and_drains_messages_already_queued_after_the_marker() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, mut peer) = tokio::io::duplex(64);
-        let (user, writer, _) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             TransportWriteHalf::boxed(transport),
-            new_last_active(),
             0,
             64,
             tasks,
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         user.shutdown().await;
         user.send_response(&Bytes::from_static(b"accepted-before-seal"))
@@ -777,13 +747,12 @@ mod tests {
     async fn response_channel_uses_configured_capacity() {
         let (_owner, tasks) = ServerTasks::new();
         let (transport, _peer) = tokio::io::duplex(64);
-        let (user, writer, _) = LynnUser::new(
+        let (user, writer) = LynnUser::new(
             TransportWriteHalf::boxed(transport),
-            new_last_active(),
             0,
             3,
             tasks,
-            crate::application::server::backpressure::test_backpressure(),
+            &crate::application::server::backpressure::test_backpressure(),
         );
         assert_eq!(user.response_sender().max_capacity(), 3);
         drop(user);
@@ -832,7 +801,7 @@ mod tests {
     async fn write_coalesced_merges_first_and_queued_frames_into_single_write() {
         let (_owner, tasks) = ServerTasks::new();
         let bp = crate::application::server::backpressure::test_backpressure();
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (tx, mut rx) = channel(16);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
@@ -921,14 +890,11 @@ mod tests {
             64,
             64,
         );
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (tx, mut rx) = channel(8);
         let target = ResponseTarget {
             sender: tx.clone(),
             conn: conn.clone(),
-            quota: bp.quota.clone(),
-            close: watch::channel(false).0,
-            last_active: new_last_active(),
             tasks: tasks.clone(),
         };
         target.try_enqueue(Bytes::from(vec![b'a'; 20])).unwrap();
@@ -969,7 +935,7 @@ mod tests {
     async fn write_coalesced_shrinks_large_batch_when_queue_empties_and_bounds_growth() {
         let (_owner, tasks) = ServerTasks::new();
         let bp = crate::application::server::backpressure::test_backpressure();
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (tx, mut rx) = channel(128);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
@@ -1094,7 +1060,7 @@ mod tests {
     async fn write_coalesced_uses_vectored_write_without_copy_and_handles_partial_writes() {
         let (_owner, tasks) = ServerTasks::new();
         let bp = crate::application::server::backpressure::test_backpressure();
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (tx, mut rx) = channel(16);
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
@@ -1152,7 +1118,7 @@ mod tests {
     async fn write_timeout_preserves_batch_coalescing() {
         let (_owner, tasks) = ServerTasks::new();
         let bp = crate::application::server::backpressure::test_backpressure();
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (tx, mut rx) = channel(16);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
@@ -1196,20 +1162,20 @@ mod tests {
     fn writer_future_size_stays_compact() {
         let (_owner, tasks) = ServerTasks::new();
         let bp = crate::application::server::backpressure::test_backpressure();
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (_tx, rx) = channel::<LynnUserSignal>(64);
         let fut = run_writer_loop(
             TransportWriteHalf::boxed(tokio::io::sink()),
             rx,
             5,
             tasks,
-            bp.quota,
             conn,
         );
         let size = std::mem::size_of_val(&fut);
+        eprintln!("[GUARD] run_writer_loop_fut={size} B");
         assert!(
-            size <= 512,
-            "resident writer future must stay <= 512 B, got {size} B"
+            size <= 384,
+            "resident writer future must stay <= 384 B, got {size} B"
         );
         drop(fut);
     }
@@ -1218,7 +1184,7 @@ mod tests {
     async fn vectored_batch_write_times_out_when_transport_blocks() {
         let (_owner, tasks) = ServerTasks::new();
         let bp = crate::application::server::backpressure::test_backpressure();
-        let conn = bp.quota.connection_state();
+        let conn = bp.quota.connection_state(now_millis());
         let (tx, mut rx) = channel(16);
 
         struct PendingVectoredWriter;
