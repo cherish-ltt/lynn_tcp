@@ -66,28 +66,29 @@ impl KcpConfig {
         let mtu = self.protocol.mtu;
         let min_mtu = (KCP_HEADER_OVERHEAD + 1) as u32;
         if !(min_mtu..=65507).contains(&mtu) {
-            return Err(crate::LynnError::config(
-                "KCP mtu must be in 25..=65507 (24-byte KCP header plus UDP payload limit)",
-            ));
+            return Err(crate::LynnError::config(format!(
+                "KCP mtu must be in 25..=65507 (got {mtu}; 24-byte KCP header plus UDP payload limit)"
+            )));
         }
         if self.protocol.interval == 0 {
             return Err(crate::LynnError::config(
-                "KCP interval must be greater than zero milliseconds",
+                "KCP interval must be greater than zero milliseconds (got 0; expected >= 1)",
             ));
         }
         if self.protocol.fastresend < 0 {
-            return Err(crate::LynnError::config(
-                "KCP fastresend must be zero or greater (0 disables fast retransmit)",
-            ));
+            return Err(crate::LynnError::config(format!(
+                "KCP fastresend must be zero or greater (got {}; 0 disables fast retransmit)",
+                self.protocol.fastresend
+            )));
         }
         if self.protocol.snd_wnd == 0 {
             return Err(crate::LynnError::config(
-                "KCP snd_wnd must be greater than zero",
+                "KCP snd_wnd must be greater than zero (got 0; expected >= 1)",
             ));
         }
         if self.protocol.rcv_wnd == 0 {
             return Err(crate::LynnError::config(
-                "KCP rcv_wnd must be greater than zero",
+                "KCP rcv_wnd must be greater than zero (got 0; expected >= 1)",
             ));
         }
         let mss = (mtu as usize) - KCP_HEADER_OVERHEAD;
@@ -100,8 +101,8 @@ impl KcpConfig {
         }
         if usize::from(self.protocol.rcv_wnd) < fragments as usize {
             return Err(crate::LynnError::config(format!(
-                "KCP rcv_wnd must be at least {fragments} to receive one {}-byte chunk at mtu {mtu}",
-                self.chunk_size
+                "KCP rcv_wnd must be at least {fragments} (got {}) to receive one {}-byte chunk at mtu {mtu}",
+                self.protocol.rcv_wnd, self.chunk_size
             )));
         }
         Ok(())
