@@ -157,7 +157,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `middleware_example` | `cargo run --example middleware_example` | 请求鉴权、上下文注入、超时与错误映射 |
 | `session_push` | `cargo run --example session_push` | 注册后返回、向原会话推送并等待最终关闭 |
 | `kcp_echo` | `cargo run --example kcp_echo --features kcp` | 明文 KCP 回显（UDP，可信网络） |
-| `spate_echo` | `cargo run --example spate_echo --features spate` | 明文 Spate UDP 回显（仅限可信网络） |
 | `spate_tls_echo` | `cargo run --example spate_tls_echo --features spate-tls` | **TLS 1.3 over Spate UDP** 回显 |
 | `tls_example` | `cargo run --example tls_example --features tls` | **TLS 1.3 加密**服务器 ↔ 客户端 |
 | `metrics_example` | `cargo run --example metrics_example --features metrics` | Prometheus 指标集成演示 |
@@ -176,7 +175,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | TLS 1.3 传输加密 | [docs/tls.md](docs/tls.md) |
 | KCP 传输 | [docs/kcp.md](docs/kcp.md) |
 | KCP + TLS 1.3 | [docs/kcp-tls.md](docs/kcp-tls.md) |
-| Spate UDP 传输 | [docs/spate.md](docs/spate.md) |
 | Spate UDP + TLS 1.3 | [docs/spate-tls.md](docs/spate-tls.md) |
 | 全局状态（依赖注入） | [docs/state.md](docs/state.md) |
 | 请求中间件 | [docs/middleware.md](docs/middleware.md) |

@@ -8,15 +8,11 @@ use spate_udp::EndpointConfig;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 
 /// Maximum distinct Spate streams allowed on a single TLS-over-Spate connection.
-#[cfg(feature = "spate-tls")]
 pub(crate) const MAX_TLS_MUX_STREAMS: usize = 16;
 
-/// Optional Spate UDP session settings.
+/// Optional Spate UDP session settings (native QUIC v1 + TLS 1.3 via `spate-tls`).
 ///
-/// Plain Spate runs over `spate-udp`'s QUIC v1 transport without peer identity
-/// verification unless `endpoint.server_tls` / `endpoint.client_tls` are
-/// explicitly supplied; deploy plain Spate only on trusted networks. With the
-/// `spate-tls` feature and `with_tls(...)` configured on both peers, strict
+/// Both server and client endpoints must also configure `with_tls(...)`; strict
 /// TLS 1.3 authentication (CA, SNI/IP SAN, optional mTLS) is enforced directly
 /// by QUIC's native TLS 1.3 layer.
 #[derive(Clone, Debug)]
@@ -83,7 +79,6 @@ impl SpateConfig {
     /// Selects single-stream TLS (`/2`) when only one distinct stream id is
     /// configured, and multi-stream TLS (`/3`) when more than one stream id is
     /// configured.
-    #[cfg(feature = "spate-tls")]
     pub(crate) fn tls_mode(&self) -> super::Mode {
         if self.distinct_stream_count() > 1 {
             super::Mode::TlsMux
@@ -98,29 +93,8 @@ impl SpateConfig {
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) fn effective_endpoint_config(&self, mode: super::Mode) -> EndpointConfig {
         let mut endpoint = self.endpoint.clone();
-        #[cfg(feature = "spate-tls")]
         if matches!(mode, super::Mode::Tls) {
             endpoint.max_concurrent_streams = 1;
-        }
-        #[cfg(not(feature = "spate-tls"))]
-        let _ = mode;
-        endpoint
-    }
-
-    /// Returns the client-side endpoint config passed to `spate-udp`.
-    ///
-    /// In plain Spate mode (`Mode::Plain`), when no explicit `endpoint.client_tls`
-    /// is provided, attaches an unauthenticated QUIC TLS 1.3 client config so
-    /// independent processes connect out of the box without sharing a process-local
-    /// self-signed certificate. Explicit `endpoint.client_tls` and `spate-tls`
-    /// modes always preserve strict certificate verification.
-    #[cfg(feature = "client")]
-    pub(crate) fn effective_client_endpoint_config(&self, mode: super::Mode) -> EndpointConfig {
-        let mut endpoint = self.effective_endpoint_config(mode);
-        if matches!(mode, super::Mode::Plain) && endpoint.client_tls.is_none() {
-            endpoint.client_tls = Some(super::tls::plain_client_tls_with_alpn(
-                &endpoint.alpn_protocols,
-            ));
         }
         endpoint
     }
@@ -167,7 +141,6 @@ impl SpateConfig {
     /// Validates TLS-over-Spate stream limits. Single-stream TLS uses `/2`;
     /// multi-stream TLS uses `/3` and caps distinct streams to avoid per-stream
     /// full TLS 1.3 handshake amplification.
-    #[cfg(feature = "spate-tls")]
     pub(crate) fn validate_tls(&self) -> crate::Result<()> {
         let distinct = self.distinct_stream_ids();
         if let Some(&invalid) = distinct.iter().find(|&&stream_id| (stream_id & 0x03) != 0) {

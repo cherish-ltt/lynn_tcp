@@ -315,7 +315,7 @@ impl SpateTlsMuxStream {
             "[::]:0"
         };
         let endpoint =
-            Endpoint::bind_with_config(bind, config.effective_client_endpoint_config(Mode::TlsMux))
+            Endpoint::bind_with_config(bind, config.effective_endpoint_config(Mode::TlsMux))
                 .await?;
         let cid = {
             let mut hasher = RandomState::new().build_hasher();

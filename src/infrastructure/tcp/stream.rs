@@ -26,7 +26,7 @@ use tracing::warn;
 #[cfg(feature = "server")]
 pub(crate) enum TransportWriteHalf {
     Plain(PlainWriteHalf),
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     SpateSingle(Box<SpateSingleMeasuredWriteHalf>),
     Shared(SharedWriteHalf),
     #[cfg(test)]
@@ -38,7 +38,7 @@ pub(crate) enum TransportWriteHalf {
 #[cfg(feature = "server")]
 pub(crate) enum TransportReadHalf {
     Plain(PlainReadHalf),
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     SpateSingle(Box<SpateSingleMeasuredReadHalf>),
     Shared(SharedReadHalf),
     #[cfg(test)]
@@ -93,7 +93,7 @@ impl AsyncRead for TransportReadHalf {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(h) => Pin::new(h).poll_read(cx, buf),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::SpateSingle(h) => Pin::new(h.as_mut()).poll_read(cx, buf),
             Self::Shared(h) => Pin::new(h).poll_read(cx, buf),
             #[cfg(test)]
@@ -112,7 +112,7 @@ impl AsyncWrite for TransportWriteHalf {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(h) => Pin::new(h).poll_write(cx, buf),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::SpateSingle(h) => Pin::new(h.as_mut()).poll_write(cx, buf),
             Self::Shared(h) => Pin::new(h).poll_write(cx, buf),
             #[cfg(test)]
@@ -128,7 +128,7 @@ impl AsyncWrite for TransportWriteHalf {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(h) => Pin::new(h).poll_write_vectored(cx, bufs),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::SpateSingle(h) => Pin::new(h.as_mut()).poll_write_vectored(cx, bufs),
             Self::Shared(h) => Pin::new(h).poll_write_vectored(cx, bufs),
             #[cfg(test)]
@@ -140,7 +140,7 @@ impl AsyncWrite for TransportWriteHalf {
     fn is_write_vectored(&self) -> bool {
         match self {
             Self::Plain(h) => h.is_write_vectored(),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::SpateSingle(_) => false,
             Self::Shared(_) => false,
             #[cfg(test)]
@@ -152,7 +152,7 @@ impl AsyncWrite for TransportWriteHalf {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(h) => Pin::new(h).poll_flush(cx),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::SpateSingle(h) => Pin::new(h.as_mut()).poll_flush(cx),
             Self::Shared(h) => Pin::new(h).poll_flush(cx),
             #[cfg(test)]
@@ -164,7 +164,7 @@ impl AsyncWrite for TransportWriteHalf {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(h) => Pin::new(h).poll_shutdown(cx),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::SpateSingle(h) => Pin::new(h.as_mut()).poll_shutdown(cx),
             Self::Shared(h) => Pin::new(h).poll_shutdown(cx),
             #[cfg(test)]
@@ -240,7 +240,7 @@ pub(crate) enum LynnStream {
     KcpTls(
         Box<tokio_rustls::TlsStream<TransportFlush<crate::infrastructure::kcp::stream::KcpStream>>>,
     ),
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     Spate(Box<crate::infrastructure::spate::stream::SpateStream>),
     #[cfg(feature = "spate-tls")]
     SpateTlsMux(Box<crate::infrastructure::spate::tls_mux::SpateTlsMuxStream>),
@@ -260,7 +260,7 @@ macro_rules! delegate_stream {
             Self::Tls(s) => Pin::new(s.as_mut()).$method($($arg),*),
             #[cfg(feature = "kcp-tls")]
             Self::KcpTls(s) => Pin::new(s.as_mut()).$method($($arg),*),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::Spate(s) => Pin::new(s.as_mut()).$method($($arg),*),
             #[cfg(feature = "spate-tls")]
             Self::SpateTlsMux(s) => Pin::new(s.as_mut()).$method($($arg),*),
@@ -292,7 +292,7 @@ impl AsyncWrite for LynnStream {
             Self::Plain(s) => Pin::new(s).poll_flush_buffered(cx),
             #[cfg(feature = "kcp")]
             Self::Kcp(s) => Pin::new(s).poll_flush_buffered(cx),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             Self::Spate(s) => Pin::new(s.as_mut()).poll_flush_buffered(cx),
             #[cfg(feature = "tls")]
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
@@ -408,14 +408,14 @@ impl AsyncWrite for PlainWriteHalf {
     }
 }
 
-#[cfg(all(feature = "server", feature = "spate"))]
+#[cfg(all(feature = "server", feature = "spate-tls"))]
 pub(crate) struct SpateSingleMeasuredReadHalf {
     // Field order guarantees the Spate stream half closes before observers/drain barriers fire.
     inner: crate::infrastructure::spate::stream::SpateSingleReadHalf,
     _guard: Arc<SessionCloseGuard>,
 }
 
-#[cfg(all(feature = "server", feature = "spate"))]
+#[cfg(all(feature = "server", feature = "spate-tls"))]
 impl AsyncRead for SpateSingleMeasuredReadHalf {
     #[inline]
     fn poll_read(
@@ -439,14 +439,14 @@ impl AsyncRead for SpateSingleMeasuredReadHalf {
     }
 }
 
-#[cfg(all(feature = "server", feature = "spate"))]
+#[cfg(all(feature = "server", feature = "spate-tls"))]
 pub(crate) struct SpateSingleMeasuredWriteHalf {
     // Field order guarantees the Spate stream half closes before observers/drain barriers fire.
     inner: crate::infrastructure::spate::stream::SpateSingleWriteHalf,
     _guard: Arc<SessionCloseGuard>,
 }
 
-#[cfg(all(feature = "server", feature = "spate"))]
+#[cfg(all(feature = "server", feature = "spate-tls"))]
 impl AsyncWrite for SpateSingleMeasuredWriteHalf {
     #[inline]
     fn poll_write(
@@ -511,33 +511,26 @@ pub(crate) fn split_transport(
             observer,
         );
     }
-    #[cfg(feature = "spate")]
-    let (stream, observer) = match stream {
-        LynnStream::Spate(spate_stream) => {
-            let observer = observer.with_spate_driver(spate_stream.completion());
-            match spate_stream.into_split_single() {
-                Ok((read_half, write_half)) => {
-                    let guard = Arc::new(SessionCloseGuard {
-                        _completion: completion,
-                        _active: active,
-                    });
-                    return (
-                        TransportReadHalf::SpateSingle(Box::new(SpateSingleMeasuredReadHalf {
-                            inner: read_half,
-                            _guard: Arc::clone(&guard),
-                        })),
-                        TransportWriteHalf::SpateSingle(Box::new(SpateSingleMeasuredWriteHalf {
-                            inner: write_half,
-                            _guard: guard,
-                        })),
-                        observer,
-                    );
-                },
-                Err(mux_stream) => (LynnStream::Spate(mux_stream), observer),
-            }
-        },
-        other => (other, observer),
-    };
+    #[cfg(feature = "spate-tls")]
+    if let LynnStream::Spate(spate_stream) = stream {
+        let observer = observer.with_spate_driver(spate_stream.completion());
+        let (read_half, write_half) = spate_stream.into_split_single();
+        let guard = Arc::new(SessionCloseGuard {
+            _completion: completion,
+            _active: active,
+        });
+        return (
+            TransportReadHalf::SpateSingle(Box::new(SpateSingleMeasuredReadHalf {
+                inner: read_half,
+                _guard: Arc::clone(&guard),
+            })),
+            TransportWriteHalf::SpateSingle(Box::new(SpateSingleMeasuredWriteHalf {
+                inner: write_half,
+                _guard: guard,
+            })),
+            observer,
+        );
+    }
     #[cfg(feature = "kcp")]
     let observer = match &stream {
         LynnStream::Kcp(stream) => observer.with_driver(stream.completion()),
@@ -748,7 +741,7 @@ mod transport_half_tests {
         assert!(observer.is_closed());
     }
 
-    #[cfg(all(feature = "client", feature = "spate"))]
+    #[cfg(all(feature = "client", feature = "spate-tls"))]
     #[tokio::test]
     async fn spate_single_stream_splits_without_bilock_and_preserves_observer_and_metrics() {
         use crate::infrastructure::spate::{Mode, SpateConfig, stream::SpateStream};
@@ -756,7 +749,7 @@ mod transport_half_tests {
         let config = SpateConfig::default();
         let server_ep = spate_udp::Endpoint::bind_with_config(
             "127.0.0.1:0",
-            config.effective_endpoint_config(Mode::Plain),
+            config.effective_endpoint_config(Mode::Tls),
         )
         .await
         .unwrap();
@@ -764,14 +757,14 @@ mod transport_half_tests {
         let server_cfg = config.clone();
         let accept = tokio::spawn(async move {
             let conn = server_ep.accept().await.unwrap();
-            let stream = SpateStream::accept(conn, &server_cfg, Mode::Plain)
+            let stream = SpateStream::accept(conn, &server_cfg, Mode::Tls)
                 .await
                 .unwrap();
             (server_ep, stream)
         });
         let mut client = tokio::time::timeout(
             Duration::from_secs(3),
-            SpateStream::connect(addr, &config, Mode::Plain),
+            SpateStream::connect(addr, &config, Mode::Tls),
         )
         .await
         .unwrap()

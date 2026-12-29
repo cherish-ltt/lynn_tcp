@@ -22,6 +22,11 @@ use lynn_tcp::{
 };
 use tokio::time::{Instant, timeout};
 
+#[cfg(feature = "spate-tls")]
+#[path = "support/tls_certificates.rs"]
+#[allow(dead_code)]
+mod certificates;
+
 const MAX_PAYLOAD_BYTES: usize = 10 * 1024 * 1024 - 5;
 
 async fn spawn_server(
@@ -798,17 +803,22 @@ async fn cross_transport_zero_copy_reply_and_try_start_consistency_over_kcp() {
     let _ = server_handle.await;
 }
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 #[tokio::test]
 async fn cross_transport_zero_copy_reply_and_try_start_consistency_over_spate() {
-    use lynn_tcp::lynn_spate::SpateConfig;
+    use lynn_tcp::{
+        lynn_spate::SpateConfig,
+        lynn_tls::{TlsClientConfig, TlsServerConfig},
+    };
 
+    let certs = certificates::Certificates::new();
     let server_cfg = LynnServerConfigBuilder::new()
         .with_addr("127.0.0.1:0")
         .unwrap()
         .with_spate(SpateConfig::default())
+        .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key))
         .try_build()
-        .expect("Spate server config must validate");
+        .expect("Spate-TLS server config must validate");
     let server = LynnServer::new_with_config(server_cfg)
         .await
         .add_router(1, zero_copy_echo_handler)
@@ -819,10 +829,14 @@ async fn cross_transport_zero_copy_reply_and_try_start_consistency_over_spate() 
         .with_server_addr(addr)
         .unwrap()
         .with_spate(SpateConfig::default())
+        .with_tls(TlsClientConfig {
+            ca_cert_path: Some(certs.ca.clone()),
+            ..Default::default()
+        })
         .with_reconnect_max_attempts(1)
         .with_connect_timeout_secs(3)
         .try_build()
-        .expect("Spate client config must validate");
+        .expect("Spate-TLS client config must validate");
     let mut client = LynnClient::new_with_config(client_cfg)
         .await
         .try_start()

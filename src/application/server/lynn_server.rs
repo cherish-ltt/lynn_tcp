@@ -39,9 +39,6 @@ use crate::infrastructure::tcp::tcp_socket_config::TcpSocketConfig;
 #[cfg(all(test, feature = "kcp"))]
 #[path = "server_shutdown_kcp_tests.rs"]
 mod shutdown_kcp_tests;
-#[cfg(all(test, feature = "spate"))]
-#[path = "server_shutdown_spate_tests.rs"]
-mod shutdown_spate_tests;
 #[cfg(test)]
 #[path = "server_shutdown_tests.rs"]
 mod shutdown_tests;
@@ -351,24 +348,24 @@ impl<'a> LynnServer<'a> {
         // Binds the selected transport to the local address.
         let bind_config = ListenerBindConfig {
             addr: self.lynn_config.server_addr,
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             max_connections: self.lynn_config.server_max_connections,
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             marks: (
                 self.lynn_config.message_header_mark,
                 self.lynn_config.message_tail_mark,
             ),
-            #[cfg(all(feature = "tls", any(feature = "kcp", feature = "spate")))]
+            #[cfg(all(feature = "tls", feature = "kcp"))]
             has_tls: self.lynn_config.tls.is_some(),
-            #[cfg(all(not(feature = "tls"), any(feature = "kcp", feature = "spate")))]
+            #[cfg(all(not(feature = "tls"), feature = "kcp"))]
             has_tls: false,
             #[cfg(feature = "spate-tls")]
             tls: self.lynn_config.tls.as_ref(),
             #[cfg(feature = "kcp")]
             kcp: self.lynn_config.kcp.as_ref(),
-            #[cfg(feature = "spate")]
+            #[cfg(feature = "spate-tls")]
             spate: self.lynn_config.spate.as_ref(),
-            #[cfg(not(any(feature = "kcp", feature = "spate")))]
+            #[cfg(not(any(feature = "kcp", feature = "spate-tls")))]
             _marker: std::marker::PhantomData,
         };
         let listener = TransportListener::bind(&bind_config).await?;

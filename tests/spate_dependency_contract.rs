@@ -1,4 +1,4 @@
-#![cfg(feature = "spate")]
+#![cfg(feature = "spate-tls")]
 
 use std::time::{Duration, Instant};
 

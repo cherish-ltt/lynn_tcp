@@ -277,13 +277,14 @@ pub mod lynn_tls {
     pub use rustls;
 }
 
-/// Optional Spate UDP reliable transport (feature `spate`, disabled by default).
+/// Optional Spate UDP reliable transport over native QUIC v1 + TLS 1.3
+/// (feature `spate-tls`, disabled by default).
 ///
-/// Servers enable Spate through `LynnServerConfigBuilder::with_spate(...)`,
-/// clients through `LynnClientConfigBuilder::with_spate(...)`. Spate is
-/// plaintext by default; enable `spate-tls` and configure TLS on both
-/// endpoints for TLS 1.3 over Spate. Spate cannot be combined with KCP.
-#[cfg(feature = "spate")]
+/// Servers enable Spate through `LynnServerConfigBuilder::with_spate(...)`
+/// together with `with_tls(...)`, and clients through
+/// `LynnClientConfigBuilder::with_spate(...)` together with `with_tls(...)`.
+/// Spate requires TLS on both endpoints and cannot be combined with KCP.
+#[cfg(feature = "spate-tls")]
 pub mod lynn_spate {
     /// Spate adapter configuration.
     pub use crate::infrastructure::spate::SpateConfig;

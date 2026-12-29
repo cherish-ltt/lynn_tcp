@@ -106,7 +106,7 @@ KCP+TLS 先发送 `close_notify` 再等待 KCP EOF 确认；Spate+TLS 先发送 
 
 - `server` 特性按需启用 `metrics`（`prometheus`）、`crossbeam-deque`、`dashmap` 与 `socket2`；
 - 纯客户端（`--no-default-features --features client`）仅保留最小异步运行时与帧编解码依赖，不引入 `dashmap`、`crossbeam-deque`、`socket2`、`prometheus` 等服务端依赖；
-- `kcp` / `kcp-tls` / `spate` / `spate-tls` / `tls` / `seaorm` 全部为可选特性，默认关闭且互不隐式回退；全局初始化统一使用标准库 `std::sync::LazyLock` / `OnceLock`（无 `lazy_static` 依赖）。
+- `kcp` / `kcp-tls` / `spate-tls` / `tls` / `seaorm` 全部为可选特性，默认关闭且互不隐式回退；全局初始化统一使用标准库 `std::sync::LazyLock` / `OnceLock`（无 `lazy_static` 依赖）。
 
 ### 空闲缓冲回收与业务帧保活
 

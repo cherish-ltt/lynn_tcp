@@ -489,93 +489,111 @@ async fn secure_client_state_tracks_reconnect_generation_and_stops_after_retries
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mode_mismatch_fails_without_fallback_and_owner_cancels_half_handshakes() {
+async fn missing_tls_is_rejected_and_owner_cancels_half_handshakes() {
     let _lock = LOCK.lock().await;
     let certs = Certificates::new();
-    for secure in [true, false] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let weak = Arc::downgrade(&calls);
-        let tls = secure.then(|| TlsServerConfig::new(&certs.server_cert, &certs.server_key));
-        let (addr, broadcast, task) = server("127.0.0.1:0", tls, calls).await;
-        let mut peer = client(addr, (!secure).then(|| trusted(&certs))).await;
-        assert!(!peer.is_connected());
-        assert!(peer.subscribe_connection_state().is_none());
-        assert!(peer.get_sender().await.is_none());
-        assert_eq!(
-            broadcast.broadcast(3, Vec::new().into()).unwrap().enqueued,
-            0
-        );
-        drop(peer);
-        if secure {
-            let mut established = client(addr, Some(trusted(&certs))).await;
-            assert!(established.is_connected());
-            let mut pending = Vec::new();
-            for cid in 1..=6u64 {
-                let mut config = spate_config(Duration::from_secs(2), Duration::from_secs(2));
-                config.endpoint = config
-                    .endpoint
-                    .with_server_name("127.0.0.1")
-                    .with_client_root_certs_der(&[spate_udp::CertificateDer::from(
-                        certs.ca_der.clone(),
-                    )])
-                    .unwrap();
-                pending.push(tokio::spawn(async move {
-                    let endpoint =
-                        spate_udp::Endpoint::bind_with_config("127.0.0.1:0", config.endpoint)
-                            .await
-                            .unwrap();
-                    let connection = endpoint.connect(addr, cid).await.unwrap();
-                    let mut stream = connection.open_stream(0).await.unwrap();
-                    // Send a partial HELLO and stall so the server stays in its bounded
-                    // handshake stage without completing admission into the reactor.
-                    stream.write_all(b"\0lyn").await.unwrap();
-                    let _ = connection.flush().await;
-                    std::future::pending::<()>().await;
-                }));
-            }
-            timeout(Duration::from_secs(2), async {
-                while METRICS.connections.active.get() < 3.0 {
-                    sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("two half handshakes plus one authenticated connection must become active");
-            sleep(Duration::from_millis(50)).await;
-            assert_eq!(
-                METRICS.connections.active.get(),
-                3.0,
-                "two half handshakes plus one authenticated connection"
-            );
-            assert_eq!(
-                broadcast.broadcast(3, Vec::new().into()).unwrap().enqueued,
-                1
-            );
-            let pushed = timeout(Duration::from_secs(2), established.get_receive_data())
+
+    // Server with `with_spate(...)` and no `with_tls(...)` must fail explicitly with Config error.
+    let no_tls_server = LynnServerConfigBuilder::new()
+        .with_addr("127.0.0.1:0")
+        .unwrap()
+        .with_spate(spate_config(Duration::from_secs(2), Duration::from_secs(5)))
+        .try_build();
+    assert!(matches!(
+        no_tls_server,
+        Err(lynn_tcp::LynnError::Config(msg)) if msg.contains("TLS")
+    ));
+
+    // Client with `with_spate(...)` and no `with_tls(...)` must fail explicitly with Config error.
+    let no_tls_client = LynnClientConfigBuilder::new()
+        .with_server_addr("127.0.0.1:9177")
+        .unwrap()
+        .with_spate(spate_config(Duration::from_secs(2), Duration::from_secs(5)))
+        .try_build();
+    assert!(matches!(
+        no_tls_client,
+        Err(lynn_tcp::LynnError::Config(msg)) if msg.contains("TLS")
+    ));
+
+    // Spate-TLS server rejects unauthenticated/half-handshake peers without occupying business workers.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&calls);
+    let tls = TlsServerConfig::new(&certs.server_cert, &certs.server_key);
+    let (addr, broadcast, task) = server("127.0.0.1:0", Some(tls), calls).await;
+    let mut peer = client(addr, None).await;
+    assert!(!peer.is_connected());
+    assert!(peer.subscribe_connection_state().is_none());
+    assert!(peer.get_sender().await.is_none());
+    assert_eq!(
+        broadcast.broadcast(3, Vec::new().into()).unwrap().enqueued,
+        0
+    );
+    drop(peer);
+
+    let mut established = client(addr, Some(trusted(&certs))).await;
+    assert!(established.is_connected());
+    let mut pending = Vec::new();
+    for cid in 1..=6u64 {
+        let mut config = spate_config(Duration::from_secs(2), Duration::from_secs(2));
+        config.endpoint = config
+            .endpoint
+            .with_server_name("127.0.0.1")
+            .with_client_root_certs_der(&[spate_udp::CertificateDer::from(certs.ca_der.clone())])
+            .unwrap();
+        pending.push(tokio::spawn(async move {
+            let endpoint = spate_udp::Endpoint::bind_with_config("127.0.0.1:0", config.endpoint)
                 .await
-                .unwrap()
                 .unwrap();
-            assert_eq!(pushed.get_all_bytes().len(), 0);
-            timeout(
-                Duration::from_secs(2),
-                exchange(&mut established, 1, b"worker remains available".to_vec()),
-            )
-            .await
-            .expect("half handshakes must not occupy business workers");
-            drop(established);
-            for task in pending {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        cleanup(task).await;
-        timeout(Duration::from_secs(2), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+            let connection = endpoint.connect(addr, cid).await.unwrap();
+            let mut stream = connection.open_stream(0).await.unwrap();
+            // Send a partial HELLO and stall so the server stays in its bounded
+            // handshake stage without completing admission into the reactor.
+            stream.write_all(b"\0lyn").await.unwrap();
+            let _ = connection.flush().await;
+            std::future::pending::<()>().await;
+        }));
     }
+    timeout(Duration::from_secs(2), async {
+        while METRICS.connections.active.get() < 3.0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("two half handshakes plus one authenticated connection must become active");
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        METRICS.connections.active.get(),
+        3.0,
+        "two half handshakes plus one authenticated connection"
+    );
+    assert_eq!(
+        broadcast.broadcast(3, Vec::new().into()).unwrap().enqueued,
+        1
+    );
+    let pushed = timeout(Duration::from_secs(2), established.get_receive_data())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pushed.get_all_bytes().len(), 0);
+    timeout(
+        Duration::from_secs(2),
+        exchange(&mut established, 1, b"worker remains available".to_vec()),
+    )
+    .await
+    .expect("half handshakes must not occupy business workers");
+    drop(established);
+    for task in pending {
+        task.abort();
+        let _ = task.await;
+    }
+    cleanup(task).await;
+    timeout(Duration::from_secs(2), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

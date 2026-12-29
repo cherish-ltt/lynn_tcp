@@ -8,7 +8,11 @@ use lynn_tcp::{
     lynn_server::{BroadcastHandle, BroadcastReport, LynnServer, LynnServerConfigBuilder},
     lynn_tcp_dependents::{HandlerResult, InputBufVO},
 };
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
+#[path = "support/tls_certificates.rs"]
+#[allow(dead_code)]
+mod certificates;
+#[cfg(feature = "spate-tls")]
 #[path = "support/spate_peer.rs"]
 mod spate_peer;
 
@@ -272,28 +276,28 @@ async fn background_push_uses_authenticated_tls_and_owner_cancellation() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 #[tokio::test]
 async fn background_push_uses_spate_and_does_not_retain_udp_listener() {
-    use lynn_tcp::lynn_spate::SpateConfig;
-    use spate_udp::EndpointConfig;
+    use lynn_tcp::{lynn_spate::SpateConfig, lynn_tls::TlsServerConfig};
 
     let _lock = LOCK.lock().await;
+    let certs = certificates::Certificates::new();
     let mut config = SpateConfig::default();
     config.endpoint.ack_delay = Duration::from_millis(1);
     config.endpoint.idle_timeout = Some(Duration::from_secs(1));
     config.flush_timeout = Some(Duration::from_secs(2));
-    let (addr, handle, task) = start(LynnServerConfigBuilder::new().with_spate(config)).await;
+    let (addr, handle, task) = start(
+        LynnServerConfigBuilder::new()
+            .with_spate(config)
+            .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key)),
+    )
+    .await;
+    let mut client_ep = spate_peer::tls_fast_config(&certs.ca_der);
+    client_ep.idle_timeout = Some(Duration::from_secs(1));
     let mut peer = timeout(
         Duration::from_secs(3),
-        spate_peer::SpatePeer::connect_with_config(
-            addr,
-            31,
-            EndpointConfig {
-                idle_timeout: Some(Duration::from_secs(1)),
-                ..spate_peer::fast_config()
-            },
-        ),
+        spate_peer::SpatePeer::connect_with_config(addr, 31, client_ep),
     )
     .await
     .unwrap()

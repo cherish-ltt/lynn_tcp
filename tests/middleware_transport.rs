@@ -15,7 +15,11 @@ use lynn_tcp::{
     lynn_state::AppState,
     lynn_tcp_dependents::{HandlerResult, InputBufVO, InputBufVOTrait},
 };
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
+#[path = "support/tls_certificates.rs"]
+#[allow(dead_code)]
+mod certificates;
+#[cfg(feature = "spate-tls")]
 #[path = "support/spate_peer.rs"]
 mod spate_peer;
 
@@ -402,11 +406,12 @@ async fn kcp_uses_the_same_context_short_circuit_and_response_chain() {
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
-#[cfg(feature = "spate")]
+#[cfg(feature = "spate-tls")]
 #[tokio::test]
 async fn spate_context_short_circuit_and_response_replacement_cross_real_connection() {
-    use lynn_tcp::lynn_spate::SpateConfig;
+    use lynn_tcp::{lynn_spate::SpateConfig, lynn_tls::TlsServerConfig};
 
+    let certs = certificates::Certificates::new();
     let addr = tcp_addr();
     let mut config = SpateConfig::default();
     config.endpoint.ack_delay = Duration::from_millis(1);
@@ -416,7 +421,8 @@ async fn spate_context_short_circuit_and_response_replacement_cross_real_connect
         LynnServerConfigBuilder::new()
             .with_addr(addr)
             .unwrap()
-            .with_spate(config),
+            .with_spate(config)
+            .with_tls(TlsServerConfig::new(&certs.server_cert, &certs.server_key)),
     )
     .await;
     let mut peer = timeout(Duration::from_secs(3), async {
@@ -424,7 +430,7 @@ async fn spate_context_short_circuit_and_response_replacement_cross_real_connect
         loop {
             if let Ok(Ok(peer)) = timeout(
                 Duration::from_millis(150),
-                spate_peer::SpatePeer::connect(addr, cid),
+                spate_peer::SpatePeer::connect_tls(addr, cid, &certs.ca_der),
             )
             .await
             {

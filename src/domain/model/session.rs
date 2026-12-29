@@ -36,7 +36,7 @@ pub struct SessionObserver {
     closed: watch::Receiver<()>,
     #[cfg(feature = "kcp")]
     driver: Option<watch::Receiver<Option<String>>>,
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     spate: Option<watch::Receiver<()>>,
 }
 
@@ -50,7 +50,7 @@ impl SessionObserver {
                 closed,
                 #[cfg(feature = "kcp")]
                 driver: None,
-                #[cfg(feature = "spate")]
+                #[cfg(feature = "spate-tls")]
                 spate: None,
             },
         )
@@ -68,7 +68,7 @@ impl SessionObserver {
                 .driver
                 .as_ref()
                 .is_none_or(|driver| driver.has_changed().is_err());
-        #[cfg(feature = "spate")]
+        #[cfg(feature = "spate-tls")]
         let closed = closed
             && self
                 .spate
@@ -90,7 +90,7 @@ impl SessionObserver {
         if let Some(mut driver) = self.driver.clone() {
             while driver.changed().await.is_ok() {}
         }
-        #[cfg(feature = "spate")]
+        #[cfg(feature = "spate-tls")]
         if let Some(mut spate) = self.spate.clone() {
             while spate.changed().await.is_ok() {}
         }
@@ -102,7 +102,7 @@ impl SessionObserver {
         self
     }
 
-    #[cfg(feature = "spate")]
+    #[cfg(feature = "spate-tls")]
     pub(crate) fn with_spate_driver(mut self, spate: watch::Receiver<()>) -> Self {
         self.spate = Some(spate);
         self

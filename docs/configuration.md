@@ -15,23 +15,22 @@
 | `metrics` | Prometheus 集成（24 个生产级指标，HTTP /metrics 端点） | ✅（由 `server` 启用） |
 | `kcp` | 基于 kcp-ovo 0.16.0 的可选明文 UDP/KCP 传输 | 默认关闭 |
 | `kcp-tls` | KCP 上运行 TLS 1.3；启用 `kcp` 与 `tls`，运行时须同时配置 | 默认关闭 |
-| `spate` | 基于 spate-udp 0.5.2026122910（标准 QUIC v1 + TLS 1.3）的可选 Spate UDP 传输；不可与 KCP 混用 | 默认关闭 |
-| `spate-tls` | Spate UDP 上运行 TLS 1.3（单流 `/2` 或 `2..=16` 多流 `/3`）；启用 `spate` 与 `tls`，运行时须同时配置 | 默认关闭 |
+| `spate-tls` | 基于 spate-udp 0.5.2026122910（标准 QUIC v1 + 原生 TLS 1.3，单流 `/2` 或 `2..=16` 多流 `/3`）的可选 Spate UDP 传输；自动启用 `tls`，运行时须同时配置 `with_spate` 与 `with_tls`，不可与 KCP 混用 | 默认关闭 |
 | `tls` | 服务端与客户端 TLS 1.3 传输加密（rustls/ring） | ❌ 按需开启 |
 | `seaorm` | 内置 SeaORM 支持：`with_db(...)` + `DbConn` 数据库句柄 | ❌ 按需开启 |
 
-> **注意**: 选择 `server` 特性时 `metrics` 会自动启用（同时引入 `crossbeam-deque`、`dashmap`、`socket2` 与 `prometheus`）。纯客户端最小构建（`default-features = false, features = ["client"]`）不引入 `dashmap`、`crossbeam-deque`、`socket2`、`prometheus` 或 `lazy_static`。单独使用指标：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate`、`spate-tls` 与 `seaorm` 默认关闭，必须显式启用。
+> **注意**: 选择 `server` 特性时 `metrics` 会自动启用（同时引入 `crossbeam-deque`、`dashmap`、`socket2` 与 `prometheus`）。纯客户端最小构建（`default-features = false, features = ["client"]`）不引入 `dashmap`、`crossbeam-deque`、`socket2`、`prometheus` 或 `lazy_static`。单独使用指标：`default-features = false, features = ["metrics"]`。`tls`、`kcp`、`kcp-tls`、`spate-tls` 与 `seaorm` 默认关闭，必须显式启用。
 
 ### 传输选择
 
-TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::default())` 选择 KCP（配置类型从 `lynn_tcp::lynn_kcp::KcpConfig` 导入）；启用 `spate` 后，在两端使用 `with_spate(SpateConfig::default())` 选择 Spate（配置类型从 `lynn_tcp::lynn_spate::SpateConfig` 导入，底层 `spate_udp::EndpointConfig` 以 `SpateOptions` 重导出）。两端复用相同 Handler、帧协议、路由和状态；单个实例只监听一种传输。
+TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::default())` 选择 KCP（配置类型从 `lynn_tcp::lynn_kcp::KcpConfig` 导入）；启用 `spate-tls` 后，在两端同时使用 `with_spate(SpateConfig::default())` 与 `with_tls(...)` 选择 Spate UDP + TLS 1.3（配置类型从 `lynn_tcp::lynn_spate::SpateConfig` 导入，底层 `spate_udp::EndpointConfig` 以 `SpateOptions` 重导出）。两端复用相同 Handler、帧协议、路由和状态；单个实例只监听一种传输。
 
 - TCP：回环/局域网、大流量吞吐或低丢包优先；需要认证和加密时使用 TCP+TLS（`with_tls`）。
 - KCP：延迟敏感的小消息、受控且有丢包的 UDP 链路可以评估 fast；配置、迁移与场景见 [KCP 配置、迁移与场景指南](kcp.md)。
 - KCP + TLS 1.3：双端同时配置 KCP 与 TLS 并启用 `kcp-tls`，见 [KCP + TLS 1.3](kcp-tls.md)。
-- Spate：显式启用明文 UDP 传输，仅限可信网络，见 [Spate UDP 传输](spate.md)；需要加密时启用 `spate-tls` 并同时配置 Spate 与 TLS，见 [Spate UDP + TLS 1.3](spate-tls.md)。
+- Spate + TLS 1.3：启用 `spate-tls` 并在双端同时配置 `with_spate` 与 `with_tls`（单流 `/2` 或 `2..=16` 多流 `/3`，直接透传原生 QUIC TLS 1.3），见 [Spate UDP + TLS 1.3](spate-tls.md)。
 
-任何传输模式都不会自动回退到另一种；Spate 与 KCP 不可混用；Spate 与 TLS 同时配置须启用 `spate-tls`。
+任何传输模式都不会自动回退到另一种；Spate 与 KCP 不可混用；配置 `with_spate` 但未配置 `with_tls` 会在构建/启动前显式返回 `LynnError::Config`。
 
 ### 可配置项（LynnServerConfigBuilder）
 
@@ -64,7 +63,7 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_server_single_response_max_bytes()` | 全局空闲时每连接可动态借用的字节硬顶 | `4194304`（4 MiB） |
 | `with_server_global_response_bytes()` | 单服务端实例的全局响应字节预算 | `268435456`（256 MiB） |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](kcp.md)） | 关闭 |
-| `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
+| `with_spate()` *（feature `spate-tls`）* | 选择 Spate UDP + TLS 1.3 而非 TCP（必须同时调用 `with_tls` / `with_tls_cert_paths`；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsServerConfig` 开启 TLS 1.3 | 关闭 |
 | `with_tls_cert_paths()` *（feature `tls`）* | 从 PEM 证书/私钥路径开启 TLS 1.3 | 关闭 |
 
@@ -83,14 +82,14 @@ TCP 保持默认。启用 `kcp` 后，在两端使用 `with_kcp(KcpConfig::defau
 | `with_connect_timeout_secs()` | 单次连接/TLS 握手超时（秒） | `3` |
 | `with_max_receive_bytes_size()` | 单次读取缓冲大小（字节）；零值在连接前返回配置错误 | `16384` |
 | `with_kcp()` *（feature `kcp`）* | 选择明文 KCP 而非 TCP（见 [KCP 指南](kcp.md)） | 关闭 |
-| `with_spate()` *（feature `spate`）* | 选择 Spate UDP 而非 TCP（启用 `spate-tls` 时可与 `with_tls` 组合；不可与 KCP 混用） | 关闭 |
+| `with_spate()` *（feature `spate-tls`）* | 选择 Spate UDP + TLS 1.3 而非 TCP（必须同时调用 `with_tls`；不可与 KCP 混用） | 关闭 |
 | `with_tls()` *（feature `tls`）* | 使用 `TlsClientConfig` 开启 TLS 1.3（CA、SNI、mTLS） | 关闭 |
 
 ## 行为与边界
 
 ### 特性组合边界
 
-`client` 与 `server` 可独立编译，也可分别搭配 `tls`、`kcp`、`kcp-tls`、`spate` 或 `spate-tls`。未启用任何 feature 时，crate 仍可构建，但不提供两种传输 API。示例、集成测试及基准目标须启用其声明的角色；CI 还保留未启用 `kcp-tls` 的 `kcp,tls` 组合、未启用 `spate-tls` 的 `client,server,spate,tls` 组合，以及 `client,server,spate,kcp`，验证未经显式允许的运行时组合会报错。Spate 不可与 KCP 混用；Spate 与 TLS 同时配置须启用 `spate-tls`，任何传输模式都不会回退到另一种。
+`client` 与 `server` 可独立编译，也可分别搭配 `tls`、`kcp`、`kcp-tls` 或 `spate-tls`。未启用任何 feature 时，crate 仍可构建，但不提供两种传输 API。示例、集成测试及基准目标须启用其声明的角色；CI 还保留未启用 `kcp-tls` 的 `kcp,tls` 组合，以及 `client,server,spate-tls,kcp`，验证未经显式允许的运行时组合会报错。Spate 不可与 KCP 混用，且配置 `with_spate` 时必须同时配置 `with_tls`，任何传输模式都不会回退到另一种。
 
 ### metrics HTTP 端点
 
@@ -117,7 +116,7 @@ metrics HTTP 端点支持 `/metrics` 和 `/health` 请求行跨 TCP 分片到达
 
 接收侧 `BigBufReader` 的每连接缓冲上限仍为 `10 MiB + 10 + max_receive_bytes_size`（按需增长），不计入响应字节预算；大量连接同时持有未完成大帧时仍可能占用可观内存，应用应限制请求速率与 payload，并限制连接数。
 
-KCP、Spate 与 TLS 的全部可配置字段、默认值、取值范围和必须保留的限制分别见 [KCP 指南](kcp.md)、[Spate 指南](spate.md)、[TLS 配置](tls.md)、[KCP + TLS](kcp-tls.md) 与 [Spate + TLS](spate-tls.md)。服务端 TLS 握手总期限默认 10 秒，由 `TlsServerConfig.handshake_timeout_secs` 配置；Spate+TLS 取 `SpateConfig.handshake_timeout_secs` 与该值的较小值。非法参数在传输初始化或启动阶段显式报错，不会静默忽略或回退。
+KCP、Spate 与 TLS 的全部可配置字段、默认值、取值范围和必须保留的限制分别见 [KCP 指南](kcp.md)、[TLS 配置](tls.md)、[KCP + TLS](kcp-tls.md) 与 [Spate + TLS](spate-tls.md)。服务端 TLS 握手总期限默认 10 秒，由 `TlsServerConfig.handshake_timeout_secs` 配置；Spate+TLS 取 `SpateConfig.handshake_timeout_secs` 与该值的较小值。非法参数在传输初始化或启动阶段显式报错，不会静默忽略或回退。
 
 ### 自动传输指标
 
@@ -163,6 +162,5 @@ cargo check --locked --all-features --all-targets
 - [TLS 1.3 传输加密](tls.md)
 - [KCP 配置、迁移与场景指南](kcp.md)
 - [KCP + TLS 1.3](kcp-tls.md)
-- [Spate UDP 传输](spate.md)
 - [Spate UDP + TLS 1.3](spate-tls.md)
 - [README.md](../README.md) / [README_EN.md](../README_EN.md)

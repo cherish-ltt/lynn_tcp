@@ -157,7 +157,6 @@ All examples are located in the [`examples/`](examples/) directory. Run them wit
 | `middleware_example` | `cargo run --example middleware_example` | Request authentication, context injection, timeout and error mapping |
 | `session_push` | `cargo run --example session_push` | Register, return, push to the original session and await final close |
 | `kcp_echo` | `cargo run --example kcp_echo --features kcp` | Plaintext KCP echo (UDP, trusted networks) |
-| `spate_echo` | `cargo run --example spate_echo --features spate` | Plaintext Spate UDP echo (trusted networks only) |
 | `spate_tls_echo` | `cargo run --example spate_tls_echo --features spate-tls` | **TLS 1.3 over Spate UDP** echo |
 | `tls_example` | `cargo run --example tls_example --features tls` | **TLS 1.3 encrypted** server ↔ client |
 | `metrics_example` | `cargo run --example metrics_example --features metrics` | Prometheus metrics integration |
@@ -176,7 +175,6 @@ The **`echo_server_client`** and **`multi_route_service`** examples are the best
 | TLS 1.3 transport encryption | [docs/tls.md](docs/tls.md) |
 | KCP transport | [docs/kcp.md](docs/kcp.md) |
 | KCP + TLS 1.3 | [docs/kcp-tls.md](docs/kcp-tls.md) |
-| Spate UDP transport | [docs/spate.md](docs/spate.md) |
 | Spate UDP + TLS 1.3 | [docs/spate-tls.md](docs/spate-tls.md) |
 | Global state (dependency injection) | [docs/state.md](docs/state.md) |
 | Request middleware | [docs/middleware.md](docs/middleware.md) |

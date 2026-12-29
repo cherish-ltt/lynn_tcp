@@ -184,7 +184,7 @@ pub(super) async fn run_connection_pumps(
         )
         .await;
     } else {
-        #[cfg(any(feature = "tls", feature = "kcp", feature = "spate"))]
+        #[cfg(any(feature = "tls", feature = "kcp", feature = "spate-tls"))]
         {
             Box::pin(run_non_plain_pumps(
                 stream,
@@ -201,7 +201,7 @@ pub(super) async fn run_connection_pumps(
     }
 }
 
-#[cfg(any(feature = "tls", feature = "kcp", feature = "spate"))]
+#[cfg(any(feature = "tls", feature = "kcp", feature = "spate-tls"))]
 #[cold]
 #[inline(never)]
 async fn run_non_plain_pumps(
@@ -214,28 +214,23 @@ async fn run_non_plain_pumps(
     tx_read: Sender<InputBufVO>,
     rx_write: &mut mpsc::Receiver<HandlerResult>,
 ) {
-    #[cfg(feature = "spate")]
-    let stream = match stream {
-        LynnStream::Spate(spate_stream) => match spate_stream.into_split_single() {
-            Ok((read_half, write_half)) => {
-                run_pumps_pair(
-                    read_half,
-                    write_half,
-                    message_header_mark,
-                    message_tail_mark,
-                    max_receive_bytes_size,
-                    heartbeat_interval,
-                    send_initial_heartbeat,
-                    tx_read,
-                    rx_write,
-                )
-                .await;
-                return;
-            },
-            Err(mux_stream) => LynnStream::Spate(mux_stream),
-        },
-        other => other,
-    };
+    #[cfg(feature = "spate-tls")]
+    if let LynnStream::Spate(spate_stream) = stream {
+        let (read_half, write_half) = spate_stream.into_split_single();
+        run_pumps_pair(
+            read_half,
+            write_half,
+            message_header_mark,
+            message_tail_mark,
+            max_receive_bytes_size,
+            heartbeat_interval,
+            send_initial_heartbeat,
+            tx_read,
+            rx_write,
+        )
+        .await;
+        return;
+    }
     let (read_half, write_half) = tokio::io::split(stream);
     run_pumps_pair(
         read_half,
