@@ -28,7 +28,7 @@ impl RawPeer {
             .await
             .unwrap();
         let connection = endpoint.connect(addr, 101).await.unwrap();
-        let mut stream = connection.open_stream(1).await.unwrap();
+        let mut stream = connection.open_stream(0).await.unwrap();
         stream.write_all(HELLO).await.unwrap();
         connection.flush().await.unwrap();
         let mut echo = [0; HELLO.len()];
@@ -134,7 +134,7 @@ async fn spate_drains_data_and_eof_while_rejecting_new_sessions() {
             .await
             .unwrap();
         let connection = endpoint.connect(addr, 102).await.unwrap();
-        let mut stream = connection.open_stream(1).await.unwrap();
+        let mut stream = connection.open_stream(0).await.unwrap();
         stream.write_all(HELLO).await.unwrap();
         connection.flush().await.unwrap();
         let mut echo = [0; HELLO.len()];

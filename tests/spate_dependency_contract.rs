@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use spate_udp::{
-    EndpointConfig, Frame, Packet, PacketHeader, ProtocolError,
+    EndpointConfig, FecMode, Frame, Packet, PacketHeader, ProtocolError,
     connection::ReliabilityState,
     protocol::{MAX_DATAGRAM_SIZE, PACKET_HEADER_LEN},
     stream::StreamRecvBuffer,
@@ -34,8 +34,18 @@ fn spate_dependency_defaults_and_validation_are_locked() {
     assert_eq!(config.max_send_buffer_bytes, None);
     assert_eq!(config.max_accept_backlog, 1024);
     assert_eq!(config.idle_timeout, Some(Duration::from_secs(30)));
+    assert_eq!(config.keep_alive_interval, None);
+    assert_eq!(config.fec_mode, FecMode::Off);
     assert!(!config.log_migrations);
     assert!(config.outbound_filter.is_none());
+    assert!(config.server_tls.is_none());
+    assert!(config.client_tls.is_none());
+    assert_eq!(
+        config.alpn_protocols,
+        vec![b"spate".to_vec(), b"h3".to_vec()]
+    );
+    assert_eq!(config.server_name, "localhost");
+    assert_eq!(config.handshake_timeout, Duration::from_secs(10));
     config.validate().unwrap();
 
     let invalid_cases = [
@@ -160,6 +170,42 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         ),
         (
             EndpointConfig {
+                handshake_timeout: Duration::ZERO,
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                fec_mode: FecMode::Adaptive {
+                    loss_threshold_pct: 0,
+                    group_size: 8,
+                },
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                fec_mode: FecMode::Adaptive {
+                    loss_threshold_pct: 10,
+                    group_size: 1,
+                },
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
+                fec_mode: FecMode::TailOnly {
+                    loss_threshold_pct: 51,
+                },
+                ..EndpointConfig::default()
+            },
+            "invalid endpoint configuration limit",
+        ),
+        (
+            EndpointConfig {
                 max_conn_recv_bytes: Some(64 * 1024 - 1),
                 ..EndpointConfig::default()
             },
@@ -184,6 +230,33 @@ fn spate_dependency_defaults_and_validation_are_locked() {
         let error = config.validate().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn keep_alive_interval_must_be_positive_and_shorter_than_any_idle_timeout() {
+    let timeout = Duration::from_secs(30);
+    let tick = Duration::from_nanos(1);
+    let config = |idle_timeout, interval| EndpointConfig {
+        idle_timeout,
+        keep_alive_interval: Some(interval),
+        ..EndpointConfig::default()
+    };
+
+    config(Some(timeout), timeout - tick).validate().unwrap();
+    config(None, timeout + tick).validate().unwrap();
+    for (idle_timeout, interval) in [
+        (Some(timeout), Duration::ZERO),
+        (Some(timeout), timeout),
+        (Some(timeout), timeout + tick),
+        (None, Duration::ZERO),
+    ] {
+        let error = config(idle_timeout, interval).validate().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "keep_alive_interval must be positive and less than idle_timeout when set"
+        );
     }
 }
 
@@ -260,9 +333,15 @@ fn reliability_state_tracks_inflight_acks_cwnd_and_fast_loss() {
         ack,
         Frame::Ack {
             largest_acked: 3,
-            ref acked_pns
-        } if acked_pns == &[3]
+            first_range: 0,
+            ref ranges,
+            bitmap: None,
+            truncated: false,
+            ..
+        } if ranges.is_empty()
     ));
+    assert!(ack.ack_contains(3));
+    assert!(!ack.ack_contains(2));
     assert!(!state.has_pending_acks());
     assert!(state.take_ack_frame(128).is_none());
 

@@ -20,7 +20,8 @@ struct Work {
 async fn delayed(input: InputBufVO, work: AppState<Arc<Work>>) -> HandlerResult {
     work.accepted.notify_one();
     work.finish.notified().await;
-    HandlerResult::new_with_send(1, "finished".into(), vec![input.get_input_addr().unwrap()])
+    input
+        .reply(1, "finished".into())
         .expect("fixed payload fits the protocol")
 }
 
@@ -37,8 +38,8 @@ async fn demonstrate() -> Result<(), Box<dyn std::error::Error>> {
     });
     let config = LynnServerConfigBuilder::new()
         .with_addr("127.0.0.1:0")?
-        .with_server_max_taskpool_size(&2)
-        .build();
+        .with_server_max_taskpool_size(2)
+        .try_build()?;
     let server = LynnServer::new_with_config(config)
         .await
         .with_state(work.clone())

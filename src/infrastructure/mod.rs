@@ -11,8 +11,8 @@ pub(crate) mod tcp;
 #[cfg(feature = "tls")]
 pub(crate) mod tls;
 
-#[cfg(all(feature = "kcp", any(feature = "client", feature = "server")))]
+#[cfg(feature = "kcp")]
 pub(crate) mod kcp;
 
-#[cfg(all(feature = "spate", any(feature = "client", feature = "server")))]
+#[cfg(feature = "spate")]
 pub(crate) mod spate;

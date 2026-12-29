@@ -19,6 +19,7 @@ async fn state_tracks_authenticated_tls_reconnect_and_owner_drop() {
         listener.local_addr().unwrap().port()
     ));
     std::fs::write(&cert_path, cert.pem()).unwrap();
+    #[allow(deprecated)]
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

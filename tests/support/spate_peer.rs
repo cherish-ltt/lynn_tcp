@@ -35,7 +35,7 @@ impl SpatePeer {
         };
         let endpoint = Endpoint::bind_with_config(bind, config).await?;
         let connection = endpoint.connect(addr, cid).await?;
-        let mut stream = connection.open_stream(1).await?;
+        let mut stream = connection.open_stream(0).await?;
         stream.write_all(HELLO).await?;
         connection.flush().await?;
         let mut echo = [0; HELLO.len()];

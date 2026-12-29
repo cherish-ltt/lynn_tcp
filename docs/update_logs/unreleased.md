@@ -1,0 +1,33 @@
+# 未发布变更日志（Unreleased）
+
+> 维护规范详见根目录 `AGENTS.md` §10.1：
+> - 每次向仓库 push 或合入 `main` 的实质性改动（`feat` / `fix` / `perf` / `refactor` / `build` / 重要 `docs` 与 `test`），在尚未发布正式版本前须同步追加到本文件对应分组中，写明核心改动、影响边界与关联 PR/Issue。
+> - 正式发版时，将本文件条目与 `git log <上一正式 tag>..origin/main` 交叉核对后整理归档至 `docs/update_logs/vX.Y.Z.md`，并清空本文件条目以开启下一周期。
+
+## feat
+
+- 暂无
+
+## fix
+
+- 暂无
+
+## perf
+
+- 暂无
+
+## refactor
+
+- 暂无
+
+## build
+
+- 暂无
+
+## docs & test
+
+- 暂无
+
+## 向后兼容性与迁移说明
+
+- 暂无

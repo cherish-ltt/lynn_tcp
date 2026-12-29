@@ -1,8 +1,15 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use spate_udp::EndpointConfig;
 
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum distinct Spate streams allowed on a single TLS-over-Spate connection.
+#[cfg(feature = "spate-tls")]
+pub(crate) const MAX_TLS_MUX_STREAMS: usize = 16;
 
 /// Optional Spate UDP session settings. Plain Spate is unauthenticated; with
 /// the `spate-tls` feature and TLS configured it runs over TLS 1.3. Plaintext
@@ -31,7 +38,7 @@ impl Default for SpateConfig {
                 ..EndpointConfig::default()
             },
             flush_timeout: Some(Duration::from_secs(30)),
-            stream_id: 1,
+            stream_id: 0,
             stream_routes: BTreeMap::new(),
             handshake_timeout_secs: DEFAULT_HANDSHAKE_TIMEOUT_SECS,
         }
@@ -57,11 +64,41 @@ impl SpateConfig {
         self
     }
 
-    fn distinct_stream_count(&self) -> usize {
-        let mut ids = std::collections::BTreeSet::new();
+    pub(crate) fn distinct_stream_ids(&self) -> BTreeSet<u64> {
+        let mut ids = BTreeSet::new();
         ids.insert(self.stream_id);
         ids.extend(self.stream_routes.values().copied());
-        ids.len()
+        ids
+    }
+
+    fn distinct_stream_count(&self) -> usize {
+        self.distinct_stream_ids().len()
+    }
+
+    /// Selects single-stream TLS (`/2`) when only one distinct stream id is
+    /// configured, and multi-stream TLS (`/3`) when more than one stream id is
+    /// configured.
+    #[cfg(feature = "spate-tls")]
+    pub(crate) fn tls_mode(&self) -> super::Mode {
+        if self.distinct_stream_count() > 1 {
+            super::Mode::TlsMux
+        } else {
+            super::Mode::Tls
+        }
+    }
+
+    /// Returns the endpoint config passed to `spate-udp`. Single-stream TLS
+    /// (`/2`) clamps `max_concurrent_streams` to `1` so unauthenticated peers
+    /// cannot open idle extra streams against the connection receive window.
+    pub(crate) fn effective_endpoint_config(&self, mode: super::Mode) -> EndpointConfig {
+        let mut endpoint = self.endpoint.clone();
+        #[cfg(feature = "spate-tls")]
+        if matches!(mode, super::Mode::Tls) {
+            endpoint.max_concurrent_streams = 1;
+        }
+        #[cfg(not(feature = "spate-tls"))]
+        let _ = mode;
+        endpoint
     }
 
     pub(crate) fn validate(&self) -> crate::Result<()> {
@@ -78,6 +115,21 @@ impl SpateConfig {
                 "Spate handshake_timeout_secs must be greater than zero",
             ));
         }
+        if (self.stream_id & 0x03) != 0 {
+            return Err(crate::LynnError::config(format!(
+                "Spate default stream_id must be a client-initiated bidirectional QUIC stream id (multiple of 4), got {}",
+                self.stream_id
+            )));
+        }
+        if let Some(&invalid) = self
+            .stream_routes
+            .values()
+            .find(|&&stream_id| (stream_id & 0x02) != 0)
+        {
+            return Err(crate::LynnError::config(format!(
+                "Spate stream_routes must use bidirectional QUIC stream ids (bit 1 unset), got {invalid}"
+            )));
+        }
         let required = self.distinct_stream_count();
         if required > self.endpoint.max_concurrent_streams {
             return Err(crate::LynnError::config(format!(
@@ -88,13 +140,22 @@ impl SpateConfig {
         Ok(())
     }
 
-    /// TLS over Spate carries one TLS byte stream and therefore only one Spate stream.
+    /// Validates TLS-over-Spate stream limits. Single-stream TLS uses `/2`;
+    /// multi-stream TLS uses `/3` and caps distinct streams to avoid per-stream
+    /// full TLS 1.3 handshake amplification.
     #[cfg(feature = "spate-tls")]
     pub(crate) fn validate_tls(&self) -> crate::Result<()> {
-        if self.endpoint.max_concurrent_streams != 1 || self.distinct_stream_count() != 1 {
-            return Err(crate::LynnError::config(
-                "TLS over Spate requires max_concurrent_streams = 1 and a single stream id",
-            ));
+        let distinct = self.distinct_stream_ids();
+        if let Some(&invalid) = distinct.iter().find(|&&stream_id| (stream_id & 0x03) != 0) {
+            return Err(crate::LynnError::config(format!(
+                "TLS over Spate requires client-initiated bidirectional QUIC stream ids (multiple of 4), got {invalid}"
+            )));
+        }
+        let required = distinct.len();
+        if required > MAX_TLS_MUX_STREAMS {
+            return Err(crate::LynnError::config(format!(
+                "TLS over Spate supports at most {MAX_TLS_MUX_STREAMS} distinct stream ids, got {required}"
+            )));
         }
         Ok(())
     }

@@ -518,7 +518,7 @@ async fn mode_mismatch_fails_without_fallback_and_owner_cancels_half_handshakes(
                             .await
                             .unwrap();
                     let connection = endpoint.connect(addr, cid).await.unwrap();
-                    let mut stream = connection.open_stream(1).await.unwrap();
+                    let mut stream = connection.open_stream(0).await.unwrap();
                     let hello = b"\0lynn-spate/2";
                     stream.write_all(hello).await.unwrap();
                     let _ = connection.flush().await;

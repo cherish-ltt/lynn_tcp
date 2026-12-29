@@ -6,10 +6,10 @@
 //! - Custom tail mark:   0x4321
 //! - Listen address:     0.0.0.0:9178
 //!
-//! It also shows how to parse incoming messages using `InputBufVOTrait` methods:
+//! It also shows how to parse incoming messages using `InputBufVOTrait` and `InputBufVO` methods:
 //! - `get_constructor_id()` — Read the constructor ID from the message
 //! - `get_method_id()` — Read the method/route ID from the message
-//! - `get_all_bytes()` — Read the remaining payload bytes
+//! - `payload_slice()` — Borrow the payload slice without allocating a copy
 //!
 //! # Run
 //!
@@ -35,12 +35,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let header_mark: u16 = 0x1234;
     let tail_mark: u16 = 0x4321;
 
-    // Build configuration with custom protocol marks
+    // Build configuration with custom protocol marks using owned values
     let config = LynnServerConfigBuilder::new()
         .with_addr("0.0.0.0:9178")?
-        .with_message_header_mark(&header_mark)
-        .with_message_tail_mark(&tail_mark)
-        .build();
+        .with_message_header_mark(header_mark)
+        .with_message_tail_mark(tail_mark)
+        .try_build()?;
 
     println!("🚀 Starting Lynn TCP server with custom protocol...");
     println!("   Address:      0.0.0.0:9178");
@@ -69,11 +69,11 @@ pub async fn custom_protocol_handler(mut input_buf_vo: InputBufVO) -> HandlerRes
         .map(|a| a.to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Parse message fields using InputBufVOTrait methods
+    // Parse message fields using InputBufVOTrait / zero-copy payload_slice()
     let constructor_id = input_buf_vo.get_constructor_id();
     let method_id = input_buf_vo.get_method_id();
-    let all_bytes = input_buf_vo.get_all_bytes();
-    let payload_len = all_bytes.len();
+    let payload = input_buf_vo.payload_slice();
+    let payload_len = payload.len();
     let remaining = input_buf_vo.get_remaining_data_len();
 
     println!(
@@ -87,7 +87,7 @@ pub async fn custom_protocol_handler(mut input_buf_vo: InputBufVO) -> HandlerRes
 
     if payload_len > 0 {
         // Try to display the payload as a UTF-8 string if possible
-        let payload_str = String::from_utf8_lossy(&all_bytes);
+        let payload_str = String::from_utf8_lossy(payload);
         println!("   Payload content: {:?}", payload_str);
     }
 
