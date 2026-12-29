@@ -2,7 +2,7 @@
 
 ## 概述
 
-`spate-tls` 在 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。`lynn_tcp` v2.16.1 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp 0.5.2026122910`、`tokio-rustls 0.26.5` 和 `rustls 0.23.49`（其中 `spate-udp 0.5.x` 底层已采用 QUIC v1 + TLS 1.3 / `aws-lc-rs`，而 `spate-tls` 在 Lynn 帧层叠加 `rustls` + `ring` 的证书校验与 mTLS）。纯 Spate 适配、QUIC v1 跨进程证书配置、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
+`spate-tls` 在 Spate UDP 适配层（`SpateStream`）提供的字节流上运行 TLS 1.3，再承载既有 Lynn 帧、心跳和业务 Handler。`lynn_tcp` v2.17.0 要求 Rust 1.101.0 或更高版本，锁定 `spate-udp 0.5.2026122910`、`tokio-rustls 0.26.5` 和 `rustls 0.23.49`（其中 `spate-udp 0.5.x` 底层已采用 QUIC v1 + TLS 1.3 / `aws-lc-rs`，而 `spate-tls` 在 Lynn 帧层叠加 `rustls` + `ring` 的证书校验与 mTLS）。纯 Spate 适配、QUIC v1 跨进程证书配置、刷新/关闭、准入与原生限制见 [Spate UDP 传输](spate.md)；TLS-over-KCP 的对应设计见 [KCP + TLS 1.3](kcp-tls.md)。
 
 该模式适合已经选择 Spate UDP，同时需要业务内容保护和证书身份校验的应用。TLS 只保护 Lynn 业务字节流；外层 Spate 控制报文（CID、ACK、重传、HELLO 等）仍不认证，接收窗口流控按字节工作，且 Spate 上游没有连接迁移路径校验或防 DoS 能力。没有 UDP 需求时仍可使用 TCP+TLS。
 

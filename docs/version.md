@@ -1,5 +1,40 @@
 # Version Note
 
+### v2.17.0
+
+#### v2.17.0
+
+Release notes dated 2026-12-29. Consolidating 20 merged PRs since `v2.16.1` (PR #132–#151), this minor release brings four major milestones: **zero cross-layer DDD/Onion architecture debt** (`0/0` static boundary enforcement), **Wave 1–6 end-to-end throughput and per-connection memory optimization**, **ergonomic value-based builders / zero-copy replies / feature-gated minimal client dependencies**, and **dual UDP transport upgrades (`kcp-ovo =0.16.0`, `spate-udp =0.5.2026122910` on standard QUIC v1 + TLS 1.3)**. It also standardizes the `docs/update_logs/unreleased.md` -> `docs/update_logs/vX.Y.Z.md` changelog workflow in `AGENTS.md`. MSRV remains Rust `1.101.0`. See the [full changelog](update_logs/v2.17.0.md).
+
+1.refactor — zero DDD/Onion architecture reverse dependencies (PR #132 / #138 / #141)
+
+- Codifies DDD + Onion architecture boundaries in `AGENTS.md` and adds lexical/syntax static boundary tests in `tests/architecture_boundaries.rs`.
+- Eliminates all 11 reverse dependencies from `src/infrastructure/` to `application` (extracting `ListenerBindConfig` and `infrastructure::connection::lifecycle`, removing dead `EventType::ExecuteTask`) and all 9 reverse dependencies in `src/domain/` (moving `DurationGuard` / `lynn_user.rs` to application and adding `session_port.rs`), permanently locking both allowlists to `&[]`.
+
+2.perf — Wave 1–6 hot-path throughput, memory & resilience optimization (PR #133 / #134 / #135 / #136 / #140 / #142 / #143 / #146 / #147 / #148 / #149)
+
+- **Idle memory & compact futures**: shrinks idle `BigBufReader`, `encode_buf`, and client `scratch` to zero; compresses `run_writer_loop` Future (`3,112 B -> 328 B`), `read_connection` Future (`1,656 B -> 752 B`), and client `connection_supervisor` Future, bringing 1,024 idle connections Server RSS down to ~`12.02 MiB` (`9.22 KiB/conn`).
+- **Transport & framing hot paths**: replaces per-connection `Box<dyn>` with static `TransportReadHalf` / `TransportWriteHalf` enums, adds `writev` zero-copy coalescing (also under `write_timeout_secs > 0`), switches single-stream Spate to lock-free `Stream::into_split()`, unlocks kernel TCP auto-tuning (`SO_RCVBUF`/`SO_SNDBUF` default `0`), eliminates ping-pong 4 KiB/8 KiB slab churn via stack-probed exact single-frame allocation, and adds a plain-TCP accept fast path.
+- **Server routing, backpressure & middleware**: borrowed frozen route lookup without `Arc::clone`, per-batch `SemaphorePermit<'_>` reuse, zero-clone single-target enqueue, bucketed backpressure wakeups (`GlobalFull` / per-connection / `75%` borrow threshold), reserve-before-encode for `SessionHandle` / `BroadcastHandle`, single-timer `wait_with_heartbeat`, heap-free `SessionId`, thread-local middleware duration batching, and zero-clone middleware dispatch.
+- **Client & UDP transports**: bounded offset retry on transient `ENOBUFS` in client `write_pump`; rolling `BytesMut` slab zero-alloc KCP ingress, zero-copy `kcp.recv()` handoff, deduplicated ACK watches, and fast-path `poll_flush`/`poll_shutdown`; removal of per-connection 16 KiB scratch in Spate `MuxState` / `SpateTlsMuxStream` with `VecDeque<Bytes>` output and per-round fairness budget.
+
+3.feat, docs & fix — ergonomics, diagnostics, blackbox tests & benchmark accounting (PR #133 / #137 / #139 / #144 / #147)
+
+- Value-based `LynnServerConfigBuilder` / `LynnClientConfigBuilder` (`impl Borrow<T>`, 100% compatible with legacy `&T` call sites and `'static` movable), `try_build()`, `without_server_max_connections()`, pre-start validation rejecting zero heartbeat intervals with detailed diagnostics, `LynnClient::try_start()` / `sender()`, and inlined client heartbeat inside `write_pump`.
+- Zero-copy `InputBufVO::{payload_bytes, payload_slice, reply}` with stack-inlined single-target `HandlerResult`, plus fix for active business frames refreshing server heartbeat activity.
+- Fixes `benches/benchmark.rs` Model 2 window timestamping/drain accounting and adds `tests/config_ergonomics.rs`, `tests/usability_and_resilience_blackbox.rs`, and `tests/cross_transport_diagnostics_blackbox.rs`.
+
+4.build — feature-gated optional dependencies & UDP transport upgrades (PR #145 / #150 / #151)
+
+- Gates `crossbeam-deque`, `dashmap`, `socket2`, and `prometheus` behind `server` / `metrics` features (zero server deps for `client`-only builds) and replaces `lazy_static` with `std::sync::LazyLock`.
+- Upgrades `kcp-ovo` to `=0.16.0` (wire-compatible 24-byte little-endian KCP, payload pool, two-stage idle shrink, and ring-bitmap `AckSet`).
+- Upgrades `spate-udp` to `=0.5.2026122910` and `rustls` to `=0.23.49`: upgrades Spate underneath to standard **QUIC v1 + TLS 1.3** (`aws-lc-rs`), adapts RFC 9000 §2.1 stream-ID parity (`SpateConfig::default().stream_id` changed `1 -> 0`), passes explicit `CryptoProvider` to `WebPkiClientVerifier`, and adds cross-process DER certificate wiring in tests/benchmarks.
+
+5.compatibility
+
+- **Breaking Spate wire protocol & stream IDs (`spate` / `spate-tls` only)**: `spate-udp 0.5.x` (QUIC v1) is not wire-compatible with `0.4.x` (`v2.16.x`); upgrade both peers together, use RFC 9000 bidirectional stream IDs (`0, 4, 8...` for client-initiated streams), and configure explicit TLS certificates/trust roots for cross-process Spate deployments.
+- **TCP / TLS / KCP / KCP+TLS**: wire- and source-compatible with `v2.16.x`. Direct `kcp-ovo` users should upgrade to `=0.16.0` or use `lynn_kcp::KcpOptions`. Zero heartbeat intervals are now rejected before startup instead of panicking in background tasks.
+
 ### v2.16.1
 
 #### v2.16.1
