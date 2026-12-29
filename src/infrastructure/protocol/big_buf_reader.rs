@@ -19,6 +19,12 @@ const INSTANT_SHRINK_MIN_CAPACITY: usize = 64 * 1024;
 /// A bounded receive buffer shared by the client and server.
 pub(crate) struct BigBufReader {
     data: BytesMut,
+    /// When `true`, `data` holds an already-validated exact single frame payload
+    /// extracted directly from the stack probe (no header/trailer bytes stored).
+    /// This avoids an extra `Option<Bytes>` field (~32 B) in every resident
+    /// `read_connection` / `read_pump` Future while still skipping the 4 KiB
+    /// `BytesMut` staging allocation on ping-pong turns.
+    inline_payload: bool,
     message_header_mark: u16,
     message_tail_mark: u16,
     read_chunk_size: usize,
@@ -47,6 +53,7 @@ impl BigBufReader {
             .saturating_add(read_chunk_size);
         Self {
             data: BytesMut::new(),
+            inline_payload: false,
             message_header_mark,
             message_tail_mark,
             read_chunk_size,
@@ -59,8 +66,40 @@ impl BigBufReader {
     fn reject(&mut self, error: LynnError) -> LynnError {
         self.failed = true;
         self.data = BytesMut::new();
+        self.inline_payload = false;
         self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
         error
+    }
+
+    /// Validates whether `slice` contains exactly one complete frame and returns
+    /// its payload byte range `[10..frame_len - 2]` on success.
+    ///
+    /// Any partial frame, coalesced multi-frame chunk, or invalid frame returns `None`
+    /// so the caller falls through to the standard `self.data` buffer + `next_frame()`.
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[inline]
+    fn exact_single_frame_payload_range(&self, slice: &[u8]) -> Option<std::ops::Range<usize>> {
+        if slice.len() < 15 {
+            return None;
+        }
+        if u16::from_le_bytes([slice[0], slice[1]]) != self.message_header_mark {
+            return None;
+        }
+        let length = u64::from_le_bytes(slice[2..10].try_into().unwrap());
+        let length = validate_message_length(length).ok()?;
+        if length < 5 {
+            return None;
+        }
+        let frame_len = 10 + length;
+        if frame_len != slice.len() {
+            return None;
+        }
+        if u16::from_le_bytes([slice[frame_len - 2], slice[frame_len - 1]])
+            != self.message_tail_mark
+        {
+            return None;
+        }
+        Some(10..frame_len - 2)
     }
 
     /// Reads socket bytes directly into the internal buffer (up to `max_buffer_size`).
@@ -126,6 +165,13 @@ impl BigBufReader {
                         if n == stack_cap && stack_cap < read_cap {
                             self.read_window = self.read_chunk_size;
                         }
+                        if let Some(range) = self.exact_single_frame_payload_range(&stack[..n]) {
+                            let mut payload = BytesMut::with_capacity(range.len());
+                            payload.extend_from_slice(&stack[range]);
+                            self.data = payload;
+                            self.inline_payload = true;
+                            return Poll::Ready(Ok(n));
+                        }
                         let alloc_cap = self.read_window.min(read_cap).max(n);
                         let mut buf = BytesMut::with_capacity(alloc_cap);
                         buf.extend_from_slice(&stack[..n]);
@@ -181,6 +227,10 @@ impl BigBufReader {
         if self.failed {
             return Err(LynnError::protocol("receive parser is closed"));
         }
+        if self.inline_payload {
+            self.inline_payload = false;
+            return Ok(Some(std::mem::take(&mut self.data).freeze()));
+        }
         if self.data.len() < 2 {
             if !self.data.is_empty() {
                 self.read_window = self.read_chunk_size;
@@ -235,6 +285,14 @@ impl BigBufReader {
             self.read_window = self.read_chunk_size.min(INITIAL_READ_WINDOW);
         }
         Ok(Some(payload))
+    }
+
+    /// Returns `true` when there are additional buffered bytes ready to parse
+    /// after the current frame, indicating a coalesced / pipelined batch.
+    #[cfg(feature = "server")]
+    #[inline(always)]
+    pub(crate) fn has_buffered_data(&self) -> bool {
+        !self.data.is_empty()
     }
 }
 
@@ -490,11 +548,13 @@ mod tests {
             };
             assert_eq!(n, heartbeat.len());
         }
-        assert!(reader.data.capacity() > 0 && reader.data.capacity() <= INITIAL_READ_WINDOW);
+        // Single complete small frame allocates only the exact payload bytes (no 4 KiB staging).
+        assert_eq!(reader.data.len(), 3);
+        assert!(reader.data.capacity() < INITIAL_READ_WINDOW);
         let parsed = reader.next_frame().unwrap().unwrap();
         assert_eq!(parsed.as_ref(), b"\x02\x00\x00");
         assert!(reader.data.is_empty());
-        assert!(reader.data.capacity() <= INITIAL_READ_WINDOW);
+        assert_eq!(reader.data.capacity(), 0);
     }
 
     #[cfg(any(feature = "server", feature = "client"))]
@@ -608,7 +668,7 @@ mod tests {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let mut idle_calls = 0usize;
 
-        // First small frame allocates up to INITIAL_READ_WINDOW.
+        // First small frame uses the zero-staging inline fast path (0 B in `self.data`).
         {
             let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
                 idle_calls += 1;
@@ -621,9 +681,9 @@ mod tests {
             b"\x01\x01\x00ping"
         );
         assert!(reader.data.is_empty());
-        assert!(reader.data.capacity() > 0 && reader.data.capacity() <= INITIAL_READ_WINDOW);
+        assert_eq!(reader.data.capacity(), 0);
 
-        // Entering Poll::Pending with empty data releases the <=4 KiB buffer back to 0 B and fires on_idle.
+        // Entering Poll::Pending with empty data keeps capacity at 0 B and fires on_idle.
         {
             let mut fut = std::pin::pin!(reader.read_from_with_on_idle(&mut source, || {
                 idle_calls += 1;

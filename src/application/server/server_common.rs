@@ -214,6 +214,7 @@ fn encode_into_response(
     message_header_mark: u16,
     message_tail_mark: u16,
     encode_buf: &mut BytesMut,
+    expect_more_frames: bool,
 ) -> Option<(Bytes, HandlerResult)> {
     if !result.get_is_send() {
         return None;
@@ -225,7 +226,14 @@ fn encode_into_response(
         return None;
     }
     let frame_len = result.encoded_len()?;
-    if frame_len > ENCODE_BUF_BYPASS_THRESHOLD {
+    // Bypass the 8 KiB slab for large frames (> 4 KiB) or isolated single-frame
+    // replies when no slab is currently allocated (`capacity() == 0` and no more
+    // frames are buffered in this read batch). This eliminates an 8 KiB malloc+free
+    // on every ping-pong turn while still amortizing allocations across pipelined
+    // multi-frame batches.
+    if frame_len > ENCODE_BUF_BYPASS_THRESHOLD
+        || (encode_buf.capacity() == 0 && !expect_more_frames)
+    {
         let mut exact = BytesMut::with_capacity(frame_len);
         if !result.encode_into(&mut exact) {
             return None;
@@ -271,11 +279,16 @@ fn try_finish_inline_sync(
     message_tail_mark: u16,
     tasks: &ServerTasks,
     encode_buf: &mut BytesMut,
+    expect_more_frames: bool,
     admission: std::sync::RwLockReadGuard<'_, bool>,
 ) -> InlineEnqueue {
-    let Some((response, result)) =
-        encode_into_response(result, message_header_mark, message_tail_mark, encode_buf)
-    else {
+    let Some((response, result)) = encode_into_response(
+        result,
+        message_header_mark,
+        message_tail_mark,
+        encode_buf,
+        expect_more_frames,
+    ) else {
         drop(admission);
         return InlineEnqueue::Done;
     };
@@ -626,6 +639,7 @@ fn dispatch_with_permit_sync<'a>(
     message_header_mark: u16,
     message_tail_mark: u16,
     encode_buf: &mut BytesMut,
+    expect_more_frames: bool,
     backpressure: &Backpressure,
 ) -> SyncDispatchOutcome<'a> {
     let Some(admission) = tasks.try_admit() else {
@@ -664,6 +678,7 @@ fn dispatch_with_permit_sync<'a>(
                     message_tail_mark,
                     tasks,
                     encode_buf,
+                    expect_more_frames,
                     admission,
                 );
                 if matches!(pending, InlineEnqueue::Done) {
@@ -731,6 +746,7 @@ fn dispatch_with_permit_sync<'a>(
                 message_tail_mark,
                 tasks,
                 encode_buf,
+                expect_more_frames,
                 admission,
             );
             if matches!(pending, InlineEnqueue::Done) {
@@ -874,6 +890,7 @@ fn drain_ready_frames(
                                 message_header_mark,
                                 message_tail_mark,
                                 encode_buf,
+                                big_buf.has_buffered_data(),
                                 backpressure,
                             ) {
                                 SyncDispatchOutcome::Done(reusable) => {
@@ -1016,6 +1033,7 @@ async fn handle_wait_process_permit(
             message_header_mark,
             message_tail_mark,
             encode_buf,
+            false,
             backpressure,
         ) {
             SyncDispatchOutcome::CompleteInline {
@@ -1283,7 +1301,8 @@ mod tests {
         // Large response (> 4096 B) bypasses `encode_buf` completely.
         let large_payload = Bytes::from(vec![b'x'; 256 * 1024]);
         let large = HandlerResult::new_with_send(1, large_payload, vec![addr]).unwrap();
-        let (encoded_large, _) = encode_into_response(large, 9177, 7719, &mut encode_buf).unwrap();
+        let (encoded_large, _) =
+            encode_into_response(large, 9177, 7719, &mut encode_buf, true).unwrap();
         assert_eq!(encoded_large.len(), 256 * 1024 + 15);
         assert_eq!(
             encode_buf.capacity(),
@@ -1291,10 +1310,24 @@ mod tests {
             "large response must bypass encode_buf without allocating it"
         );
 
-        // Small response (<= 4096 B) uses 8 KiB slab amortization.
+        // Isolated single small response (expect_more_frames == false) also bypasses
+        // the 8 KiB slab so ping-pong connections stay at 0 B encode_buf capacity.
+        let single_small =
+            HandlerResult::new_with_send(1, Bytes::from(vec![b's'; 128]), vec![addr]).unwrap();
+        let (encoded_single, _) =
+            encode_into_response(single_small, 9177, 7719, &mut encode_buf, false).unwrap();
+        assert_eq!(encoded_single.len(), 128 + 15);
+        assert_eq!(
+            encode_buf.capacity(),
+            0,
+            "isolated single small response must not allocate the 8 KiB slab"
+        );
+
+        // Small response in a pipelined batch (expect_more_frames == true) uses 8 KiB slab amortization.
         let small =
             HandlerResult::new_with_send(1, Bytes::from(vec![b'a'; 128]), vec![addr]).unwrap();
-        let (encoded_small, _) = encode_into_response(small, 9177, 7719, &mut encode_buf).unwrap();
+        let (encoded_small, _) =
+            encode_into_response(small, 9177, 7719, &mut encode_buf, true).unwrap();
         assert_eq!(encoded_small.len(), 128 + 15);
         assert!(encode_buf.capacity() > 0 && encode_buf.capacity() <= ENCODE_BUF_ALLOC_CAPACITY);
         let cap_after_small = encode_buf.capacity();
@@ -1303,7 +1336,7 @@ mod tests {
         let large2 =
             HandlerResult::new_with_send(2, Bytes::from(vec![b'y'; 8192]), vec![addr]).unwrap();
         let (encoded_large2, _) =
-            encode_into_response(large2, 9177, 7719, &mut encode_buf).unwrap();
+            encode_into_response(large2, 9177, 7719, &mut encode_buf, true).unwrap();
         assert_eq!(encoded_large2.len(), 8192 + 15);
         assert_eq!(encode_buf.capacity(), cap_after_small);
     }
